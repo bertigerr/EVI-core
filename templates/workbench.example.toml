@@ -1,0 +1,16 @@
+[workbench]
+id = "acme-corp"
+name = "ACME Platform Engineering"
+default_profile = "heavy_arch"
+
+[toolbox]
+allow = ["pdf-reader", "browser"]
+
+[verification]
+verifier_cmd = "./verifiers/run_checks.sh"
+
+[security]
+sandbox = "bwrap"
+secrets_dir = ".creds"
+# Offline in 1.0.0. Non-empty allowlists require a future network policy driver.
+egress_allowlist = []

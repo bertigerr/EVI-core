@@ -1,0 +1,56 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Packaging
+dist/
+build/
+*.egg-info/
+
+# Private runtime & credentials (Contours 2 & 3 must NEVER enter Contour 1)
+.env
+.env.*
+.creds/
+*.secret.*
+.agentos/
+.evi/
+agent-home/
+WORKLOG.md
+raw-docs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sock
+*.cms
+*.pem
+*.key
+*.p12
+*.agekey
+mission.token
+continuity.toml
+continuity.json
+continuity.id
+triggers.toml
+aos-target
+
+# Beads / Dolt files (local operator tracking)
+.beads/
+.dolt/
+*.db
+.beads-credential-key
+*.gate.lock*
+
+# Local provider invocation example
+/gemini-api-curl-example.txt
+/ASTRA-LEAD.md
+/STATE.md
+/ADVISES.md
+/VISION.md
+/ROADMAP.md
+/JOURNAL.MD
+/AGENTS.md
