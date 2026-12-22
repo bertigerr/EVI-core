@@ -1,4 +1,4 @@
-# EVI (`evi`) — 1.0.0
+# EVI (`evi`) — 1.0.1
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [UI API](docs/UI_API.md) · [Tools & Skills](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -71,6 +71,8 @@ evi memory search Atlas
 
 The first command searches the journal. The second searches the broader index, refreshed on rotation. Run `evi memory reindex` to refresh it immediately after an edit or deletion.
 
+Journal notes can contain Markdown headings, code blocks and literal `Tags:` lines. The CLI, UI and assistant coordinate writes to the same journal. If you edit a day file by hand, avoid concurrent writes and keep the entry metadata comments intact.
+
 ### Next steps
 
 - **Review suggested changes.** `evi reflect` asks the model to review closed epochs or `--verbose` traces. Inspect proposals with `evi diff list` and `evi diff show <id>` before applying one with `evi diff approve <id>`.
@@ -90,7 +92,7 @@ For `install.sh` installations, interactive chat/setup checks GitHub for a new s
 ```bash
 evi update --check           # check only, no installation
 evi update                   # latest stable GitHub Release, never downgrade automatically
-evi update --version 1.0.0   # example: a specific published release
+evi update --version 1.0.1   # example: a specific published release
 evi update --channel dev     # explicitly install the current main commit
 evi update --rollback        # previous installation, keep current history
 ```

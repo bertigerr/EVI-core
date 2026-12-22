@@ -5,9 +5,12 @@ from __future__ import annotations
 import http.client
 import json
 import stat
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -229,6 +232,52 @@ def _http_json(
         return resp.status, hdrs, parsed
     finally:
         conn.close()
+
+
+def test_concurrent_log_receipts_survive_cli_http_and_root(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    original = pilot_log.append_entry(home, kind="note", title="Original", body="Keep me")
+    with open_runtime(home, llm=_StreamingFakeLLM([]), owner="service") as rt, serve_ui(rt, port=0) as (
+        port, token_path, _,
+    ):
+        token = token_path.read_text().strip()
+        start = threading.Barrier(3, timeout=10)
+
+        def post() -> str:
+            start.wait()
+            status, _, data = _http_json(
+                port, "POST", "/api/v1/pilot-log", token=token,
+                body={"kind": "note", "title": "Browser", "body": "From HTTP"},
+            )
+            assert status == 201
+            return str(data["entry"]["id"])
+
+        def command() -> str:
+            start.wait()
+            out = subprocess.check_output(
+                [sys.executable, "-m", "evi_adapters", "log", "--home", str(home), "add",
+                 "--kind", "note", "--title", "Terminal", "--body", "From CLI"],
+                timeout=15,
+            )
+            return str(json.loads(out)["entry"]["id"])
+
+        call = ToolCall("add", "pilot_log_append", {"kind": "note", "title": "Agent", "body": "From ROOT"})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            http_id = pool.submit(post)
+            cli_id = pool.submit(command)
+            start.wait()
+            result, _ = rt._execute_syscall(call, reply_channel="cli", closing_text="")
+            assert not result.is_error
+            root_id = json.loads(result.output)["id"]
+    expected = {
+        original.id: original.body,
+        root_id: "From ROOT",
+        http_id.result(): "From HTTP",
+        cli_id.result(): "From CLI",
+    }
+    assert {e.id: e.body for e in pilot_log.list_entries(home)} == expected
+    assert pilot_log.rebuild_index(home) == 4
+    assert {e.id: e.body for e in pilot_log.list_entries(home)} == expected
 
 
 def test_ui_http_security_contract_and_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

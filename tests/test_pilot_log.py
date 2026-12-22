@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -89,6 +89,59 @@ def test_pilot_log_markdown_fts_cyrillic_and_external_edit(tmp_path: Path) -> No
     assert pilot_log.delete_entry(home, e2.id) is True
     assert not (home / "pilot-log" / "2026-12-18.md").exists()
     assert pilot_log.get_entry(home, e2.id) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "tags"),
+    [
+        ("Intro\n## Section\nEnd", ()),
+        ("Example\n```md\n## Heading\nText\n```\nConclusion", ("example",)),
+        ("First line\nTags: keep this literal line", ()),
+        ("First line\nTags: #work", ("work",)),
+        ("Маяк: C++ & «ёлка»\n\n## Детали\nTags: заметка", ("project",)),
+        ("a" * 4000, ()),
+    ],
+)
+def test_markdown_survives_other_edits_and_reindex(tmp_path: Path, body: str, tags: tuple[str, ...]) -> None:
+    when = datetime(2026, 12, 17, tzinfo=UTC)
+    saved = pilot_log.append_entry(tmp_path, kind="note", title="Original", body=body, tags=tags, now=when)
+    assert pilot_log.get_entry(tmp_path, saved.id) == saved
+    other = pilot_log.append_entry(tmp_path, kind="note", title="Other", body="Second", now=when)
+    pilot_log.update_entry(tmp_path, other.id, title="Edited")
+    assert pilot_log.get_entry(tmp_path, saved.id) == saved
+    assert pilot_log.delete_entry(tmp_path, other.id)
+    assert pilot_log.rebuild_index(tmp_path) == 1
+    assert pilot_log.get_entry(tmp_path, saved.id) == saved
+    assert body in (pilot_log.log_dir(tmp_path) / f"{saved.day}.md").read_text()
+
+
+def test_search_reaches_all_ranked_and_substring_pages(tmp_path: Path) -> None:
+    # Seed one day without doing a full index rebuild for every row.
+    start = datetime(2026, 12, 17, tzinfo=UTC)
+    day = start.date().isoformat()
+    entries = [
+        pilot_log.PilotLogEntry(
+            id=f"pl-{i:08x}", day=day, ts=(start + timedelta(seconds=i // 2)).isoformat(),
+            kind="note", scope="studio", title="Beacon", body="Маяк" if i >= 27 else "Радиомаяк !!!",
+            tags=(), by="pilot",
+        )
+        for i in range(1050)
+    ]
+    folder = pilot_log.log_dir(tmp_path)
+    folder.mkdir()
+    (folder / f"{day}.md").write_text(pilot_log._render_day_file(day, entries))
+    for query in ("", "Beacon", "МАЯК"):
+        ids: list[str] = []
+        while True:
+            page = json.loads(pilot_log.tool_search(tmp_path, {"query": query, "offset": len(ids), "limit": 20}))
+            ids.extend(item["id"] for item in page["pilot_log_entries"])
+            if not page["has_more"]:
+                assert page["next_offset"] is None
+                break
+            assert page["returned"] > 0 and page["next_offset"] == len(ids) < len(entries)
+        assert ids == [entry.id for entry in reversed(entries)]
+    # No FTS tokens at all: punctuation must also search beyond the newest 500 rows.
+    assert pilot_log.search_entries(tmp_path, "!!!", offset=25) == [entries[1], entries[0]]
 
 
 def test_pilot_log_root_tools_kv_immutability_and_private_recall_lock(tmp_path: Path) -> None:

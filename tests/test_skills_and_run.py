@@ -27,13 +27,15 @@ def isolated() -> None:
     bwrap = shutil.which("bwrap")
     if not bwrap:
         pytest.skip("bubblewrap not installed")
+    # The dynamic loader for /bin/true can live under /lib64.
+    mounts = [arg for path in ("/usr", "/bin", "/lib", "/lib64") if Path(path).exists()
+              for arg in ("--ro-bind", path, path)]
     probe = subprocess.run(
-        [bwrap, "--unshare-all", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
-         "--ro-bind", "/lib", "/lib", "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
-        capture_output=True, check=False,
+        [bwrap, "--unshare-all", *mounts, "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
+        capture_output=True, text=True, check=False,
     )
     if probe.returncode != 0:
-        pytest.skip("bubblewrap user namespaces unavailable on this host")
+        pytest.skip(f"bubblewrap namespace probe failed: {probe.stderr.strip()}")
 
 
 def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:

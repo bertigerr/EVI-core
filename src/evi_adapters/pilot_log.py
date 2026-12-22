@@ -7,12 +7,14 @@ in Zone C without mutating Zones A/B. Only the Pilot edits or deletes entries.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import secrets
 import sqlite3
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ _KIND_LABELS = {
 }
 _META_PREFIX = "<!-- evi-pilot-log: "
 _META_SUFFIX = " -->"
+_META_LINE = re.compile(rf"^{re.escape(_META_PREFIX)}(.+){re.escape(_META_SUFFIX)}$", re.MULTILINE)
 _ID_RE = re.compile(r"^pl-[0-9a-f]{8,16}$")
 _SCOPE_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,64}$")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -166,6 +169,10 @@ def _validate_day(day: str) -> str:
     return day
 
 
+def _tag_line(tags: Sequence[str]) -> str:
+    return "\nTags: " + " ".join(f"#{tag}" for tag in tags) if tags else ""
+
+
 def _format_entry_md(entry: PilotLogEntry) -> str:
     hhmm = entry.ts[11:16] if len(entry.ts) >= 16 else "00:00"
     label = _KIND_LABELS.get(entry.kind, entry.kind.upper())
@@ -183,11 +190,10 @@ def _format_entry_md(entry: PilotLogEntry) -> str:
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    tag_line = f"\nTags: {' '.join(f'#{t}' for t in entry.tags)}" if entry.tags else ""
     return (
         f"## {hhmm} · [{label}] · {entry.scope} · #{entry.id}\n"
         f"**{entry.title}**\n\n"
-        f"{entry.body}{tag_line}\n"
+        f"{entry.body}{_tag_line(entry.tags)}\n"
         f"{_META_PREFIX}{meta}{_META_SUFFIX}\n"
     )
 
@@ -199,57 +205,36 @@ def _render_day_file(day: str, entries: Sequence[PilotLogEntry]) -> str:
 
 def _parse_day_file(day: str, text: str) -> list[PilotLogEntry]:
     entries: list[PilotLogEntry] = []
-    blocks = re.split(r"(?m)^(?=## )", text)
-    for block in blocks:
-        stripped = block.strip()
-        if not stripped.startswith("## "):
+    # Only the reserved metadata footer ends a record. Headings are legal body text.
+    start = 0
+    for footer in _META_LINE.finditer(text):
+        block = text[start:footer.start()]
+        start = footer.end()
+        header = re.search(r"^## .*\n", block, re.MULTILINE)
+        if header is None:
             continue
-        lines = stripped.splitlines()
-        meta: dict[str, Any] | None = None
-        meta_idx = -1
-        for idx in range(len(lines) - 1, -1, -1):
-            line = lines[idx].strip()
-            if line.startswith(_META_PREFIX) and line.endswith(_META_SUFFIX):
-                raw_json = line[len(_META_PREFIX) : -len(_META_SUFFIX)]
-                try:
-                    parsed = json.loads(raw_json)
-                    if isinstance(parsed, dict):
-                        meta = parsed
-                        meta_idx = idx
-                except ValueError:
-                    meta = None
-                break
-        if meta is None:
+        try:
+            meta = json.loads(footer[1])
+        except ValueError:
+            continue
+        if not isinstance(meta, dict):
             continue
         entry_id = str(meta.get("id") or "")
-        if not _ID_RE.match(entry_id):
+        if not _ID_RE.fullmatch(entry_id):
             continue
-        content_lines = lines[1:meta_idx]
-        while content_lines and not content_lines[0].strip():
-            content_lines.pop(0)
-        title = ""
-        if content_lines:
-            first = content_lines[0].strip()
-            if first.startswith("**") and first.endswith("**") and len(first) >= 4:
-                title = first[2:-2].strip()
-                content_lines = content_lines[1:]
-            else:
-                title = first
-                content_lines = content_lines[1:]
-        while content_lines and not content_lines[0].strip():
-            content_lines.pop(0)
-        while content_lines and content_lines[-1].strip().startswith("Tags:"):
-            content_lines.pop()
-        while content_lines and not content_lines[-1].strip():
-            content_lines.pop()
-        body = "\n".join(content_lines).strip() or title
+        title, _, body = block[header.end():].lstrip().partition("\n")
+        title = title.strip()
+        if title.startswith("**") and title.endswith("**") and len(title) >= 4:
+            title = title[2:-2].strip()
+        raw_tags = meta.get("tags")
+        tags = tuple(t for t in raw_tags if isinstance(t, str)) if isinstance(raw_tags, list) else ()
+        # Strip exactly one generated suffix, never a user's own "Tags:" paragraph.
+        body = body.removesuffix("\n").removesuffix(_tag_line(tags)).strip() or title
         kind = str(meta.get("kind") or "note").lower()
         if kind not in VALID_KINDS:
             kind = "note"
         scope = str(meta.get("scope") or "personal")
         ts = str(meta.get("ts") or f"{day}T00:00:00+00:00")
-        raw_tags = meta.get("tags")
-        tags = tuple(str(t) for t in raw_tags if isinstance(t, str)) if isinstance(raw_tags, list) else ()
         by = str(meta.get("by") or "pilot")
         raw_ev = meta.get("event_id")
         event_id = raw_ev if isinstance(raw_ev, int) and not isinstance(raw_ev, bool) else None
@@ -289,17 +274,23 @@ def _files_fingerprint(home: Path) -> str:
             continue
         st = path.stat()
         parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
-    return "|".join(parts)
+    # Invalidate cached rows parsed by the old heading-based reader.
+    return "footer-v2|" + "|".join(parts)
 
 
-def _open_index(home: Path) -> sqlite3.Connection:
+@contextmanager
+def _locked_index(home: Path) -> Iterator[sqlite3.Connection]:
+    """Serialize day-file changes and index refreshes, including those triggered by reads."""
     db_path = index_db_path(home)
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    conn = sqlite3.connect(db_path, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript(_SCHEMA_SQL)
-    return conn
+    # Lock a stable inode: the day file itself is atomically replaced on every write.
+    with db_path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(_SCHEMA_SQL)
+            yield conn
 
 
 def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
@@ -362,15 +353,12 @@ def _row_to_entry(row: sqlite3.Row) -> PilotLogEntry:
 
 def rebuild_index(home: Path) -> int:
     """Force full rebuild of the SQLite FTS5 index from daily Markdown files."""
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
         with conn:
             conn.execute("DELETE FROM index_meta WHERE key='fingerprint'")
         _ensure_index_fresh(home, conn)
         row = conn.execute("SELECT COUNT(*) AS n FROM entries").fetchone()
         return int(row["n"]) if row else 0
-    finally:
-        conn.close()
 
 
 def append_entry(
@@ -412,28 +400,26 @@ def append_entry(
         event_id=event_id,
         task_id=clean_task_id,
     )
-    path = _day_file(home, day)
-    existing = _parse_day_file(day, path.read_text(encoding="utf-8")) if path.exists() else []
-    existing.append(entry)
-    atomic_write_text(path, _render_day_file(day, existing))
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
+        path = _day_file(home, day)
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        prefix = existing.rstrip("\n") if existing else f"# PILOT LOG · {day}"
+        atomic_write_text(path, prefix + "\n\n" + _format_entry_md(entry))
         _ensure_index_fresh(home, conn)
-    finally:
-        conn.close()
     return entry
 
 
-def get_entry(home: Path, entry_id: str) -> PilotLogEntry | None:
-    if not _ID_RE.match(entry_id):
+def _get_entry(home: Path, conn: sqlite3.Connection, entry_id: str) -> PilotLogEntry | None:
+    if not _ID_RE.fullmatch(entry_id):
         return None
-    conn = _open_index(home)
-    try:
-        _ensure_index_fresh(home, conn)
-        row = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
-        return _row_to_entry(row) if row else None
-    finally:
-        conn.close()
+    _ensure_index_fresh(home, conn)
+    row = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+    return _row_to_entry(row) if row else None
+
+
+def get_entry(home: Path, entry_id: str) -> PilotLogEntry | None:
+    with _locked_index(home) as conn:
+        return _get_entry(home, conn, entry_id)
 
 
 def list_entries(
@@ -454,8 +440,7 @@ def list_entries(
     clean_to = _validate_day(date_to.strip()) if date_to.strip() else ""
     bounded_limit = max(1, min(int(limit), 200))
     bounded_offset = max(0, int(offset))
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
         _ensure_index_fresh(home, conn)
         rows = conn.execute(
             "SELECT * FROM entries "
@@ -473,8 +458,6 @@ def list_entries(
             ),
         ).fetchall()
         return [_row_to_entry(r) for r in rows]
-    finally:
-        conn.close()
 
 
 def _fts_query(query: str) -> str:
@@ -499,7 +482,6 @@ def search_entries(
     clean_q = query.strip()
     bounded_limit = max(1, min(int(limit), 50))
     bounded_offset = max(0, int(offset))
-    fetch_cap = min(bounded_offset + bounded_limit, 500)
     if not clean_q:
         return list_entries(
             home,
@@ -522,48 +504,56 @@ def search_entries(
         clean_to, clean_to,
     )
 
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
         _ensure_index_fresh(home, conn)
         found: list[PilotLogEntry] = []
-        seen_ids: set[str] = set()
         fts_expr = _fts_query(clean_q)
         if fts_expr:
             rows = conn.execute(
-                "SELECT e.* FROM entries e JOIN entries_fts f ON e.rowid = f.rowid "
+                "SELECT e.* FROM entries e JOIN entries_fts ON e.rowid = entries_fts.rowid "
                 "WHERE entries_fts MATCH ? "
                 "AND (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
                 "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
-                "ORDER BY bm25(entries_fts), e.ts DESC LIMIT ?",
-                (fts_expr, *filter_params, fetch_cap),
-            ).fetchall()
-            for row in rows:
-                entry = _row_to_entry(row)
-                found.append(entry)
-                seen_ids.add(entry.id)
-        if len(found) < fetch_cap:
-            # Unicode casefold fallback catches Cyrillic substrings and punctuation queries.
-            needle = clean_q.casefold()
-            rows = conn.execute(
-                "SELECT e.* FROM entries e "
-                "WHERE (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
-                "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
-                "ORDER BY e.ts DESC, e.id DESC LIMIT 500",
-                filter_params,
-            ).fetchall()
-            for row in rows:
-                entry = _row_to_entry(row)
-                if entry.id in seen_ids:
-                    continue
-                haystack = " ".join((entry.title, entry.body, entry.scope, " ".join(entry.tags))).casefold()
-                if needle in haystack:
-                    found.append(entry)
-                    seen_ids.add(entry.id)
-                    if len(found) >= fetch_cap:
-                        break
-        return found[bounded_offset : bounded_offset + bounded_limit]
-    finally:
-        conn.close()
+                "ORDER BY bm25(entries_fts), e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
+                (fts_expr, *filter_params, bounded_limit, bounded_offset),
+            )
+            found = [_row_to_entry(row) for row in rows]
+            if len(found) == bounded_limit:
+                return found
+            # The substring tail follows every ranked hit, including those on earlier pages.
+            if found:
+                bounded_offset = 0
+            elif bounded_offset:
+                ranked = conn.execute(
+                    "SELECT COUNT(*) FROM entries e JOIN entries_fts ON e.rowid = entries_fts.rowid "
+                    "WHERE entries_fts MATCH ? "
+                    "AND (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
+                    "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?)",
+                    (fts_expr, *filter_params),
+                ).fetchone()[0]
+                bounded_offset -= ranked
+
+        # Stream candidates: a rare substring may occur only in the oldest day file.
+        needle = clean_q.casefold()
+        rows = conn.execute(
+            "SELECT e.* FROM entries e "
+            "WHERE (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
+            "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
+            "AND (? = '' OR e.rowid NOT IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)) "
+            "ORDER BY e.ts DESC, e.id DESC",
+            (*filter_params, fts_expr, fts_expr),
+        )
+        for row in rows:
+            tags = json.loads(row["tags_json"])
+            if needle not in " ".join((row["title"], row["body"], row["scope"], *tags)).casefold():
+                continue
+            if bounded_offset:
+                bounded_offset -= 1
+                continue
+            found.append(_row_to_entry(row))
+            if len(found) == bounded_limit:
+                break
+        return found
 
 
 def update_entry(
@@ -579,60 +569,54 @@ def update_entry(
     scrubber: SecretScrubber | None = None,
 ) -> PilotLogEntry:
     """Operator-only edit of an existing PILOT LOG entry in its Markdown file."""
-    current = get_entry(home, entry_id)
-    if current is None:
-        raise ValueError(f"PILOT LOG entry not found: {entry_id}")
-    updated = PilotLogEntry(
-        id=current.id,
-        day=current.day,
-        ts=current.ts,
-        kind=_normalize_kind(kind) if kind is not None else current.kind,
-        scope=_check_scrubbed(_normalize_scope(scope), scrubber) if scope is not None else current.scope,
-        title=(
-            _check_scrubbed(_normalize_text(title, field="title", max_len=160, single_line=True), scrubber)
-            if title is not None
-            else current.title
-        ),
-        body=(
-            _check_scrubbed(_normalize_text(body, field="body", max_len=4000), scrubber)
-            if body is not None
-            else current.body
-        ),
-        tags=tuple(_check_scrubbed(t, scrubber) for t in _normalize_tags(tags)) if tags is not None else current.tags,
-        by=current.by,
-        event_id=current.event_id,
-        task_id=task_id.strip()[:64] if task_id is not None else current.task_id,
-    )
-    path = _day_file(home, current.day)
-    entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
-    replaced = [updated if e.id == entry_id else e for e in entries]
-    atomic_write_text(path, _render_day_file(current.day, replaced))
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
+        current = _get_entry(home, conn, entry_id)
+        if current is None:
+            raise ValueError(f"PILOT LOG entry not found: {entry_id}")
+        updated = replace(
+            current,
+            kind=_normalize_kind(kind) if kind is not None else current.kind,
+            scope=_check_scrubbed(_normalize_scope(scope), scrubber) if scope is not None else current.scope,
+            title=(
+                _check_scrubbed(_normalize_text(title, field="title", max_len=160, single_line=True), scrubber)
+                if title is not None
+                else current.title
+            ),
+            body=(
+                _check_scrubbed(_normalize_text(body, field="body", max_len=4000), scrubber)
+                if body is not None
+                else current.body
+            ),
+            tags=(
+                tuple(_check_scrubbed(t, scrubber) for t in _normalize_tags(tags))
+                if tags is not None
+                else current.tags
+            ),
+            task_id=task_id.strip()[:64] if task_id is not None else current.task_id,
+        )
+        path = _day_file(home, current.day)
+        entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
+        replaced = [updated if e.id == entry_id else e for e in entries]
+        atomic_write_text(path, _render_day_file(current.day, replaced))
         _ensure_index_fresh(home, conn)
-    finally:
-        conn.close()
-    return updated
+        return updated
 
 
 def delete_entry(home: Path, entry_id: str) -> bool:
     """Operator-only removal of an entry from its daily Markdown file."""
-    current = get_entry(home, entry_id)
-    if current is None:
-        return False
-    path = _day_file(home, current.day)
-    entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
-    remaining = [e for e in entries if e.id != entry_id]
-    if remaining:
-        atomic_write_text(path, _render_day_file(current.day, remaining))
-    else:
-        path.unlink(missing_ok=True)
-    conn = _open_index(home)
-    try:
+    with _locked_index(home) as conn:
+        current = _get_entry(home, conn, entry_id)
+        if current is None:
+            return False
+        path = _day_file(home, current.day)
+        entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
+        remaining = [e for e in entries if e.id != entry_id]
+        if remaining:
+            atomic_write_text(path, _render_day_file(current.day, remaining))
+        else:
+            path.unlink(missing_ok=True)
         _ensure_index_fresh(home, conn)
-    finally:
-        conn.close()
-    return True
+        return True
 
 
 def tool_append(
@@ -672,7 +656,7 @@ _TOOL_SEARCH_MAX_CHARS = 10_500
 
 
 def tool_search(home: Path, args: dict[str, Any]) -> str:
-    """Thin ROOT tool handler for pilot_log_search with explicit pagination and byte budget."""
+    """Thin ROOT tool handler for pilot_log_search with explicit pagination and character budget."""
     raw_limit = args.get("limit", 15)
     limit = int(raw_limit) if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) else 15
     bounded_limit = min(max(limit, 1), 20)
