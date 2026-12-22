@@ -47,6 +47,25 @@ def test_workbench_manifest_parses_template_and_rejects_traversal(tmp_path: Path
         WorkbenchManifest.load(bad_wb)
 
 
+@pytest.mark.parametrize("key, value", [
+    ("broker_sandbox", "bwrap"),
+    ("broker_sandbox", "auto"),
+    ("skill_creds", {"proj/read": ["read.json"]}),
+    ("egress_allowlist", ["example.org"]),
+])
+def test_legacy_restrictions_cannot_silently_grant_host_access(tmp_path: Path, key: str, value: object) -> None:
+    raw = {"workbench": {"id": "proj"}, "security": {key: value}}
+    with pytest.raises(ValueError, match=key):
+        KernelConfig.from_dict(tmp_path, raw)
+    with pytest.raises(ValueError, match=key):
+        WorkbenchManifest.from_dict(tmp_path, raw)
+
+
+def test_legacy_empty_workbench_allowlist_remains_compatible(tmp_path: Path) -> None:
+    raw = {"workbench": {"id": "proj"}, "security": {"egress_allowlist": [], "skill_creds": {}}}
+    assert WorkbenchManifest.from_dict(tmp_path, raw).id == "proj"
+
+
 def test_evi_workbench_mount_updates_kernel_toml_and_index_without_mutating_active_zone_a(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

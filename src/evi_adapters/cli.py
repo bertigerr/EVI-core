@@ -1824,10 +1824,7 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
             if getattr(args, "api_key_ref", None) is not None:
                 ref = str(args.api_key_ref).strip()
                 if ref and not is_supported_secret_ref(ref):
-                    raise ValueError(
-                        "api_key_ref must start with env://, file://, keyring://, pass://, op://, "
-                        "systemd-creds://, or vault://"
-                    )
+                    raise ValueError("api_key_ref must start with env:// or file://")
                 updates["api_key_ref"] = ref
             if args.window > 0:
                 updates["context_window_tokens"] = int(args.window)

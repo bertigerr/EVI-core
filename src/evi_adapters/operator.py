@@ -283,6 +283,11 @@ def security_audit(home: str | None) -> dict[str, Any]:
     if cfg.security.trusted_local_workers:
         names = ", ".join(cfg.security.trusted_local_workers)
         warnings.append(f"Trusted local (unsandboxed) workers enabled for: {names}")
+    if cfg.security.broker_skills:
+        warnings.append(
+            "Approved broker skills run on the host without per-skill credential or network isolation. "
+            "Review security.broker_skills before using this node."
+        )
     if cfg.security.bash_mode == "bwrap" and not bwrap_ok:
         high.append(f"security.bash_mode='bwrap' requires working user namespaces ({bwrap_detail})")
     if cfg.root.allow_insecure_http:

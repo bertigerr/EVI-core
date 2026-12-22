@@ -419,20 +419,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
                 "for offline skills and isolated workers."
             ),
         })
-    if web_search_status == "blocked_after_private_recall_until_rotate":
-        unlockable.append({
-            "feature": "web_search",
-            "status": "temporarily_locked",
-            "why": (
-                "Private memory recall (mem_search or pilot_log_search) ran in this epoch, "
-                "so outbound web_search is locked to prevent data leakage."
-            ),
-            "next_step": (
-                "Rotate to a fresh epoch (`/rotate` in CLI, or Rotate in the UI Model Monitor) "
-                "to re-enable web_search."
-            ),
-        })
-    elif web_search_status == "not_configured":
+    if web_search_status == "not_configured":
         unlockable.append({
             "feature": "web_search",
             "status": "not_configured",

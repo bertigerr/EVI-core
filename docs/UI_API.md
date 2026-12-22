@@ -25,7 +25,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 3. **Browser token storage:** Keep the session token in client memory only (never `localStorage` or `sessionStorage`).
 4. **Strict Origin / CORS:** Loopback HTTP origins (`http://127.0.0.1:*`, `http://localhost:*`) and explicit `--ui-origin` values are allowed; all other `Origin` headers return `403`. Wildcard `*` is never sent.
 5. **Default headers:** Every response sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `Permissions-Policy: camera=(), microphone=(), geolocation=()`.
-6. **Method allowlist & bounds:** Only `GET`, `POST`, and `OPTIONS` are accepted (`405` otherwise). JSON request bodies are capped at 256 KiB (`413`); binary file uploads to `POST /api/v1/attachments` are capped at 16 MiB (`413`) with `X-EVI-Filename` allowed in CORS headers. Per-client rate limits apply (`429`).
+6. **Method allowlist & bounds:** Only `GET`, `POST`, and `OPTIONS` are accepted (`405` otherwise). JSON request bodies are capped at 256 KiB (`413`); binary file uploads to `POST /api/v1/attachments` are capped at 16 MiB (`413`) with `X-EVI-Filename` allowed in CORS headers. Repeated failed authentication and too many concurrent skill runs can return `429`. There is no general per-client request quota.
 
 ---
 

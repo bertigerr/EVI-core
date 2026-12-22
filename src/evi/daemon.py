@@ -146,7 +146,7 @@ def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()
     return ToolSpec(name=name, description=desc, input_schema=schema)
 
 MEM_TOOL = _spec("mem_search", "Search scoped local memory (past epochs, state, PILOT LOG, workbench docs) as data. "
-                 "Private recall blocks web_search until session_rotate.",
+                 "Never include private recall in public web searches.",
                  {"query": "string", "workbench": "string", "from": "string", "to": "string"}, ("query",))
 FS_LIST_TOOL = _spec("fs_list", "Read-only dir listing inside workbench/scratch (hides .creds/).",
                      {"workbench": "string", "path": "string"})

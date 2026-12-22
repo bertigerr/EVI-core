@@ -207,6 +207,7 @@ class WorkbenchManifest:
     def from_dict(cls, wb_dir: Path, raw: Mapping[str, Any], *, fallback_id: str = "") -> WorkbenchManifest:
         wb_tb, tb_tb = _as_table(raw.get("workbench")), _as_table(raw.get("toolbox"))
         ver_tb, sec_tb = _as_table(raw.get("verification")), _as_table(raw.get("security"))
+        _check_legacy_broker_settings(sec_tb)
         wb_id = str(wb_tb.get("id", fallback_id)).strip()
         if not WB_ID_RE.match(wb_id):
             raise ValueError(f"Invalid workbench.id={wb_id!r}; expected alphanumeric slug")
@@ -284,6 +285,7 @@ class KernelConfig:
         root_tb, sup_tb, sec_tb = _as_table(raw.get("root")), _as_table(raw.get("supervisor")), _as_table(
             raw.get("security")
         )
+        _check_legacy_broker_settings(sec_tb)
         if (bash_mode := str(sec_tb.get("bash_mode", "disabled"))) not in SUPPORTED_BASH_MODES:
             raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
         skill_policies = _parse_skill_policies(sec_tb.get("skill_policies"))
@@ -406,6 +408,15 @@ def _as_table(val: Any) -> Mapping[str, Any]:
 
 def _str_tuple(raw: Any) -> tuple[str, ...]:
     return tuple(str(x).strip() for x in raw if str(x).strip()) if isinstance(raw, list) else ()
+
+def _check_legacy_broker_settings(security: Mapping[str, Any]) -> None:
+    """Do not silently run an old, explicitly restricted broker configuration on the host."""
+    for key in ("skill_creds", "egress_allowlist"):
+        if security.get(key):
+            raise ValueError(f"security.{key} is no longer enforced; review broker permissions before removing it")
+    if security.get("broker_sandbox", "host") != "host":
+        raise ValueError("security.broker_sandbox is no longer supported; approved broker skills run on the host")
+
 
 def _parse_skill_policies(raw: Any) -> tuple[tuple[str, str], ...]:
     if raw is None:

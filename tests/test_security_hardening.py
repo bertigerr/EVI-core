@@ -319,6 +319,7 @@ def test_skill_policies_and_untrusted_workstation_framing(
     mount_workbench(home, wb)
     add_broker_skill(home, "ws/mail")
     cfg_path = home / "kernel.toml"
+    assert any("broker skills run on the host" in w for w in security_audit(str(home))["warnings"])
 
     # 1. Default allow policy wraps evi.workstation.v1 JSON as untrusted external data
     with open_runtime(home, llm=_ScriptedLLM([])) as rt:
