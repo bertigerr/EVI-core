@@ -67,7 +67,11 @@ from evi_adapters import (
     setup_flow,
     skills,
     tasks,
+    ui_browser,
+    ui_files,
+    ui_terminal,
     workbench_sdk,
+    ws_stdlib,
 )
 
 DEFAULT_UI_PORT = 7700
@@ -133,6 +137,10 @@ _WB_ACTION_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/(sync|check|approve-br
 _WB_SCAFFOLD_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/skills/scaffold$")
 _STAGED_SHOW_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)$")
 _STAGED_ACTION_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)/(test|approve|reject)$")
+_WS_TERMINAL_RE = re.compile(r"^/api/v1/ws/terminal/([a-zA-Z0-9_-]{4,64})$")
+_WS_BROWSER_RE = re.compile(r"^/api/v1/ws/browser/([a-zA-Z0-9_-]{4,64})$")
+_TERM_CLOSE_RE = re.compile(r"^/api/v1/terminal/([a-zA-Z0-9_-]{4,64})/close$")
+_BRW_ACTION_RE = re.compile(r"^/api/v1/browser/([a-zA-Z0-9_-]{4,64})/(snapshot|close)$")
 
 
 def _is_provider_connected(cfg: KernelConfig) -> bool:
@@ -261,6 +269,8 @@ class UIBackend:
         allowed_origins: Sequence[str] = (),
         token: str | None = None,
         model_transport: TransportFn | None = None,
+        enable_terminal: bool = False,
+        browser_cdp_url: str = "",
     ) -> None:
         self.rt = rt
         self.home = rt.config.home
@@ -270,6 +280,9 @@ class UIBackend:
         self.allowed_origins = frozenset(_normalize_origin(o) for o in allowed_origins if o.strip())
         self.model_transport: TransportFn = model_transport or http.stdlib_http_transport
         self.bus = UIEventBus()
+        self.ws_tickets = ws_stdlib.WSTicketRegistry()
+        self.terminals = ui_terminal.TerminalManager(allow_host_override=enable_terminal)
+        self.browser = ui_browser.BrowserManager(cdp_url_override=browser_cdp_url)
         self.auth_limiter = _RateLimiter(limit=MAX_AUTH_FAILURES_PER_WINDOW)
         self.bug_limiter = _RateLimiter(limit=5)
         self._skill_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SKILL_RUNS)
@@ -303,6 +316,9 @@ class UIBackend:
         with self._token_lock:
             self.token = new_token
             self.bus.revoke_all()
+        self.ws_tickets.revoke_all()
+        self.terminals.revoke_all()
+        self.browser.revoke_all()
         self.rt.register_secret(new_token)
         self.rt.set_client_surface("*", None)
         return {"rotated": True, "token_path": str(self.token_path)}
@@ -735,7 +751,139 @@ class UIBackend:
 
     def get_capabilities(self) -> dict[str, Any]:
         cfg = self._load_cfg()
-        return capabilities.collect_capabilities(cfg)
+        out = capabilities.collect_capabilities(cfg)
+        out["surfaces"] = {
+            "files": True,
+            "terminal": self.terminals.effective_mode(cfg),
+            "browser": self.browser.effective_mode(cfg),
+        }
+        return out
+
+    # ---- Operator Terminal & Embedded Browser endpoints ----
+
+    def create_terminal_session(self, body: Mapping[str, Any], *, session_gen: int) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        try:
+            sess = self.terminals.create_session(
+                cfg,
+                requested_mode=str(body.get("mode") or ""),
+                workbench=str(body.get("workbench") or ""),
+                pid=str(body.get("pid") or ""),
+                cols=int(body.get("cols", 100) or 100),
+                rows=int(body.get("rows", 30) or 30),
+                session_gen=session_gen,
+            )
+        except (ValueError, RuntimeError, SandboxViolationError) as exc:
+            raise _ActionError(self._scrubber().scrub(str(exc))) from None
+        ticket = self.ws_tickets.issue("terminal", sess.session_id, session_gen)
+        return {
+            "session_id": sess.session_id,
+            "ws_ticket": ticket,
+            "mode": sess.mode,
+            "cwd_label": sess.cwd_label,
+        }
+
+    def close_terminal_session(self, session_id: str) -> dict[str, Any]:
+        return {"closed": self.terminals.close_session(session_id)}
+
+    def create_browser_tab(self, body: Mapping[str, Any], *, session_gen: int) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        try:
+            tab = self.browser.create_tab(
+                cfg,
+                url=str(body.get("url") or "about:blank"),
+                width=int(body.get("width", 1280) or 1280),
+                height=int(body.get("height", 800) or 800),
+                dpr=float(body.get("dpr", 1.0) or 1.0),
+                session_gen=session_gen,
+            )
+        except (ValueError, RuntimeError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(self._scrubber().scrub(str(exc))) from None
+        ticket = self.ws_tickets.issue("browser", tab.tab_id, session_gen)
+        return {
+            "tab_id": tab.tab_id,
+            "ws_ticket": ticket,
+            "url": tab.url,
+            "title": tab.title,
+        }
+
+    def browser_tab_action(self, tab_id: str, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        if action == "close":
+            return {"closed": self.browser.close_tab(tab_id)}
+        tab = self.browser.get_tab(tab_id)
+        if tab is None or tab.closed:
+            raise FileNotFoundError("Browser tab not found")
+        mode = str(body.get("mode") or "text").strip().lower()
+        scrubber = self._scrubber()
+        if mode == "screenshot":
+            png_bytes = tab.capture_screenshot_png()
+            saved = self.upload_attachment(
+                filename=f"browser-{tab_id}.png",
+                data=png_bytes,
+                mime="image/png",
+            )
+            return {"attachment": saved["attachment"], "title": tab.title, "url": scrubber.scrub(tab.url)}
+        if mode == "text":
+            title, url, wrapped = tab.extract_text_snapshot(scrubber)
+            saved = self.upload_attachment(
+                filename=f"browser-{tab_id}.txt",
+                data=wrapped.encode("utf-8"),
+                mime="text/plain",
+            )
+            return {
+                "attachment": saved["attachment"],
+                "title": scrubber.scrub(title),
+                "url": scrubber.scrub(url),
+                "preview": wrapped[:500],
+            }
+        raise ValueError("Unsupported snapshot mode (expected 'text' or 'screenshot')")
+
+    # ---- Workbench file browsing / editing endpoints ----
+
+    def get_files_tree(self, *, workbench: str, path: str = "") -> dict[str, Any]:
+        cfg = self._load_cfg()
+        return ui_files.list_workbench_tree(cfg, workbench, path)
+
+    def get_file_text(self, *, workbench: str, path: str) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        return ui_files.read_workbench_text(cfg, workbench, path, scrubber=self._scrubber())
+
+    def get_file_raw(self, *, workbench: str, path: str) -> tuple[bytes, str, str, str]:
+        cfg = self._load_cfg()
+        return ui_files.read_workbench_raw(cfg, workbench, path)
+
+    def write_file_text(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        wb = str(body.get("workbench") or "").strip()
+        rel_path = str(body.get("path") or "").strip()
+        content = body.get("content")
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        base_sha = str(body.get("base_sha256") or "")
+        create = bool(body.get("create", False))
+        force = bool(body.get("force", False))
+        res = ui_files.write_workbench_text(
+            cfg,
+            wb,
+            rel_path,
+            content,
+            base_sha256=base_sha,
+            create=create,
+            force=force,
+        )
+        scrubber = self._scrubber()
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            run_id = db.start_run(f"ui-file:{wb}/{res['path']}")
+            op = db.intent(
+                run_id,
+                "ui_file_write",
+                f"{wb}/{res['path']}",
+                f"workbench:{wb}",
+                "ui",
+            )
+            db.outcome(op, "confirmed", str(res["sha256"]))
+            db.finish_run(run_id, "completed", str(res["sha256"]))
+        return res
 
     def get_attachments(self, *, limit: int = 50) -> dict[str, Any]:
         scrubber = self._scrubber()
@@ -1612,12 +1760,23 @@ class UIBackend:
     # ---- Write / control endpoints (durable inbox_queue IPC) ----
 
     def enqueue_chat(
-        self, text: str, *, attachments: Sequence[str] = (), surface: str = "ui"
+        self,
+        text: str,
+        *,
+        attachments: Sequence[str] = (),
+        surface: str = "ui",
+        active_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         cleaned = text.strip()
         if not cleaned or len(cleaned) > MAX_CHAT_CHARS:
             raise ValueError("Message text must be 1..32768 characters")
         clean_surface = self_guide.normalize_surface_id(surface, default="ui")
+        if active_context is not None:
+            cfg = self._load_cfg()
+            ctx_tag = ui_files.format_active_context_tag(cfg, active_context)
+            cleaned = f"{ctx_tag}\n{cleaned}"
+            if len(cleaned) > MAX_CHAT_CHARS + 512:
+                raise ValueError("Message text exceeds size limit with active_context")
         dedup_ids: list[str] = []
         seen_raw: set[str] = set()
         for raw_id in attachments:
@@ -1789,12 +1948,23 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Max-Age", "600")
 
     def _send_bytes(
-        self, status: int, data: bytes, *, content_type: str, filename: str, origin: str = ""
+        self,
+        status: int,
+        data: bytes,
+        *,
+        content_type: str,
+        filename: str,
+        origin: str = "",
+        extra_headers: Mapping[str, str] | None = None,
     ) -> None:
+        safe_name = re.sub(r'["\r\n\\]', "_", filename) or "download.bin"
         self.send_response(status)
         self._send_security_headers(origin)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -1853,13 +2023,13 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self._auth_gen: int | None = gen
         return True, origin
 
-    def _read_json_body(self, origin: str) -> dict[str, Any] | None:
+    def _read_json_body(self, origin: str, *, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length", "0").strip()
         if not raw_len.isdigit():
             self._send_json(400, {"error": "invalid_length", "message": "Invalid Content-Length"}, origin=origin)
             return None
         length = int(raw_len)
-        if length > MAX_JSON_BODY_BYTES:
+        if length > max_bytes:
             self._send_json(413, {"error": "payload_too_large", "message": "Payload too large"}, origin=origin)
             return None
         if length == 0:
@@ -1885,14 +2055,78 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _serve_websocket(self, scope: str, resource_id: str, query: dict[str, list[str]]) -> None:
+        backend = self.server.backend
+        origin = str(self.headers.get("Origin", "")).strip()
+        if origin and not backend.origin_allowed(origin):
+            self._send_json(403, {"error": "forbidden_origin", "message": "Origin not allowed"})
+            return
+        if "token" in query or "access_token" in query or "ticket" in query:
+            self._send_json(400, {"error": "token_in_query", "message": "Never pass credentials in URL query"})
+            return
+        client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+        try:
+            ws = ws_stdlib.upgrade_server_websocket(
+                self,
+                max_payload=4 * 1024 * 1024 if scope == "browser" else 1_048_576,
+            )
+        except ws_stdlib.WSProtocolError:
+            self._send_json(400, {"error": "invalid_websocket", "message": "Invalid WebSocket upgrade"}, origin=origin)
+            return
+        try:
+            opcode, raw = ws.recv_message(timeout=5.0)
+            if opcode != ws_stdlib.OP_TEXT:
+                backend.auth_limiter.allow(client_ip)
+                ws.close(4401, "Expected auth frame")
+                return
+            auth_msg = json.loads(raw.decode("utf-8"))
+            ticket = str(auth_msg.get("ticket") or "") if isinstance(auth_msg, dict) else ""
+            if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
+                backend.auth_limiter.allow(client_ip)
+                ws.close(4401, "Expected auth frame")
+                return
+            current_gen = backend.bus.generation
+            if not backend.ws_tickets.consume(ticket, scope=scope, resource_id=resource_id, current_gen=current_gen):
+                if not backend.auth_limiter.allow(client_ip):
+                    ws.close(4429, "Too many failed auth attempts")
+                    return
+                ws.close(4401, "Invalid or expired WebSocket ticket")
+                return
+        except (TimeoutError, ValueError, ws_stdlib.WSClosedError, ws_stdlib.WSProtocolError, OSError):
+            ws.close(4401, "WebSocket auth failed")
+            return
+
+        def is_gen_valid(expected_gen: int) -> bool:
+            return backend.bus.generation == expected_gen
+
+        if scope == "terminal":
+            backend.terminals.bridge_websocket(
+                resource_id,
+                ws,
+                is_gen_valid=is_gen_valid,
+                scrubber=backend._scrubber(),
+            )
+        elif scope == "browser":
+            backend.browser.bridge_websocket(
+                resource_id,
+                ws,
+                is_gen_valid=is_gen_valid,
+            )
+
     def do_GET(self) -> None:
         self._req_started = time.monotonic()
         parsed = urlsplit(self.path)
         query = parse_qs(parsed.query, keep_blank_values=False)
+        path = parsed.path.rstrip("/") or "/"
+        if (m := _WS_TERMINAL_RE.fullmatch(path)) is not None:
+            self._serve_websocket("terminal", m.group(1), query)
+            return
+        if (m := _WS_BROWSER_RE.fullmatch(path)) is not None:
+            self._serve_websocket("browser", m.group(1), query)
+            return
         ok, origin = self._check_origin_and_auth(query)
         if not ok:
             return
-        path = parsed.path.rstrip("/") or "/"
         backend = self.server.backend
         try:
             if path == "/api/v1/state":
@@ -1947,6 +2181,40 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/v1/workbenches":
                 self._send_json(200, backend.get_workbenches(), origin=origin)
+                return
+            if path == "/api/v1/files/tree":
+                self._send_json(
+                    200,
+                    backend.get_files_tree(
+                        workbench=(query.get("workbench") or [""])[0],
+                        path=(query.get("path") or [""])[0],
+                    ),
+                    origin=origin,
+                )
+                return
+            if path == "/api/v1/files/read":
+                self._send_json(
+                    200,
+                    backend.get_file_text(
+                        workbench=(query.get("workbench") or [""])[0],
+                        path=(query.get("path") or [""])[0],
+                    ),
+                    origin=origin,
+                )
+                return
+            if path == "/api/v1/files/raw":
+                raw_bytes, mime, fname, sha256 = backend.get_file_raw(
+                    workbench=(query.get("workbench") or [""])[0],
+                    path=(query.get("path") or [""])[0],
+                )
+                self._send_bytes(
+                    200,
+                    raw_bytes,
+                    content_type=mime,
+                    filename=fname,
+                    origin=origin,
+                    extra_headers={"X-EVI-File-SHA256": sha256},
+                )
                 return
             if path == "/api/v1/capabilities":
                 self._send_json(200, backend.get_capabilities(), origin=origin)
@@ -2050,11 +2318,29 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/attachments":
             self._handle_upload_attachment(origin)
             return
-        body = self._read_json_body(origin)
+        max_body = (ui_files.MAX_UI_TEXT_FILE_BYTES + 4096) if path == "/api/v1/files/write" else MAX_JSON_BODY_BYTES
+        body = self._read_json_body(origin, max_bytes=max_body)
         if body is None:
             return
         backend = self.server.backend
         try:
+            if path == "/api/v1/files/write":
+                self._send_json(200, backend.write_file_text(body), origin=origin)
+                return
+            if path == "/api/v1/terminal/sessions":
+                gen = int(getattr(self, "_auth_gen", backend.bus.generation))
+                self._send_json(201, backend.create_terminal_session(body, session_gen=gen), origin=origin)
+                return
+            if (m := _TERM_CLOSE_RE.fullmatch(path)) is not None:
+                self._send_json(200, backend.close_terminal_session(m.group(1)), origin=origin)
+                return
+            if path == "/api/v1/browser/tabs":
+                gen = int(getattr(self, "_auth_gen", backend.bus.generation))
+                self._send_json(201, backend.create_browser_tab(body, session_gen=gen), origin=origin)
+                return
+            if (m := _BRW_ACTION_RE.fullmatch(path)) is not None:
+                self._send_json(200, backend.browser_tab_action(m.group(1), m.group(2), body), origin=origin)
+                return
             if path == "/api/v1/chat":
                 text = body.get("text")
                 if not isinstance(text, str):
@@ -2066,9 +2352,15 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     if not isinstance(raw_atts, list) or not all(isinstance(x, str) for x in raw_atts):
                         raise ValueError("attachments must be a list of file IDs")
                     att_ids = [x.strip() for x in raw_atts if x.strip()]
-                self._send_json(
-                    202, backend.enqueue_chat(text, attachments=att_ids, surface=surface), origin=origin
+                raw_ctx = body.get("active_context")
+                if raw_ctx is not None and not isinstance(raw_ctx, Mapping):
+                    raise ValueError("active_context must be an object")
+                res = (
+                    backend.enqueue_chat(text, attachments=att_ids, surface=surface, active_context=raw_ctx)
+                    if raw_ctx is not None
+                    else backend.enqueue_chat(text, attachments=att_ids, surface=surface)
                 )
+                self._send_json(202, res, origin=origin)
                 return
             if path == "/api/v1/client/surface":
                 self._send_json(200, backend.register_client_surface(body), origin=origin)
@@ -2145,6 +2437,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(202, backend.enqueue_worker_action(m.group(1), action, answer=answer), origin=origin)
                 return
             self._send_json(404, {"error": "not_found", "message": "Endpoint not found"}, origin=origin)
+        except ui_files.FileConflictError as exc:
+            self._send_json(
+                409,
+                {
+                    "error": "conflict",
+                    "message": "File changed on disk since it was opened",
+                    "current_sha256": exc.current_sha256,
+                },
+                origin=origin,
+            )
         except setup_flow.SetupError as exc:
             self._send_json(
                 400,
@@ -2222,6 +2524,8 @@ def serve_ui(
     port: int = DEFAULT_UI_PORT,
     allowed_origins: Sequence[str] = (),
     model_transport: TransportFn | None = None,
+    enable_terminal: bool = False,
+    browser_cdp_url: str = "",
 ) -> Iterator[tuple[int, Path, Callable[[], None]]]:
     """Start the loopback 127.0.0.1 HTTP+SSE UI server alongside KernelRuntime.
 
@@ -2230,7 +2534,13 @@ def serve_ui(
     """
     if not (0 <= port <= 65535):
         raise ValueError("UI port must be in 0..65535")
-    backend = UIBackend(rt, allowed_origins=allowed_origins, model_transport=model_transport)
+    backend = UIBackend(
+        rt,
+        allowed_origins=allowed_origins,
+        model_transport=model_transport,
+        enable_terminal=enable_terminal,
+        browser_cdp_url=browser_cdp_url,
+    )
     server = _UIHTTPServer(("127.0.0.1", port), backend)
     bound_port = int(server.server_address[1])
     token_path = rt.config.home / "runtime" / "ui.token"
@@ -2246,6 +2556,9 @@ def serve_ui(
     finally:
         _LOG.info("UI HTTP server stopping")
         rt.event_sink = prev_sink
+        backend.ws_tickets.revoke_all()
+        backend.terminals.revoke_all()
+        backend.browser.shutdown()
         backend.bus.close()
         server.shutdown()
         server.server_close()

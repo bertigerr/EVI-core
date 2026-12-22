@@ -430,6 +430,16 @@ def build_parser() -> argparse.ArgumentParser:
                 "--ui-origin", action="append", default=[],
                 help="Additional allowed Origin for --ui CORS (repeatable)",
             )
+            client.add_argument(
+                "--enable-terminal",
+                action="store_true",
+                help="Opt in to interactive host-shell PTY terminals in Active Space (--ui only)",
+            )
+            client.add_argument(
+                "--browser-cdp",
+                default="",
+                help="Loopback CDP endpoint (e.g. http://127.0.0.1:9222) for Active Space embedded browser",
+            )
         if command in {"result", "kill", "review", "approve", "resume"}:
             client.add_argument("pid")
         if command == "resume":

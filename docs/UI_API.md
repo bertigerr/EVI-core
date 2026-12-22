@@ -37,7 +37,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | --- | --- | --- | --- |
 | `GET /api/v1/state` | — | `200` state object | Thin status bar (`version`, `node_name`, `node_profile`, `node_accent`, `operator_name`, `entity_name`, `connected`, `onboarding_needed`, `provider`, `model`, `auth`, `epoch_id`, `ctx_pct`, `kv_hit_pct`, `cached_tokens`, `reasoning_tokens`, `soft_rotate_due`, `hard_oom_active`, `mounts`, `telegram_enabled`, `busy`) |
 | `GET /api/v1/messages` | `?limit=50` (1..200) | `200 {messages: [...]}` | Chronological scrubbed chat history (`id, ts, role, channel, epoch_id, event_id, text`) |
-| `POST /api/v1/chat` | `{"text": "...", "attachments"?: ["att_..."], "surface"?: "evi-ui-v2"}` | `202 {event_id, queued}` | Enqueue user message with optional validated attachment IDs and client surface ID (non-blocking; stream tokens from `/api/v1/events`) |
+| `POST /api/v1/chat` | `{"text": "...", "attachments"?: ["att_..."], "surface"?: "evi-ui-v2", "active_context"?: {"kind": "workbench_file", "workbench", "path", "start_line"?, "end_line"?}}` | `202 {event_id, queued}` | Enqueue user message with optional validated attachment IDs, client surface ID, and Active Space workbench file reference (Zone C only; KV-cache untouched) |
 | `POST /api/v1/chat/cancel` | `{}` | `200 {cancelled: bool}` | Cooperatively abort an in-flight streaming LLM turn |
 | `POST /api/v1/rotate` | `{"note": "..."}` | `202 {event_id, queued}` | Trigger clean epoch rotation (`hot_rotate`) |
 | `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `thinking_delta`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `model_switched`, `setup_completed`, `config_reloaded`, `turn_done`, `turn_error`, `: ping`) |
@@ -81,6 +81,22 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | `POST /api/v1/attachments` | Raw binary + `X-EVI-Filename` (<=16 MiB) or JSON `{"filename", "content_base64", "mime"?}` | `201 {attachment: {id, kind, name, size, sha256, mime, source, created_at}}` | Store a validated attachment (`0600`) for read-only `/inbox` mounting |
 | `GET /api/v1/artifacts` | `?limit=50` | `200 {artifacts: [...]}` | List validated files emitted by skills into `/outbox` |
 | `GET /api/v1/artifacts/<id>` | — | `200` binary stream (`Content-Disposition: attachment`) | Download a SHA-256-verified skill artifact (`nosniff`, `CSP: default-src 'none'`) |
+
+### Active Space Surfaces (Files, Terminal & Embedded Browser)
+
+| Method & Path | Body / Query | Response | Purpose |
+| --- | --- | --- | --- |
+| `GET /api/v1/files/tree` | `?workbench=<id>&path=<rel>` | `200 {workbench, path, entries, truncated}` | List one directory level of a mounted workbench (skips `.creds/`, `.env*`, symlinks, and `sensitive_path()`) |
+| `GET /api/v1/files/read` | `?workbench=<id>&path=<rel>` | `200 {workbench, path, size, sha256, mime, content, truncated, scrubbed}` | Read UTF-8 text file (up to 2 MiB, `O_NOFOLLOW`, `SecretScrubber`) |
+| `GET /api/v1/files/raw` | `?workbench=<id>&path=<rel>` | `200` binary stream (`X-EVI-File-SHA256`, `nosniff`) | Preview allowlisted binary media (`.pdf`, `.png`, `.jpg`, `.webp`, `.gif`, `.avif`, `.svg`, up to 32 MiB, magic-byte validated) |
+| `POST /api/v1/files/write` | `{"workbench", "path", "content", "base_sha256"?, "create"?, "force"?}` | `200 {workbench, path, size, sha256, saved}` or `409 {error: "conflict", current_sha256}` | Optimistically locked atomic write (up to 2 MiB, `O_NOFOLLOW`, audited in `operations`) |
+| `POST /api/v1/terminal/sessions` | `{"mode"?: "workbench_bwrap"\|"host"\|"sortie", "workbench"?, "pid"?, "cols"?, "rows"?}` | `201 {session_id, ws_ticket, mode, cwd_label}` | Start an operator PTY terminal (`host` requires opt-in `--enable-terminal` or `[ui].terminal_mode="host"`) or read-only `sortie` log stream |
+| `GET /api/v1/ws/terminal/<id>` | WS Upgrade + first frame `{"type":"auth","ticket":"..."}` | `101 Switching Protocols` | Full-duplex PTY stream (binary I/O + JSON `{"type":"resize","cols","rows"}`); killed on `session/rotate` |
+| `POST /api/v1/terminal/<id>/close` | `{}` | `200 {closed: bool}` | Terminate an active terminal session and release its PTY |
+| `POST /api/v1/browser/tabs` | `{"url"?, "width"?, "height"?, "dpr"?}` | `201 {tab_id, ws_ticket, url, title}` | Open an isolated Chromium CDP tab (`$EVI_HOME/browser-profile` or loopback `--browser-cdp`) |
+| `GET /api/v1/ws/browser/<id>` | WS Upgrade + first frame `{"type":"auth","ticket":"..."}` | `101 Switching Protocols` | Binary JPEG screencast frames (server→client) + JSON mouse/key/`insert_text`/navigation commands (client→server) |
+| `POST /api/v1/browser/<id>/snapshot` | `{"mode": "text"\|"screenshot"}` | `200 {attachment, title, url, preview?}` | Explicit operator-triggered page text (`<untrusted_external_data>`, scrubbed) or PNG screenshot saved as an attachment |
+| `POST /api/v1/browser/<id>/close` | `{}` | `200 {closed: bool}` | Close a CDP browser tab |
 
 ### Sidebar Tabs (Tasks, Pilot Log, Memory)
 
