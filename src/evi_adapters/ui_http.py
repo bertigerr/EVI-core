@@ -57,6 +57,7 @@ from evi.db import KernelDB, utc_now_iso
 from evi.model import LLMError, StreamEvent, TransportFn
 from evi.sandbox import SandboxViolationError, SecretScrubber, resolve_workbench_secrets_dir
 from evi_adapters import (
+    bug_report,
     capabilities,
     http,
     onboarding,
@@ -270,6 +271,7 @@ class UIBackend:
         self.model_transport: TransportFn = model_transport or http.stdlib_http_transport
         self.bus = UIEventBus()
         self.auth_limiter = _RateLimiter(limit=MAX_AUTH_FAILURES_PER_WINDOW)
+        self.bug_limiter = _RateLimiter(limit=5)
         self._skill_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SKILL_RUNS)
         self._model_cache_lock = threading.Lock()
         self._model_cache: tuple[tuple[str, str], float, list[dict[str, str]]] | None = None
@@ -1667,6 +1669,60 @@ class UIBackend:
             eid = db.enqueue_inbox(priority=0, source="operator", event_type="egress_grant", payload=payload)
         return {"granted": True, "queued": True, "approval_hash": clean, "ttl_sec": ttl, "event_id": eid}
 
+    def handle_bug_report(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Preview, save locally, or submit a sanitized bug report with recent core/UI logs."""
+        raw_desc = body.get("description", "")
+        if not isinstance(raw_desc, str):
+            raise ValueError("description must be a string")
+        description = raw_desc.strip()[:4000]
+        include_logs = body.get("include_logs", True)
+        if not isinstance(include_logs, bool):
+            raise ValueError("include_logs must be a boolean")
+        raw_hours = body.get("hours", bug_report.DEFAULT_LOG_HOURS)
+        if isinstance(raw_hours, bool) or not isinstance(raw_hours, int):
+            raise ValueError("hours must be an integer")
+        hours = max(1, min(raw_hours, bug_report.MAX_LOG_HOURS))
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise ValueError("dry_run must be a boolean")
+        local_only = body.get("local_only", False)
+        if not isinstance(local_only, bool):
+            raise ValueError("local_only must be a boolean")
+        if not dry_run and not local_only:
+            if not description:
+                raise ValueError("description is required to send a bug report")
+            if not self.bug_limiter.allow("bug"):
+                raise _ConcurrencyLimitError("Too many bug reports sent recently")
+        res = bug_report.submit_or_save_report(
+            str(self.home),
+            description,
+            logs=include_logs,
+            hours=hours,
+            local=local_only,
+            dry_run=dry_run,
+        )
+        if not dry_run:
+            _LOG.info(
+                "UI bug report delivery=%s hours=%d core_lines=%d ui_lines=%d",
+                res["delivery"],
+                res["hours"],
+                res["core_log_lines"],
+                res["ui_log_lines"],
+            )
+        return {
+            "ok": bool(res["ok"]),
+            "delivery": str(res["delivery"]),
+            "receipt": str(res["receipt"]),
+            "draft_name": str(res["draft_name"]),
+            "preview": str(res["preview"]),
+            "include_logs": bool(res["include_logs"]),
+            "hours": int(res["hours"]),
+            "core_log_lines": int(res["core_log_lines"]),
+            "ui_log_lines": int(res["ui_log_lines"]),
+            "bytes": int(res["bytes"]),
+            "inbox_configured": bool(res["inbox_configured"]),
+        }
+
     def enqueue_rotate(self, note: str = "") -> dict[str, Any]:
         scrubber = self._scrubber()
         payload = json.dumps({"note": scrubber.scrub(note.strip()[:240])}, ensure_ascii=False)
@@ -1743,6 +1799,24 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _log_http(self, status: int) -> None:
+        method = str(getattr(self, "command", "") or "?")
+        raw_path = str(getattr(self, "path", "") or "/")
+        route = raw_path.split("?", 1)[0][:120]
+        with suppress(Exception):
+            route = self.server.backend._scrubber().scrub(route)
+        safe_route = _CTRL_RE.sub("?", route)
+        started = getattr(self, "_req_started", None)
+        ms = int((time.monotonic() - started) * 1000) if isinstance(started, float) else 0
+        if status >= 500:
+            return
+        if status >= 400:
+            _LOG.warning("UI HTTP %d %s %s (%dms)", status, method, safe_route, ms)
+        elif method == "POST":
+            _LOG.info("UI HTTP %d %s %s (%dms)", status, method, safe_route, ms)
+        else:
+            _LOG.debug("UI HTTP %d %s %s (%dms)", status, method, safe_route, ms)
+
     def _send_json(self, status: int, payload: Mapping[str, Any], *, origin: str = "") -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -1751,6 +1825,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+        self._log_http(status)
 
     def _check_origin_and_auth(self, query: dict[str, list[str]]) -> tuple[bool, str]:
         origin = str(self.headers.get("Origin", "")).strip()
@@ -1811,6 +1886,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        self._req_started = time.monotonic()
         parsed = urlsplit(self.path)
         query = parse_qs(parsed.query, keep_blank_values=False)
         ok, origin = self._check_origin_and_auth(query)
@@ -1964,6 +2040,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
 
     def do_POST(self) -> None:
+        self._req_started = time.monotonic()
         parsed = urlsplit(self.path)
         query = parse_qs(parsed.query, keep_blank_values=False)
         ok, origin = self._check_origin_and_auth(query)
@@ -2055,6 +2132,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/v1/egress/grant":
                 self._send_json(200, backend.grant_egress_once(body), origin=origin)
+                return
+            if path == "/api/v1/bug":
+                self._send_json(200, backend.handle_bug_report(body), origin=origin)
                 return
             if (m := _DIFF_ACTION_RE.fullmatch(path)) is not None:
                 self._send_json(200, backend.decide_diff(m.group(1), m.group(2)), origin=origin)
@@ -2160,9 +2240,11 @@ def serve_ui(
     rt.event_sink = backend.on_kernel_event
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, name="ui-http", daemon=True)
     thread.start()
+    _LOG.info("UI HTTP server listening on 127.0.0.1:%d", bound_port)
     try:
         yield bound_port, token_path, lambda: (backend.refresh_state(), None)[1]
     finally:
+        _LOG.info("UI HTTP server stopping")
         rt.event_sink = prev_sink
         backend.bus.close()
         server.shutdown()

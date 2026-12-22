@@ -1,7 +1,10 @@
 import http.client
 import io
+import json
+import logging
 import sqlite3
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Thread
 from unittest.mock import MagicMock, Mock
@@ -11,8 +14,18 @@ import pytest
 
 from evi.config import init_evi_home
 from evi.daemon import KernelRuntime
+from evi.sandbox import SecretScrubber
 from evi_adapters import bug_report
 from evi_adapters.cli import main, run_chat_cli
+from evi_adapters.operator import (
+    CORE_LOG_NAME,
+    LOG_RETENTION_DAYS,
+    UI_LOG_NAME,
+    close_service_log_handlers,
+    configure_service_logging,
+)
+from evi_adapters.runtime import open_runtime
+from evi_adapters.ui_http import serve_ui
 from scripts.bug_inbox import inbox
 
 
@@ -164,3 +177,134 @@ def test_expected_errors_are_not_crashes(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setattr("evi_adapters.cli.run_chat_cli", Mock(side_effect=error))
     assert main(["chat", "--home", str(tmp_path)]) == 1
     send.assert_not_called()
+
+
+def test_core_service_log_rotation_and_scrubbing(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    scrubber = SecretScrubber(["super-secret-value-42"])
+    try:
+        log_path = configure_service_logging(home=home, scrubber=scrubber)
+        assert log_path == home / "logs" / CORE_LOG_NAME
+        assert log_path is not None and log_path.stat().st_mode & 0o077 == 0
+        file_handlers = [h for h in logging.getLogger().handlers if getattr(h, "_evi_file_log", False)]
+        assert len(file_handlers) == 1
+        assert getattr(file_handlers[0], "backupCount", None) == LOG_RETENTION_DAYS
+        logging.getLogger("evi_adapters.test").info(
+            "Start ok super-secret-value-42 Bearer abcdef1234567890\ninjected-line"
+        )
+    finally:
+        close_service_log_handlers()
+    written = (home / "logs" / CORE_LOG_NAME).read_text(encoding="utf-8")
+    assert "Start ok" in written
+    assert "super-secret-value-42" not in written
+    assert "abcdef1234567890" not in written
+    assert "\ninjected-line" not in written
+
+
+def test_log_window_filtering_cli_export_and_never_verbose_jsonl(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    logs = home / "logs"
+    logs.mkdir(exist_ok=True)
+    now = datetime.now(UTC)
+    old_ts = (now - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (logs / f"{CORE_LOG_NAME}.2026-12-19").write_text(
+        f"{old_ts} [INFO] evi_adapters.operator: three-day-old-entry\n",
+        encoding="utf-8",
+    )
+    (logs / CORE_LOG_NAME).write_text(
+        f"{recent_ts} [WARNING] evi_adapters.ui_http: UI HTTP 400 POST /api/v1/chat (12ms) sk-secretvalue999999\n",
+        encoding="utf-8",
+    )
+    (logs / UI_LOG_NAME).write_text(
+        json.dumps({"ts": (now - timedelta(hours=72)).isoformat(), "kind": "error", "error_name": "TypeError"}) + "\n"
+        + json.dumps({"ts": (now - timedelta(hours=1)).isoformat(), "kind": "error", "error_name": "RangeError",
+                      "source": "space.js", "line": 42}) + "\n",
+        encoding="utf-8",
+    )
+    (logs / "verbose.jsonl").write_text('{"chat":"TOP_SECRET_PRIVATE_CHAT"}\n', encoding="utf-8")
+
+    out_file = tmp_path / "exported.txt"
+    assert main(["logs", "export", "--home", str(home), "--hours", "24", "--out", str(out_file)]) == 0
+    exported = out_file.read_text(encoding="utf-8")
+    assert "UI HTTP 400 POST /api/v1/chat" in exported
+    assert "RangeError" in exported
+    assert "three-day-old-entry" not in exported
+    assert "TypeError" not in exported
+    assert "TOP_SECRET_PRIVATE_CHAT" not in exported
+    assert "sk-secretvalue999999" not in exported
+    assert str(home) not in exported
+
+    out_week = tmp_path / "week.txt"
+    assert main(["logs", "export", "--home", str(home), "--hours", "168", "--out", str(out_week)]) == 0
+    week_text = out_week.read_text(encoding="utf-8")
+    assert "three-day-old-entry" in week_text
+    assert "TypeError" in week_text
+
+    capsys.readouterr()
+    assert main(["logs", "paths", "--home", str(home)]) == 0
+    paths_json = json.loads(capsys.readouterr().out)
+    assert paths_json["core_log"].endswith(CORE_LOG_NAME)
+    assert paths_json["ui_log"].endswith(UI_LOG_NAME)
+    assert paths_json["retention_days"] == 7
+
+
+def test_ui_http_bug_endpoint_preview_local_and_send(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    logs = home / "logs"
+    logs.mkdir(exist_ok=True)
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (logs / CORE_LOG_NAME).write_text(f"{now_iso} [INFO] evi_adapters.operator: core-ready\n", encoding="utf-8")
+    (logs / UI_LOG_NAME).write_text(
+        json.dumps({"ts": datetime.now(UTC).isoformat(), "kind": "api", "route": "chat", "status": 500, "ms": 9})
+        + "\n",
+        encoding="utf-8",
+    )
+    received = tmp_path / "inbox"
+    with inbox(received, 0) as server:
+        monkeypatch.setenv("EVI_BUG_URL", f"http://127.0.0.1:{server.server_port}/bugs")
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, token_path, _):
+                token = token_path.read_text(encoding="utf-8").strip()
+
+                def post(payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request(
+                        "POST",
+                        "/api/v1/bug",
+                        json.dumps(payload).encode("utf-8"),
+                        {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    return resp.status, data
+
+                st, dry = post({"description": "Preview test", "include_logs": True, "hours": 24, "dry_run": True})
+                assert st == 200 and dry["delivery"] == "preview"
+                assert dry["core_log_lines"] == 1 and dry["ui_log_lines"] == 1
+                assert "core-ready" in str(dry["preview"])
+                assert list((home / "reports").glob("*.md")) == [] if (home / "reports").exists() else True
+
+                st, loc = post({"description": "Local export", "include_logs": True, "hours": 24, "local_only": True})
+                assert st == 200 and loc["delivery"] == "local_only" and str(loc["draft_name"]).startswith("bug-")
+                assert "/" not in str(loc["draft_name"])
+                assert list(received.iterdir()) == []
+
+                st, bad = post({"description": "", "include_logs": True, "hours": 24, "local_only": False})
+                assert st == 400 and bad["error"] == "invalid_request"
+
+                st, sent = post({"description": "Send with 24h logs", "include_logs": True, "hours": 24})
+                assert st == 200 and sent["ok"] is True and sent["delivery"] == "sent" and sent["receipt"]
+                saved_inbox, = received.iterdir()
+                inbox_body = saved_inbox.read_text(encoding="utf-8")
+                assert "Send with 24h logs" in inbox_body
+                assert "core-ready" in inbox_body
+                assert '"route": "chat"' in inbox_body
+        finally:
+            server.shutdown()
+            thread.join()

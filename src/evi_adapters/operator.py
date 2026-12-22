@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -39,6 +40,13 @@ from evi_adapters.runtime import open_runtime
 from evi_adapters.telegram import TelegramError, TelegramPoller
 
 _ORPHAN_KEY_RE = re.compile(r"^[0-9a-f]{32}\.key$")
+CORE_LOG_NAME = "evi-core-log.txt"
+UI_LOG_NAME = "evi-ui-log.txt"
+LOG_RETENTION_DAYS = 7
+MAX_DAILY_LOG_BYTES = 16 * 1024 * 1024
+_LOG_CTRL_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_LOG_TOKEN_RE = re.compile(r"\b(Bearer\s+|sk-|AIza|ghp_|gho_|xox[bap]-)[A-Za-z0-9._-]{8,}", re.IGNORECASE)
+_LOG = logging.getLogger(__name__)
 
 COMMANDS = {
     "up": "Own the node and process queued commands, tasks and optional Telegram updates",
@@ -99,66 +107,175 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
 type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], None]]]
 
 
-def configure_service_logging(*, verbose: bool = False) -> None:
-    """Attach a UTC-timestamped stderr handler when no root logging handler is configured."""
-    root_log = logging.getLogger()
-    if not root_log.handlers:
-        handler = logging.StreamHandler(sys.stderr)
-        formatter = logging.Formatter(
-            "%(asctime)sZ [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%dT%H:%M:%S"
+class _ScrubbingFilter(logging.Filter):
+    """Sanitize log records through SecretScrubber and prevent log-line injection."""
+
+    def __init__(self, scrubber: SecretScrubber | None = None) -> None:
+        super().__init__()
+        self.scrubber = scrubber
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if self.scrubber is not None:
+            msg = self.scrubber.scrub(msg)
+        msg = _LOG_TOKEN_RE.sub(lambda m: m.group(1) + "[REDACTED]", msg)
+        msg = _LOG_CTRL_RE.sub(" ", msg)
+        record.msg = msg
+        record.args = None
+        return True
+
+
+class _SafeTimedRotatingFileHandler(logging.handlers.TimedRotatingFileHandler):
+    """UTC midnight rotating log handler with symlink refusal, 0600 permissions, and daily byte cap."""
+
+    def __init__(self, path: Path, *, backup_count: int = LOG_RETENTION_DAYS) -> None:
+        self._log_path = path
+        if path.is_symlink():
+            raise ValueError(f"Refusing to log to symlink: {path}")
+        super().__init__(
+            str(path),
+            when="midnight",
+            interval=1,
+            backupCount=backup_count,
+            encoding="utf-8",
+            utc=True,
         )
-        formatter.converter = time.gmtime
-        handler.setFormatter(formatter)
-        root_log.setLevel(logging.WARNING)
+        with suppress(OSError):
+            path.chmod(0o600)
+
+    def _open(self) -> Any:
+        if self._log_path.is_symlink():
+            raise ValueError(f"Refusing to log to symlink: {self._log_path}")
+        stream = super()._open()
+        with suppress(OSError):
+            self._log_path.chmod(0o600)
+        return stream
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self._log_path.exists() and self._log_path.stat().st_size >= MAX_DAILY_LOG_BYTES:
+                return
+        except OSError:
+            return
+        super().emit(record)
+
+
+def _utc_formatter() -> logging.Formatter:
+    formatter = logging.Formatter(
+        "%(asctime)sZ [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%dT%H:%M:%S"
+    )
+    formatter.converter = time.gmtime
+    return formatter
+
+
+def close_service_log_handlers() -> None:
+    """Detach and close any EVI file log handlers attached to the root logger."""
+    root_log = logging.getLogger()
+    for handler in list(root_log.handlers):
+        if getattr(handler, "_evi_file_log", False):
+            root_log.removeHandler(handler)
+            with suppress(Exception):
+                handler.close()
+
+
+def configure_service_logging(
+    *,
+    verbose: bool = False,
+    home: Path | None = None,
+    scrubber: SecretScrubber | None = None,
+) -> Path | None:
+    """Attach UTC stderr logging and optional 7-day rotated `$EVI_HOME/logs/evi-core-log.txt`."""
+    root_log = logging.getLogger()
+    stderr_level = logging.DEBUG if verbose else logging.WARNING
+    stderr_handler = next((h for h in root_log.handlers if getattr(h, "_evi_stderr", False)), None)
+    if stderr_handler is None and not any(isinstance(h, logging.StreamHandler) for h in root_log.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(_utc_formatter())
+        handler.setLevel(stderr_level)
+        handler._evi_stderr = True  # type: ignore[attr-defined]
         root_log.addHandler(handler)
-    if verbose:
-        logging.getLogger("evi").setLevel(logging.DEBUG)
-        logging.getLogger("evi_adapters").setLevel(logging.DEBUG)
+    elif stderr_handler is not None:
+        stderr_handler.setLevel(stderr_level)
+
+    log_path: Path | None = None
+    if home is not None:
+        close_service_log_handlers()
+        logs_dir = home / "logs"
+        if logs_dir.is_symlink():
+            raise ValueError(f"Refusing to log inside symlink directory: {logs_dir}")
+        logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log_path = logs_dir / CORE_LOG_NAME
+        file_handler = _SafeTimedRotatingFileHandler(log_path, backup_count=LOG_RETENTION_DAYS)
+        file_handler.setFormatter(_utc_formatter())
+        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+        file_handler.addFilter(_ScrubbingFilter(scrubber))
+        file_handler._evi_file_log = True  # type: ignore[attr-defined]
+        root_log.addHandler(file_handler)
+
+    root_log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.getLogger("evi").setLevel(level)
+    logging.getLogger("evi_adapters").setLevel(level)
+    return log_path
 
 
 def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None,
                 verbose: bool = False) -> int:
-    configure_service_logging(verbose=verbose)
+    resolved_home = resolve_evi_home(home)
+    configure_service_logging(verbose=verbose, home=resolved_home)
     stop = threading.Event()
-    with open_runtime(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
-        telegram = rt.config.telegram
-        if require_telegram and not telegram.enabled:
-            raise ValueError("channels.telegram.enabled is false in kernel.toml")
-        poller = TelegramPoller(telegram) if telegram.enabled else None
-        if poller:
-            if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
-                raise ValueError("Telegram owner changed. Use a separate home.")
-            resolve_secret_ref(telegram.bot_token_ref)
-        tick = stack.enter_context(console(rt)) if console else None
-        previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        print(f"EVI up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
-        try:
-            retry_after = 0.0
-            while not stop.is_set():
-                if tick:
-                    tick()
-                try:
-                    if poller and time.monotonic() >= retry_after:
-                        poller.poll_once(rt)
-                    else:
-                        rt.pump()
-                except (LLMError, TelegramError) as exc:
-                    logging.getLogger(__name__).warning("%s: pending events retained", type(exc).__name__)
-                    retry_after = time.monotonic() + 3
-                rows = rt.db.conn.execute(
-                    "SELECT d.event_id,d.body FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
-                    "WHERE target='cli' AND delivered_at IS NULL AND q.source!='operator' ORDER BY event_id LIMIT 32"
-                ).fetchall()
-                for row in rows:
-                    print(row["body"], flush=True)
-                    with rt.db.conn:
-                        rt.db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?",
-                                           (utc_now_iso(), row["event_id"]))
-                stop.wait(0.15)
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            signal.signal(signal.SIGTERM, previous)
+    try:
+        with open_runtime(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
+            configure_service_logging(verbose=verbose, home=rt.config.home, scrubber=rt.scrubber)
+            telegram = rt.config.telegram
+            if require_telegram and not telegram.enabled:
+                raise ValueError("channels.telegram.enabled is false in kernel.toml")
+            poller = TelegramPoller(telegram) if telegram.enabled else None
+            if poller:
+                if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
+                    raise ValueError("Telegram owner changed. Use a separate home.")
+                resolve_secret_ref(telegram.bot_token_ref)
+            tick = stack.enter_context(console(rt)) if console else None
+            previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            _LOG.info(
+                "EVI service started version=%s epoch=%d telegram=%s verbose=%s",
+                __version__,
+                rt.mmu.epoch_id,
+                telegram.enabled,
+                verbose,
+            )
+            print(f"EVI up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
+            try:
+                retry_after = 0.0
+                while not stop.is_set():
+                    if tick:
+                        tick()
+                    try:
+                        if poller and time.monotonic() >= retry_after:
+                            poller.poll_once(rt)
+                        else:
+                            rt.pump()
+                    except (LLMError, TelegramError) as exc:
+                        _LOG.warning("%s: pending events retained", type(exc).__name__)
+                        retry_after = time.monotonic() + 3
+                    rows = rt.db.conn.execute(
+                        "SELECT d.event_id,d.body FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
+                        "WHERE target='cli' AND delivered_at IS NULL AND q.source!='operator' "
+                        "ORDER BY event_id LIMIT 32"
+                    ).fetchall()
+                    for row in rows:
+                        print(row["body"], flush=True)
+                        with rt.db.conn:
+                            rt.db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?",
+                                               (utc_now_iso(), row["event_id"]))
+                    stop.wait(0.15)
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                _LOG.info("EVI service stopped")
+                signal.signal(signal.SIGTERM, previous)
+    finally:
+        close_service_log_handlers()
     return 0
 
 

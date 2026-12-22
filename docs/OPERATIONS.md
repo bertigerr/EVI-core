@@ -51,7 +51,9 @@ Type `/bug Chat freezes after /rotate` on **one line** in the interactive termin
 
 Set `EVI_BUG_URL` to your own endpoint or to an **empty string** to disable delivery. Unsetting it restores the project inbox. The optional GitHub link shown with `--local` contains the draft in the URL and targets a public issue form. Review before opening.
 
-**Optional logs:** `/bug --logs Chat freezes` or `evi bug --logs "Chat freezes"`. Only times, IDs and statuses of up to 10 recent runs are added; conversation history and `verbose.jsonl` are never attached.
+**Automatic 7-day technical logs:** Every `evi up` writes UTC service/HTTP metadata to `$EVI_HOME/logs/evi-core-log.txt` (scrubbed through `SecretScrubber`, `0600`), and `EVI-ui/serve.py` writes allowlisted UI timings and JS error locations to `$EVI_HOME/logs/evi-ui-log.txt` (`0600`; disable with `--no-ui-log`). Both rotate at UTC midnight and retain 7 days automatically.
+
+**Optional logs & export:** `/bug --logs [--hours 24] Chat freezes`, `evi bug --logs --hours 24 "Chat freezes"`, `evi logs export [--hours 24] [--out FILE]`, or `/bug` in Active Space chat. These attach recent run statuses plus sanitized `evi-core-log.txt` and `evi-ui-log.txt` slices (default 24h, up to 168h / 7 days). Conversation history, `PILOT LOG`, `verbose.jsonl`, and tokens are never attached.
 
 ### Crash reports
 

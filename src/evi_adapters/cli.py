@@ -46,7 +46,14 @@ from evi.db import KernelDB
 from evi.model import LLMClient, LLMError
 from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi_adapters import http, onboarding, pilot_log, telegram
-from evi_adapters.bug_report import report_crash, save_report
+from evi_adapters.bug_report import (
+    DEFAULT_LOG_HOURS,
+    export_logs,
+    log_paths_info,
+    parse_chat_bug_flags,
+    report_crash,
+    save_report,
+)
 from evi_adapters.operator import (
     COMMANDS,
     diagnose,
@@ -157,8 +164,39 @@ def build_parser() -> argparse.ArgumentParser:
     bug = sub.add_parser("bug", help="Send a report to the private bug inbox (use --local for a draft)")
     bug.add_argument("--local", action="store_true", help="Never send to the configured inbox")
     bug.add_argument("--home")
-    bug.add_argument("--logs", action="store_true", help="Include times, IDs and statuses of the last 10 runs")
+    _add_node_flags(bug)
+    bug.add_argument(
+        "--logs",
+        action="store_true",
+        help="Include recent run statuses plus sanitized evi-core-log.txt and evi-ui-log.txt entries",
+    )
+    bug.add_argument(
+        "--hours",
+        type=int,
+        default=DEFAULT_LOG_HOURS,
+        help="Hours of core/UI logs to include with --logs (default: 24, max: 168)",
+    )
     bug.add_argument("description", nargs="*", help="What happened (omit private details)")
+
+    p_logs = sub.add_parser("logs", help="Inspect or export 7-day rotated core/UI support logs")
+    p_logs.add_argument("--home", default=None)
+    _add_node_flags(p_logs)
+    logs_sub = p_logs.add_subparsers(dest="logs_action", required=True)
+    logs_exp = logs_sub.add_parser(
+        "export", help="Export sanitized diagnostics and evi-core-log.txt / evi-ui-log.txt to one file"
+    )
+    logs_exp.add_argument(
+        "--hours",
+        type=int,
+        default=DEFAULT_LOG_HOURS,
+        help="Hours of logs to include (default: 24, max: 168)",
+    )
+    logs_exp.add_argument("--out", default=None, help="Optional destination path (defaults to $EVI_HOME/reports/)")
+    logs_exp.add_argument("--home", default=argparse.SUPPRESS)
+    _add_node_flags(logs_exp)
+    logs_paths = logs_sub.add_parser("paths", help="Show canonical log file locations and retention policy")
+    logs_paths.add_argument("--home", default=argparse.SUPPRESS)
+    _add_node_flags(logs_paths)
     task = sub.add_parser("task", help="List open cards or inspect a task without calling a model")
     task.add_argument("--home")
     task.add_argument("--id")
@@ -505,13 +543,9 @@ def run_chat_cli(
             if command.split(maxsplit=1)[:1] != ["/bug"]:
                 return line, command
             try:
-                description = command.removeprefix("/bug").strip()
-                flags = set()
-                while description.split(maxsplit=1)[:1] in (["--logs"], ["--local"]):
-                    flag, *rest = description.split(maxsplit=1)
-                    flags.add(flag)
-                    description = rest[0] if rest else ""
-                save_report(home, description, stdout, logs="--logs" in flags, local="--local" in flags)
+                raw_bug = command.removeprefix("/bug").strip()
+                with_logs, is_local, hours, description = parse_chat_bug_flags(raw_bug)
+                save_report(home, description, stdout, logs=with_logs, hours=hours, local=is_local)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 stderr.write(f"Cannot save bug report: {exc}\n")
 
@@ -1573,7 +1607,26 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             print(json.dumps(report))
         return 0
     if args.command == "bug":
-        return save_report(args.home, " ".join(args.description), sys.stdout, logs=args.logs, local=args.local)
+        return save_report(
+            args.home,
+            " ".join(args.description),
+            sys.stdout,
+            logs=args.logs,
+            hours=args.hours,
+            local=args.local,
+        )
+    if args.command == "logs":
+        if args.logs_action == "paths":
+            print(json.dumps(log_paths_info(args.home), ensure_ascii=False, indent=2))
+            return 0
+        if args.logs_action == "export":
+            dest, _, stats = export_logs(args.home, hours=args.hours, out_path=args.out)
+            print(
+                f"Exported sanitized support logs ({stats['hours']}h, "
+                f"core={stats['core_log_lines']} lines, ui={stats['ui_log_lines']} lines):\n{dest}"
+            )
+            return 0
+        return 2
     if args.command == "diagnose":
         report = diagnose(args.home)
         print(json.dumps(report, ensure_ascii=False, indent=2))
