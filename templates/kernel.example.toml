@@ -123,3 +123,20 @@ price = "unknown"  # unknown | free | estimated | fixed
 # [outputs.research]
 # portable = ["draft.md"]
 # local = ["notes.txt"]
+
+# Optional local pre-egress privacy guard (stdlib B0 or local llama-server /v1/systemone).
+# Default when omitted is mode = "off". Never sends data to non-loopback classifiers.
+# Example llama-server launch for Laya-Q8_0 (~536 MB RAM):
+#   llama-server -m Laya-Q8_0.gguf --host 127.0.0.1 --port 19931 -t 8 -tb 8 -np 1 -c 2048 -b 2048 -ub 2048
+# [decision]
+# mode = "off"                         # "off" | "b0" | "systemone"
+# endpoint = "http://127.0.0.1:19931"  # strictly loopback (127.0.0.1 / localhost / ::1)
+# recipient_tier = "auto"              # "auto" | "local" | "trusted_zdr" | "public_cloud"
+# ask_threshold = 0.35
+# block_threshold = 0.50
+# timeout_ms = 5000
+# chunk_chars = 2000
+# chunk_overlap = 250
+# max_chunks = 6
+# on_ask_background = "block"          # "block" | "local_only"
+# allow_b0_pii_redact = true

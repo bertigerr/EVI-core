@@ -23,6 +23,7 @@ from evi.config import (
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
 from evi.db import utc_now_iso
+from evi.decision import DecisionBackend
 from evi.model import ChatMessage, LLMClient, LLMRequest
 from evi.sandbox import (
     REDACTED,
@@ -285,6 +286,7 @@ def distill_skill(
     goal: str = "",
     llm: LLMClient | None = None,
     scrubber: SecretScrubber | None = None,
+    decision_backend: DecisionBackend | None = None,
 ) -> dict[str, Any]:
     """Compile a recurring workflow from traces/tasks/goal into quarantine staging."""
     wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
@@ -326,7 +328,12 @@ def distill_skill(
         tools=(),
     )
     parsed = reflect.complete_json_with_retry(
-        cfg, request, task=f"skill_distill:{wb_id}/{slug}", scrubber=active_scrubber, llm=llm
+        cfg,
+        request,
+        task=f"skill_distill:{wb_id}/{slug}",
+        scrubber=active_scrubber,
+        llm=llm,
+        decision_backend=decision_backend,
     )
 
     skill_md = _validate_skill_md(str(parsed.get("skill_md") or ""), active_scrubber)

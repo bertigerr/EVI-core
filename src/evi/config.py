@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -36,6 +37,9 @@ SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
 SUPPORTED_BROKER_SANDBOXES = frozenset({"auto", "bwrap", "host"})
 SUPPORTED_SKILL_POLICIES = frozenset({"allow", "read_only", "draft", "require_approval", "deny"})
 SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
+SUPPORTED_DECISION_MODES = frozenset({"off", "b0", "systemone"})
+SUPPORTED_RECIPIENT_TIERS = frozenset({"auto", "local", "trusted_zdr", "public_cloud"})
+SUPPORTED_BG_ASK_POLICIES = frozenset({"block", "local_only"})
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _EGRESS_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(?::[0-9]{1,5})?$")
 _CRED_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -81,6 +85,23 @@ class RootConfig:
 class SupervisorConfig:
     max_concurrent_workers: int = 5
     max_spawn_depth: int = 1
+
+@dataclass(frozen=True, slots=True)
+class DecisionConfig:
+    """Optional local pre-egress privacy classifier settings ([decision] in kernel.toml)."""
+
+    mode: str = "off"
+    endpoint: str = "http://127.0.0.1:19931"
+    recipient_tier: str = "auto"
+    ask_threshold: float = 0.35
+    block_threshold: float = 0.50
+    timeout_ms: int = 5000
+    chunk_chars: int = 2000
+    chunk_overlap: int = 250
+    max_chunks: int = 6
+    on_ask_background: str = "block"
+    allow_b0_pii_redact: bool = True
+
 
 @dataclass(frozen=True, slots=True)
 class SecurityConfig:
@@ -204,6 +225,17 @@ class KernelConfig:
     profiles: dict[str, ProfileConfig]
     mounts: dict[str, Path]
     security: SecurityConfig = SecurityConfig()
+    decision: DecisionConfig = DecisionConfig()
+
+    def effective_recipient_tier(self) -> str:
+        """Resolve recipient trust tier, treating loopback ROOT endpoints as local."""
+        if self.decision.recipient_tier != "auto":
+            return self.decision.recipient_tier
+        if self.root.base_url:
+            host = (urlsplit(self.root.base_url).hostname or "").lower()
+            if host in _LOOPBACK_HOSTS:
+                return "local"
+        return "public_cloud"
 
     def recipient(self) -> str:
         """Pin the model destination, not local tools or workspace configuration."""
@@ -330,6 +362,7 @@ class KernelConfig:
                 bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), _str_tuple(sec_tb.get("broker_skills")),
                 broker_sandbox, skill_policies, skill_creds,
             ),
+            decision=_parse_decision_config(raw.get("decision")),
         )
 
 @dataclass(frozen=True, slots=True)
@@ -407,6 +440,84 @@ def _parse_skill_creds(raw: Any, *, require_slash: bool) -> tuple[tuple[str, tup
                 files.append(fname)
         out.append((key, tuple(files)))
     return tuple(out)
+
+def validate_loopback_endpoint(raw: str) -> str:
+    """Validate a strictly local loopback HTTP(S) base URL for on-device classifiers."""
+    cleaned = raw.strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if (
+        not cleaned
+        or parsed.scheme not in {"http", "https"}
+        or host not in _LOOPBACK_HOSTS
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(
+            f"decision.endpoint must be a loopback http(s) URL (127.0.0.1/localhost/::1), got {raw!r}"
+        )
+    return cleaned
+
+
+def _parse_decision_config(raw: Any) -> DecisionConfig:
+    if raw is None:
+        return DecisionConfig()
+    if not isinstance(raw, Mapping):
+        raise ValueError("decision section must be a TOML table")
+    mode = str(raw.get("mode", "off")).strip().lower()
+    if mode not in SUPPORTED_DECISION_MODES:
+        raise ValueError(
+            f"Unsupported decision.mode={mode!r}; expected {sorted(SUPPORTED_DECISION_MODES)}"
+        )
+    endpoint = validate_loopback_endpoint(str(raw.get("endpoint", "http://127.0.0.1:19931")))
+    tier = str(raw.get("recipient_tier", "auto")).strip().lower()
+    if tier not in SUPPORTED_RECIPIENT_TIERS:
+        raise ValueError(
+            f"Unsupported decision.recipient_tier={tier!r}; expected {sorted(SUPPORTED_RECIPIENT_TIERS)}"
+        )
+    ask_t = float(raw.get("ask_threshold", 0.35))
+    block_t = float(raw.get("block_threshold", 0.50))
+    if not (math.isfinite(ask_t) and math.isfinite(block_t) and 0.0 < ask_t <= block_t <= 1.0):
+        raise ValueError(
+            f"Invalid decision thresholds: ask={ask_t}, block={block_t} (expected 0 < ask <= block <= 1)"
+        )
+    timeout_ms = int(raw.get("timeout_ms", 5000))
+    if timeout_ms < 100:
+        raise ValueError(f"Invalid decision.timeout_ms={timeout_ms}; expected >= 100")
+    chunk_chars = int(raw.get("chunk_chars", 2000))
+    chunk_overlap = int(raw.get("chunk_overlap", 250))
+    if chunk_chars < 200 or not (0 <= chunk_overlap < chunk_chars):
+        raise ValueError(
+            f"Invalid decision chunking: chunk_chars={chunk_chars}, chunk_overlap={chunk_overlap}"
+        )
+    max_chunks = int(raw.get("max_chunks", 6))
+    if max_chunks < 1:
+        raise ValueError(f"Invalid decision.max_chunks={max_chunks}; expected >= 1")
+    bg_ask = str(raw.get("on_ask_background", "block")).strip().lower()
+    if bg_ask not in SUPPORTED_BG_ASK_POLICIES:
+        raise ValueError(
+            f"Unsupported decision.on_ask_background={bg_ask!r}; expected {sorted(SUPPORTED_BG_ASK_POLICIES)}"
+        )
+    allow_redact = raw.get("allow_b0_pii_redact", True)
+    if type(allow_redact) is not bool:
+        raise ValueError("decision.allow_b0_pii_redact must be a boolean")
+    return DecisionConfig(
+        mode=mode,
+        endpoint=endpoint,
+        recipient_tier=tier,
+        ask_threshold=ask_t,
+        block_threshold=block_t,
+        timeout_ms=timeout_ms,
+        chunk_chars=chunk_chars,
+        chunk_overlap=chunk_overlap,
+        max_chunks=max_chunks,
+        on_ask_background=bg_ask,
+        allow_b0_pii_redact=allow_redact,
+    )
+
 
 def validate_endpoint_url(raw: str, *, allow_insecure_http: bool = False) -> str:
     """Validate an HTTP(S) endpoint URL, enforcing HTTPS for non-loopback hosts unless opted in."""

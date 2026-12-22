@@ -9,10 +9,12 @@ from typing import Any
 from evi.config import WorkbenchManifest
 from evi.daemon import KernelExtensions, KernelRuntime, ToolExtension, _spec
 from evi.db import KernelDB
+from evi.decision import DecisionBackend
 from evi.model import LLMClient, ToolSpec
 from evi.sandbox import REDACTED
 from evi_adapters import pilot_log, reflect, telegram, web_search
 from evi_adapters.http import HttpLLMClient
+from evi_adapters.systemone import build_decision_backend
 
 PILOT_LOG_APPEND_TOOL = _spec(
     "pilot_log_append",
@@ -119,7 +121,7 @@ def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     return f"Telegram delivery {payload['event']}: {payload['decision']}"
 
 
-def default_extensions() -> KernelExtensions:
+def default_extensions(*, decision_backend: DecisionBackend | None = None) -> KernelExtensions:
     """Standard userland extensions wired into KernelRuntime by CLI, UI API, and service operators."""
     return KernelExtensions(
         tools=(
@@ -158,6 +160,8 @@ def default_extensions() -> KernelExtensions:
         llm_factory=HttpLLMClient,
         on_epoch_rotated=reflect.maybe_auto_reflect,
         footer_fields=reflect.pending_diffs_footer,
+        decision_backend=decision_backend,
+        decision_backend_factory=build_decision_backend,
     )
 
 
@@ -167,6 +171,13 @@ def open_runtime(
     llm: LLMClient | None = None,
     owner: str = "cli",
     verbose: bool = False,
+    decision_backend: DecisionBackend | None = None,
 ) -> KernelRuntime:
     """Open a KernelRuntime wired with the standard adapter extensions (HTTP client, tools, Telegram reconcile)."""
-    return KernelRuntime.open(home, llm=llm, owner=owner, verbose=verbose, extensions=default_extensions())
+    return KernelRuntime.open(
+        home,
+        llm=llm,
+        owner=owner,
+        verbose=verbose,
+        extensions=default_extensions(decision_backend=decision_backend),
+    )

@@ -374,6 +374,36 @@ def diagnose(home: str | None) -> dict[str, Any]:
 
                 profiles[name] = diagnose_harness_binary(harness.cmd[0])
         report["profiles"] = profiles
+        dcfg = cfg.decision
+        tier = cfg.effective_recipient_tier()
+        if dcfg.mode == "systemone":
+            from evi_adapters.systemone import LlamaSystemOneAdapter
+
+            probe = LlamaSystemOneAdapter(dcfg.endpoint).probe(timeout_s=min(1.5, dcfg.timeout_ms / 1000.0))
+            dec_report: dict[str, Any] = {
+                "mode": dcfg.mode,
+                "recipient_tier": tier,
+                "endpoint": dcfg.endpoint,
+                "reachable": probe.ok,
+                "model": probe.model_id,
+                "supports_decisions": probe.supports_decisions,
+                "latency_ms": round(probe.latency_ms, 1),
+            }
+            if probe.error:
+                dec_report["error"] = probe.error
+            report["decision"] = dec_report
+            if not probe.ok:
+                blockers.append(
+                    f"decision.mode='systemone' local classifier unreachable at {dcfg.endpoint} "
+                    f"({probe.error}); outbound calls will fail closed"
+                )
+            elif probe.supports_decisions is False:
+                blockers.append(
+                    f"decision.endpoint model {probe.model_id or 'loaded'} does not advertise "
+                    "'decisions' output modality; load a System One decision model"
+                )
+        else:
+            report["decision"] = {"mode": dcfg.mode, "recipient_tier": tier}
         route = cfg.recipient()
     except (OSError, ValueError, TypeError, OverflowError):
         blockers.append("Check kernel.toml and secret references; run evi init if missing")

@@ -19,6 +19,7 @@ from evi import meter
 from evi.config import KernelConfig, WorkbenchManifest, atomic_write_text
 from evi.daemon import ContextDenied, KernelRuntime
 from evi.db import KernelDB, utc_now_iso
+from evi.decision import DecisionBackend, EgressDenied, EgressGate
 from evi.mmu import MAX_GLOBAL_STATE_LINES, RotationRecord
 from evi.model import ChatMessage, LLMClient, LLMRequest, LLMResponse
 from evi.sandbox import (
@@ -30,6 +31,7 @@ from evi.sandbox import (
     safe_read_file,
 )
 from evi_adapters.http import HttpLLMClient
+from evi_adapters.systemone import build_decision_backend
 
 
 def _default_scrubber(cfg: KernelConfig) -> SecretScrubber:
@@ -162,6 +164,7 @@ def cold_complete(
     scrubber: SecretScrubber,
     llm: LLMClient | None = None,
     timeout: float = 120.0,
+    decision_backend: DecisionBackend | None = None,
 ) -> LLMResponse:
     """Execute one recipient-checked, metered cold LLM call without mutating active MMU state."""
     route = cfg.recipient()
@@ -183,6 +186,20 @@ def cold_complete(
         if db.get_meta("recipient") != route:
             raise ContextDenied("No local recipient grant. Inspect evi context")
         run_id = db.start_run(task)
+        if cfg.decision.mode != "off":
+            backend = decision_backend if decision_backend is not None else build_decision_backend(cfg)
+            gate = EgressGate(cfg, db, backend)
+            dec = gate.evaluate_request(
+                request,
+                task=task,
+                background=True,
+                epoch_id=db.current_epoch_id(),
+                run_id=run_id,
+                recipient_label=route,
+            )
+            if dec.action != "ALLOW":
+                db.finish_run(run_id, "denied", f"Egress {dec.action}: {dec.reason}")
+                raise EgressDenied(dec.action, dec.reason, approval_hash=dec.approval_hash)
         budget_cfg = meter.policy(cfg.home)
         op = db.intent(run_id, "model", json.dumps(asdict(request), ensure_ascii=False), route, task)
         meter.reserve(db, op, budget_cfg, route)
@@ -431,9 +448,12 @@ def complete_json_with_retry(
     scrubber: SecretScrubber,
     llm: LLMClient | None = None,
     timeout: float = 120.0,
+    decision_backend: DecisionBackend | None = None,
 ) -> dict[str, Any]:
     """Run cold_complete expecting a JSON object, with one bounded JSON-repair retry on parse failure."""
-    response = cold_complete(cfg, request, task=task, scrubber=scrubber, llm=llm, timeout=timeout)
+    response = cold_complete(
+        cfg, request, task=task, scrubber=scrubber, llm=llm, timeout=timeout, decision_backend=decision_backend
+    )
     cleaned = scrubber.scrub(response.text)
     try:
         return _parse_json_response(cleaned)
@@ -457,7 +477,15 @@ def complete_json_with_retry(
             messages=(*request.messages, ChatMessage(role="user", content=repair_prompt)),
             tools=(),
         )
-        retry_resp = cold_complete(cfg, repair_req, task=f"{task}:repair", scrubber=scrubber, llm=llm, timeout=timeout)
+        retry_resp = cold_complete(
+            cfg,
+            repair_req,
+            task=f"{task}:repair",
+            scrubber=scrubber,
+            llm=llm,
+            timeout=timeout,
+            decision_backend=decision_backend,
+        )
         return _parse_json_response(scrubber.scrub(retry_resp.text))
 
 
@@ -468,6 +496,7 @@ def run_reflection(
     events: Sequence[int] = (),
     llm: LLMClient | None = None,
     scrubber: SecretScrubber | None = None,
+    decision_backend: DecisionBackend | None = None,
 ) -> dict[str, Any]:
     """Run one cold LLM reflection over traces/epochs/eval-inbox and stage pending diffs."""
     active_scrubber = scrubber or _default_scrubber(cfg)
@@ -501,7 +530,9 @@ def run_reflection(
         messages=(ChatMessage(role="user", content=user_body),),
         tools=(),
     )
-    parsed = complete_json_with_retry(cfg, request, task="reflect", scrubber=active_scrubber, llm=llm)
+    parsed = complete_json_with_retry(
+        cfg, request, task="reflect", scrubber=active_scrubber, llm=llm, decision_backend=decision_backend
+    )
 
     staged_diffs: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
@@ -742,12 +773,25 @@ def maybe_auto_reflect(rt: KernelRuntime, rec: RotationRecord) -> dict[str, Any]
     last_reflected = int(rt.db.get_meta("last_auto_reflect_epoch") or 0)
     if rec.closed_epoch_id - last_reflected < every:
         return None
-    report = run_reflection(
-        rt.config,
-        epochs=min(every, 5),
-        llm=rt.llm,
-        scrubber=rt.scrubber,
-    )
+    try:
+        report = run_reflection(
+            rt.config,
+            epochs=min(every, 5),
+            llm=rt.llm,
+            scrubber=rt.scrubber,
+            decision_backend=rt.decision_backend,
+        )
+    except EgressDenied as exc:
+        rt.db.append_ui_log(
+            sender="system_notice",
+            channel="kernel",
+            epoch_id=rec.new_epoch_id,
+            content=(
+                f"[auto-reflect] Skipped by egress guard after epoch {rec.closed_epoch_id}: "
+                f"{exc.action} ({exc.reason})."
+            ),
+        )
+        return None
     rt.db.set_meta("last_auto_reflect_epoch", str(rec.closed_epoch_id))
     staged = report.get("staged_diffs") or []
     if staged:
@@ -805,7 +849,13 @@ def tool_stage_reflection(rt: KernelRuntime, args: dict[str, Any]) -> str:
     """Staging-only ROOT tool to run cold reflection and create pending diffs (never applies changes)."""
     raw_epochs = args.get("epochs", 3)
     epochs = max(1, min(int(raw_epochs or 3), 5))
-    report = run_reflection(rt.config, epochs=epochs, llm=rt.llm, scrubber=rt.scrubber)
+    report = run_reflection(
+        rt.config,
+        epochs=epochs,
+        llm=rt.llm,
+        scrubber=rt.scrubber,
+        decision_backend=rt.decision_backend,
+    )
     return json.dumps(
         {
             "summary": report.get("summary", ""),

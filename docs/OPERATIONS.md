@@ -16,7 +16,7 @@ From the directory containing the release files, verify the checksums, then inst
 sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./evi_core-1.0.1-py3-none-any.whl
+python -m pip install --no-index --no-deps ./evi_core-1.1.0-py3-none-any.whl
 evi --version
 evi init
 ```
@@ -130,6 +130,49 @@ Do not declare token pricing as fixed. Profile and assignment limits apply in ad
 A disconnected request can still be billed: reconcile it against an independent receipt using
 `evi budget --op ID --actual-micros N --receipt ID` (non-secret identifier only). A receipt resolves cost, not
 delivery. The original calendar window remains attached to a hold; no TTL releases it.
+
+## Pre-egress privacy guard (`[decision]`)
+
+EVI can optionally inspect outbound prompts, external tool arguments, tool outputs, and background reflection/distillation calls **locally before dispatch**, without adding runtime dependencies or sending data to a cloud classifier.
+
+When `[decision]` is omitted in `kernel.toml`, `mode = "off"` preserves the default behavior. Available modes:
+
+- `off`: disabled (default).
+- `b0`: zero-latency stdlib-only deterministic checks for real secrets (`sk-`, `ghp_`, AWS keys, PEM private keys, DB credential URIs, Slack webhooks, Bearer tokens) and structured PII (Luhn-validated cards, valid IBANs, US SSN, emails, international phone numbers).
+- `systemone`: monotonic combination of `b0` plus a local loopback `llama-server` serving `POST /v1/systemone` with a decision-capable GGUF model (for example `Laya-Q8_0.gguf`, ~536 MB RAM on CPU).
+
+Start `llama-server` on loopback (EVI never connects to non-loopback decision endpoints and ignores HTTP proxies):
+
+```bash
+llama-server -m /path/to/Laya-Q8_0.gguf \
+  --host 127.0.0.1 --port 19931 \
+  -t 8 -tb 8 -np 1 -c 2048 -b 2048 -ub 2048
+```
+
+Then enable `[decision]` in `$EVI_HOME/kernel.toml` (see `templates/kernel.example.toml` for all parameters):
+
+```toml
+[decision]
+mode = "systemone"
+endpoint = "http://127.0.0.1:19931"
+recipient_tier = "auto" # "auto" | "local" | "trusted_zdr" | "public_cloud"
+ask_threshold = 0.35
+block_threshold = 0.50
+timeout_ms = 5000
+chunk_chars = 2000
+chunk_overlap = 250
+max_chunks = 6
+on_ask_background = "block" # "block" | "local_only"
+allow_b0_pii_redact = true
+```
+
+Operational guarantees:
+
+- **Monotonicity:** `b0` secret detections always `BLOCK` and can never be downgraded by the semantic model or a one-shot operator grant.
+- **Fail-closed:** if `llama-server` is unreachable, times out, returns HTTP != 200 (including `501` for a non-decision model), produces invalid probabilities, or exceeds `max_chunks`, EVI blocks the outbound call with zero bytes sent to the remote LLM or external tool.
+- **Local vs external tiers:** `recipient_tier = "auto"` treats loopback `root.base_url` endpoints as `local` (skipping the classifier for local LLM calls) and remote endpoints as `public_cloud`. External `egress=True` tools (`web_search`) are always inspected regardless of the ROOT tier.
+- **KV-cache and WAL safety:** rejected user turns are blocked before `Zone C` mutation, preserving byte-identical `Zone A/B` prefixes; classifier HTTP calls run outside SQLite WAL transactions, with chunk scores cached in `decision_cache` and hashed audit records written to `operations`.
+- **Preflight:** `evi diagnose` checks `GET /v1/models` on loopback when `mode = "systemone"` and reports a blocker if the server is down or the loaded model does not advertise the `"decisions"` output modality.
 
 ## Telegram
 

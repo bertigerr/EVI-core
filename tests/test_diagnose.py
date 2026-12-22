@@ -171,3 +171,61 @@ def test_bwrap_binds_user_local_harness_and_copies_git_ro_safely(
     assert str(fake_codex.resolve()) in argv
     assert "/work/.git" in argv
     assert "/opt/bin" in env["PATH"]
+
+
+def test_diagnose_reports_decision_mode_and_systemone_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from test_systemone_integration import _mock_systemone_server, _unused_loopback_endpoint
+
+    home = init_evi_home(tmp_path / "node-dec").home
+    monkeypatch.setenv("EVI_ROOT_API_KEY", "test-dec-key")
+
+    # Default mode = off: no loopback call, no blocker.
+    assert main(["diagnose", "--home", str(home)]) == 0
+    rep_off = json.loads(capsys.readouterr().out)
+    assert rep_off["decision"] == {"mode": "off", "recipient_tier": "public_cloud"}
+
+    cfg_path = home / "kernel.toml"
+    base_toml = cfg_path.read_text(encoding="utf-8")
+
+    # mode = b0: local-only, no blocker.
+    cfg_path.write_text(base_toml + '\n[decision]\nmode = "b0"\n', encoding="utf-8")
+    assert main(["diagnose", "--home", str(home)]) == 0
+    rep_b0 = json.loads(capsys.readouterr().out)
+    assert rep_b0["decision"] == {"mode": "b0", "recipient_tier": "public_cloud"}
+
+    # mode = systemone with healthy decision model -> ready (exit 0).
+    with _mock_systemone_server() as (url, _state, _srv):
+        cfg_path.write_text(
+            base_toml + f'\n[decision]\nmode = "systemone"\nendpoint = "{url}"\n',
+            encoding="utf-8",
+        )
+        assert main(["diagnose", "--home", str(home)]) == 0
+        rep_ok = json.loads(capsys.readouterr().out)
+        assert rep_ok["decision"]["reachable"] is True
+        assert rep_ok["decision"]["supports_decisions"] is True
+        assert rep_ok["decision"]["model"] == "Laya-Q8_0.gguf"
+
+    # mode = systemone with non-decision chat model -> blocker (exit 1).
+    non_dec_models = {"models": [{"name": "Qwen3-4B.gguf", "output_modalities": ["text"]}]}
+    with _mock_systemone_server(models_payload=non_dec_models) as (url, _state, _srv):
+        cfg_path.write_text(
+            base_toml + f'\n[decision]\nmode = "systemone"\nendpoint = "{url}"\n',
+            encoding="utf-8",
+        )
+        assert main(["diagnose", "--home", str(home)]) == 1
+        rep_wrong = json.loads(capsys.readouterr().out)
+        assert rep_wrong["decision"]["supports_decisions"] is False
+        assert any("decisions" in b for b in rep_wrong["blockers"])
+
+    # mode = systemone with unreachable loopback server -> blocker (exit 1).
+    dead_url = _unused_loopback_endpoint()
+    cfg_path.write_text(
+        base_toml + f'\n[decision]\nmode = "systemone"\nendpoint = "{dead_url}"\n',
+        encoding="utf-8",
+    )
+    assert main(["diagnose", "--home", str(home)]) == 1
+    rep_dead = json.loads(capsys.readouterr().out)
+    assert rep_dead["decision"]["reachable"] is False
+    assert any("unreachable" in b for b in rep_dead["blockers"])

@@ -110,6 +110,16 @@ CREATE TRIGGER IF NOT EXISTS memory_chunks_au AFTER UPDATE ON memory_chunks BEGI
     VALUES ('delete', old.chunk_id, old.content, old.workbench);
     INSERT INTO memory_fts(rowid, content, workbench) VALUES (new.chunk_id, new.content, new.workbench);
 END;
+CREATE TABLE IF NOT EXISTS decision_cache (
+    content_sha TEXT NOT NULL,
+    policy_hash TEXT NOT NULL,
+    backend_id TEXT NOT NULL,
+    model_digest TEXT NOT NULL,
+    risk REAL NOT NULL,
+    top_class TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(content_sha, policy_hash, backend_id, model_digest)
+);
 CREATE TABLE IF NOT EXISTS kernel_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -339,6 +349,36 @@ class KernelDB:
     def finish_run(self, run: int, state: str, result: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE runs SET status=?,result_hash=? WHERE id=?", (state, digest(result), run))
+
+    def get_decision_cache(
+        self, *, content_sha: str, policy_hash: str, backend_id: str, model_digest: str
+    ) -> tuple[float, str] | None:
+        row = self.conn.execute(
+            "SELECT risk, top_class FROM decision_cache "
+            "WHERE content_sha=? AND policy_hash=? AND backend_id=? AND model_digest=?",
+            (content_sha, policy_hash, backend_id, model_digest),
+        ).fetchone()
+        if row is None:
+            return None
+        return float(row["risk"]), str(row["top_class"])
+
+    def put_decision_cache(
+        self,
+        *,
+        content_sha: str,
+        policy_hash: str,
+        backend_id: str,
+        model_digest: str,
+        risk: float,
+        top_class: str,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO decision_cache"
+                "(content_sha, policy_hash, backend_id, model_digest, risk, top_class, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (content_sha, policy_hash, backend_id, model_digest, risk, top_class, utc_now_iso()),
+            )
 
     def intent(self, run: int, kind: str, source: str, recipient: str, permission: str) -> int:
         with self.conn:

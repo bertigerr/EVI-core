@@ -12,7 +12,7 @@ import shlex
 import threading
 import tomllib
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from evi.config import (
 )
 from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
 from evi.db import InboxEvent, KernelDB, digest, utc_now_iso
+from evi.decision import DecisionBackend, EgressDenied, EgressGate
 from evi.mmu import EpochMMU, RotationRecord
 from evi.model import (
     ConfiguredLLMClient,
@@ -183,6 +184,8 @@ class KernelExtensions:
     llm_factory: Callable[[RootConfig], LLMClient] | None = None
     on_epoch_rotated: Callable[[KernelRuntime, RotationRecord], Any] | None = None
     footer_fields: Callable[[KernelRuntime], tuple[str, ...]] | None = None
+    decision_backend: DecisionBackend | None = None
+    decision_backend_factory: Callable[[KernelConfig], DecisionBackend | None] | None = None
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive EVI_HOME lock."""
@@ -334,6 +337,14 @@ class KernelRuntime:
                 config, self.scrubber, base_secrets=tuple(extra), complete=self.complete
             )
             self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
+            backend = self.extensions.decision_backend
+            if backend is None and self.extensions.decision_backend_factory is not None:
+                backend = self.extensions.decision_backend_factory(config)
+            self.decision_backend = backend
+            self.egress_gate = EgressGate(
+                config, db, backend, release_wal=self._release_wal_before_io
+            )
+            self._egress_cleared: dict[tuple[int, str], set[str]] = {}
             self.event_sink: EventSink | None = None
             self._cancel_lock = threading.Lock()
             self._cancel_turn: threading.Event | None = None
@@ -430,7 +441,44 @@ class KernelRuntime:
             # Never let a disconnected or misbehaving UI listener disrupt a kernel turn.
             logging.getLogger(__name__).debug("Ignored event_sink error on %s", kind)
 
+    def _cleared_egress_digests(self) -> set[str]:
+        return self._egress_cleared.setdefault((self.mmu.epoch_id, self.route), set())
+
+    def _guard_tool_result(self, tr: ToolResult, *, background: bool) -> ToolResult:
+        """Inspect a tool output before it enters Zone C and can be sent to a remote LLM."""
+        if self.config.decision.mode == "off":
+            return tr
+        if tr.error_kind == "EgressDenied":
+            self._cleared_egress_digests().add(digest(tr.output))
+            return tr
+        bounded = EpochMMU._excerpt(tr, 16384 if tr.name == "fs_read" else 12000)
+        dec = self.egress_gate.evaluate(
+            bounded.output,
+            channel=f"tool_result:{tr.name}",
+            background=background,
+            epoch_id=self.mmu.epoch_id,
+            run_id=self.run_id,
+            recipient_label=self.route,
+        )
+        if dec.action == "ALLOW":
+            self._cleared_egress_digests().add(digest(bounded.output))
+            return bounded
+        if dec.action == "REDACT" and dec.redacted_text is not None:
+            self._cleared_egress_digests().add(digest(dec.redacted_text))
+            return replace(bounded, output=dec.redacted_text)
+        if dec.reason.startswith("fail_closed:") and not dec.reason.startswith("fail_closed:chunk_budget_exceeded"):
+            raise EgressDenied(dec.action, dec.reason, approval_hash=dec.approval_hash)
+        safe_reason = self.scrubber.scrub(dec.reason)
+        withheld = (
+            f"[EGRESS {dec.action}: output from {tr.name} withheld from remote model ({safe_reason}). "
+            "Inspect locally, request a smaller range, or switch to a local/authorized model.]"
+        )
+        self._cleared_egress_digests().add(digest(withheld))
+        return ToolResult(tr.call_id, tr.name, withheld, True, "EgressDenied")
+
     def _notify_epoch_rotated(self, rec: RotationRecord) -> None:
+        for key in [k for k in self._egress_cleared if k[0] <= rec.closed_epoch_id]:
+            self._egress_cleared.pop(key, None)
         self._emit("epoch_rotated", closed_epoch_id=rec.closed_epoch_id, new_epoch_id=rec.new_epoch_id)
         hook = self.extensions.on_epoch_rotated
         if hook is None:
@@ -457,9 +505,33 @@ class KernelRuntime:
             raise ContextDenied("ChatGPT plan usage is for ROOT only; configure a separate CLI worker")
         if task == "probe" and request != meter.PROBE:
             raise ContextDenied("Only the fixed synthetic probe is allowed")
+        if task == "root" and self.config.decision.mode != "off":
+            req_dec = self.egress_gate.evaluate_request(
+                request,
+                task=task,
+                background=False,
+                epoch_id=self.mmu.epoch_id,
+                run_id=run,
+                recipient_label=self.route,
+                cleared_digests=self._cleared_egress_digests(),
+            )
+            if req_dec.action != "ALLOW":
+                raise EgressDenied(req_dec.action, req_dec.reason, approval_hash=req_dec.approval_hash)
         with KernelDB(self.db.db_path, initialize=False) as db:
             if task == "probe":
                 run = db.start_run("probe")
+            elif task != "root" and self.config.decision.mode != "off":
+                worker_gate = EgressGate(self.config, db, self.decision_backend)
+                req_dec = worker_gate.evaluate_request(
+                    request,
+                    task=task,
+                    background=True,
+                    epoch_id=self.mmu.epoch_id,
+                    run_id=run,
+                    recipient_label=self.route,
+                )
+                if req_dec.action != "ALLOW":
+                    raise EgressDenied(req_dec.action, req_dec.reason, approval_hash=req_dec.approval_hash)
             worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
             ceiling = meter.micros(worker[0]) if worker else None
             budget_cfg = meter.policy(self.config.home)
@@ -786,7 +858,9 @@ class KernelRuntime:
             status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
             if dispatched or status == "DISPATCHING":
                 message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
-                if ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
+                if isinstance(exc, EgressDenied):
+                    message = f"Error: {self.scrubber.scrub(str(exc))} (after tool dispatch; no replay)."
+                elif ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
                     message = f"Error: {self.scrubber.scrub(str(exc))}"
             elif not publish and ev.priority > 1:
                 with self.db.conn:
@@ -795,8 +869,8 @@ class KernelRuntime:
             else:
                 if isinstance(exc, TurnCancelledError):
                     message = "Turn cancelled by operator."
-                elif isinstance(exc, ContextDenied | meter.BudgetError):
-                    message = f"Error: {exc}"
+                elif isinstance(exc, ContextDenied | EgressDenied | meter.BudgetError):
+                    message = f"Error: {self.scrubber.scrub(str(exc))}"
                 elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
                     message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and evi diagnose."
                 elif isinstance(exc, LLMError) and str(exc).startswith("Model hit max_output_tokens"):
@@ -887,13 +961,32 @@ class KernelRuntime:
             zone_c_checkpoint = len(self.mmu.zone_c)
             if ev.priority == 1:
                 combined_prompt = self.scrubber.scrub(str(data.get("text", ev.payload)))
+            else:
+                combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
+            ingress_dec = self.egress_gate.evaluate(
+                combined_prompt,
+                channel="user_message" if ev.priority == 1 else "inbox_event",
+                background=ev.priority > 1,
+                epoch_id=self.mmu.epoch_id,
+                run_id=self.run_id,
+                recipient_label=self.route,
+            )
+            if ingress_dec.action == "REDACT" and ingress_dec.redacted_text is not None:
+                combined_prompt = ingress_dec.redacted_text
+            elif ingress_dec.action != "ALLOW":
+                raise EgressDenied(
+                    ingress_dec.action,
+                    ingress_dec.reason,
+                    approval_hash=ingress_dec.approval_hash,
+                )
+            if ev.priority == 1:
                 self.db.append_ui_log(
                     sender="user", channel=reply_channel, epoch_id=self.mmu.epoch_id,
                     content=combined_prompt, event_id=ev.id,
                 )
-            else:
-                combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
             self.mmu.append_user_turn(combined_prompt, event_id=ev.id)
+            if self.config.decision.mode != "off" and self.mmu.zone_c and self.mmu.zone_c[-1].role == "user":
+                self._cleared_egress_digests().add(digest(self.mmu.zone_c[-1].content))
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, reply_logged = 0, None, False
             final_reply = last_clean = last_substantive = ""
@@ -1058,7 +1151,10 @@ class KernelRuntime:
                         final_reply = last_clean or explicit_reply or last_substantive or fallback
                         self._notify_epoch_rotated(rot)
                         break
-                    step_results.append(tr)
+                    guarded_tr = self._guard_tool_result(tr, background=ev.priority > 1)
+                    if guarded_tr is not tr and guarded_tr.error_kind == "EgressDenied":
+                        trace.record("egress_tool_guard", call_id=tc.call_id, name=tc.name, output=guarded_tr.output)
+                    step_results.append(guarded_tr)
                 if rotated_to is not None:
                     break
                 self.mmu.append_tool_results(step_results)
@@ -1176,6 +1272,20 @@ class KernelRuntime:
             if (ext := self._ext_tools.get(tc.name)) is not None:
                 if ext.egress and memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id):
                     raise ValueError(f"Private recall: {ext.name} is blocked until session_rotate")
+                if ext.egress:
+                    ext_payload = json.dumps(a, sort_keys=True, ensure_ascii=False)
+                    ext_dec = self.egress_gate.evaluate(
+                        ext_payload,
+                        channel=f"tool_args:{ext.name}",
+                        external_tool=True,
+                        background=True,
+                        epoch_id=self.mmu.epoch_id,
+                        run_id=self.run_id,
+                        recipient_label=ext.recipient,
+                    )
+                    if ext_dec.action != "ALLOW":
+                        msg = f"Error: Egress {ext_dec.action}: {self.scrubber.scrub(ext_dec.reason)}"
+                        return ToolResult(tc.call_id, tc.name, msg, True, "EgressDenied"), None
                 self._release_wal_before_io()
                 out = self.scrubber.scrub(ext.handler(self, a))
                 if ext.max_output_chars:

@@ -1,4 +1,4 @@
-# EVI (`evi`) — 1.0.1
+# EVI (`evi`) — 1.1.0
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [UI API](docs/UI_API.md) · [Tools & Skills](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -92,7 +92,7 @@ For `install.sh` installations, interactive chat/setup checks GitHub for a new s
 ```bash
 evi update --check           # check only, no installation
 evi update                   # latest stable GitHub Release, never downgrade automatically
-evi update --version 1.0.1   # example: a specific published release
+evi update --version 1.1.0   # example: a specific published release
 evi update --channel dev     # explicitly install the current main commit
 evi update --rollback        # previous installation, keep current history
 ```
