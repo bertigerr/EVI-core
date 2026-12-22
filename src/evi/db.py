@@ -479,10 +479,10 @@ class KernelDB:
         return [f"{r['pid']}({r['harness']})" for r in rows]
 
     def pending_switch_key_refs(self) -> tuple[str, ...]:
-        """Return api_key_ref values referenced by queued switch_model events so cleanup keeps them."""
+        """Return api_key_ref values referenced by queued switch_model/setup_apply events so cleanup keeps them."""
         rows = self.conn.execute(
             "SELECT payload FROM inbox_queue WHERE status IN ('PENDING', 'PROCESSING') "
-            "AND event_type = 'switch_model'"
+            "AND event_type IN ('switch_model', 'setup_apply')"
         ).fetchall()
         refs: list[str] = []
         for row in rows:

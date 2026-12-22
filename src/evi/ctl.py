@@ -302,6 +302,7 @@ def run_brokered_skill(
     broker_sandbox: str = "auto",
     allowed_cred_files: Sequence[str] | None = None,
     egress_allowlist: Sequence[str] = (),
+    skill_dir: Path | None = None,
     target_workbench: WorkbenchManifest | None = None,
     evi_home: Path | None = None,
     hidden_secret_dirs: Iterable[Path] = (),
@@ -396,6 +397,7 @@ def run_brokered_skill(
                 allowed_cred_files=allowed_cred_files,
                 resolved_cred_overlays=resolved_overlays,
                 extra_ro_paths=_extra_tls_ro_paths(child_env, workbench_root=workbench.root),
+                skill_dir=skill_dir,
                 sdk_dir=sdk_path,
                 target_work=target_work,
                 inbox_files=inbox_files,
@@ -689,6 +691,7 @@ class WorkerSocketBroker:
             broker_sandbox=self.broker_sandbox,
             allowed_cred_files=scoped_creds,
             egress_allowlist=self.workbench.egress_allowlist,
+            skill_dir=skill_dir,
             evi_home=self.evi_home,
         )
         return {"ok": True, "exit_code": rc, "output": scrubbed}

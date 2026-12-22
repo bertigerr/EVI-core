@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
@@ -24,6 +25,8 @@ from evi.config import (
     KernelConfig,
     WorkbenchManifest,
     collect_node_secrets,
+    init_evi_home,
+    node_profile_home,
     resolve_evi_home,
     resolve_secret_ref,
 )
@@ -97,8 +100,26 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
 type Console = Callable[[KernelRuntime], AbstractContextManager[Callable[[], None]]]
 
 
+def configure_service_logging(*, verbose: bool = False) -> None:
+    """Attach a UTC-timestamped stderr handler when no root logging handler is configured."""
+    root_log = logging.getLogger()
+    if not root_log.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        formatter = logging.Formatter(
+            "%(asctime)sZ [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%dT%H:%M:%S"
+        )
+        formatter.converter = time.gmtime
+        handler.setFormatter(formatter)
+        root_log.setLevel(logging.WARNING)
+        root_log.addHandler(handler)
+    if verbose:
+        logging.getLogger("evi").setLevel(logging.DEBUG)
+        logging.getLogger("evi_adapters").setLevel(logging.DEBUG)
+
+
 def run_service(home: str | None, *, require_telegram: bool = False, console: Console | None = None,
                 verbose: bool = False) -> int:
+    configure_service_logging(verbose=verbose)
     stop = threading.Event()
     with open_runtime(home, owner="service", verbose=verbose) as rt, ExitStack() as stack:
         telegram = rt.config.telegram
@@ -123,7 +144,7 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
                     else:
                         rt.pump()
                 except (LLMError, TelegramError) as exc:
-                    print(f"{type(exc).__name__}: pending events retained", file=sys.stderr)
+                    logging.getLogger(__name__).warning("%s: pending events retained", type(exc).__name__)
                     retry_after = time.monotonic() + 3
                 rows = rt.db.conn.execute(
                     "SELECT d.event_id,d.body FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
@@ -493,7 +514,16 @@ def operator_command(args: argparse.Namespace) -> int:
         if cmd == "up" and getattr(args, "ui", False):
             from evi_adapters.ui_http import serve_ui
 
-            port = int(getattr(args, "ui_port", 7700))
+            home_path = resolve_evi_home(args.home)
+            if not (home_path / "kernel.toml").is_file():
+                inferred_profile = getattr(args, "node_profile", None)
+                if inferred_profile is None and home_path == node_profile_home("work"):
+                    inferred_profile = "work"
+                init_evi_home(home_path, profile=inferred_profile)
+
+            cfg_for_port = KernelConfig.load(home_path)
+            raw_port = getattr(args, "ui_port", None)
+            port = cfg_for_port.node.listen_port() if raw_port is None else int(raw_port)
             origins = tuple(getattr(args, "ui_origin", ()))
 
             @contextmanager

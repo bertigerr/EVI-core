@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import fcntl
 import inspect
 import json
 import logging
 import os
+import re
 import shlex
+import stat
 import tempfile
 import threading
 import tomllib
@@ -20,11 +23,14 @@ from typing import Any, cast
 
 from evi import memory, meter, skill_io
 from evi.config import (
+    HEX_COLOR_RE,
+    SUPPORTED_NODE_PROFILES,
     KernelConfig,
     RootConfig,
     WorkbenchManifest,
     atomic_write_text,
     collect_node_secrets,
+    edit_node_settings,
     edit_root_settings,
     load_skill_manifest,
     validate_endpoint_url,
@@ -71,6 +77,42 @@ from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi.watch import check_watches
 
 _classify_skill_action = classify_skill_action
+_CHATGPT_ACCOUNT_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_IDENTITY_DOC_BYTES = 65_536
+
+
+def _validate_model_slug(raw: object) -> str:
+    model = str(raw or "").strip()
+    if not model or len(model) > 255 or not model.isprintable() or any(ch.isspace() for ch in model):
+        raise ValueError("Invalid target model name")
+    return model
+
+
+def _validate_key_ref_for_runtime(home: Path, key_ref: str) -> None:
+    if key_ref.startswith("file://"):
+        raw_p = Path(key_ref.removeprefix("file://")).expanduser()
+        runtime_dir = (home / "runtime").resolve()
+        resolved = raw_p.resolve()
+        if raw_p.is_symlink() or not resolved.is_file() or not resolved.is_relative_to(runtime_dir):
+            raise ValueError("api_key_ref file must reside inside runtime/")
+    elif not is_supported_secret_ref(key_ref):
+        raise ValueError("Unsupported api_key_ref scheme")
+
+
+def _validate_chatgpt_session_account(home: Path, account: str) -> Path:
+    if not _CHATGPT_ACCOUNT_RE.fullmatch(account):
+        raise ValueError("Invalid chatgpt_account identifier")
+    chatgpt_dir = (home / "runtime" / "chatgpt").resolve()
+    session_path = chatgpt_dir / f"{account}.json"
+    if session_path.is_symlink() or not session_path.is_file():
+        raise ValueError("ChatGPT session file not found")
+    resolved = session_path.resolve()
+    if not resolved.is_relative_to(chatgpt_dir):
+        raise ValueError("Invalid ChatGPT session path")
+    st = session_path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError("ChatGPT session must be a regular single-link file")
+    return resolved
 
 
 def _extract_workstation_card(output: str) -> dict[str, Any] | None:
@@ -244,6 +286,21 @@ class TurnResult:
     status: str = "completed"
 
 TRACE_ROTATE_BYTES = 128 * 1024 * 1024
+_LOC_MOD_RE = re.compile(r"^evi(?:_adapters)?\.[a-zA-Z0-9_.]+$")
+_LOC_FN_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+
+def _exc_location(exc: BaseException) -> str:
+    """Return innermost evi/evi_adapters module.func:line without exposing messages or values."""
+    location = "unknown"
+    tb = exc.__traceback__
+    while tb is not None:
+        module = str(tb.tb_frame.f_globals.get("__name__", ""))
+        function = tb.tb_frame.f_code.co_name
+        if _LOC_MOD_RE.fullmatch(module) and _LOC_FN_RE.fullmatch(function):
+            location = f"{module}.{function}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return location
 
 @dataclass(slots=True)
 class _TurnTrace:
@@ -351,6 +408,10 @@ class KernelRuntime:
             self._cancel_lock = threading.Lock()
             self._cancel_turn: threading.Event | None = None
             self._active_turn_id: int | None = None
+            self.active_surface: str = "cli"
+            self._surface_lock = threading.Lock()
+            self._client_surfaces: dict[str, dict[str, Any]] = {}
+            self._last_client_surface_id: str = ""
         except Exception:
             if self._owns_db:
                 db.close()
@@ -408,6 +469,34 @@ class KernelRuntime:
         self.mmu._scrubber = new_scrubber
         self.procmgr.scrubber = new_scrubber
         self.procmgr._base_secrets = tuple(extra)
+
+    def set_client_surface(self, client_id: str, manifest: dict[str, Any] | None) -> None:
+        """Register or clear a validated client UI surface descriptor in process memory only."""
+        with self._surface_lock:
+            if manifest is None:
+                if client_id == "*":
+                    self._client_surfaces.clear()
+                    self._last_client_surface_id = ""
+                else:
+                    self._client_surfaces.pop(client_id, None)
+                    if self._last_client_surface_id == client_id:
+                        self._last_client_surface_id = next(iter(self._client_surfaces), "")
+                return
+            if client_id not in self._client_surfaces and len(self._client_surfaces) >= 4:
+                oldest = next(iter(self._client_surfaces))
+                self._client_surfaces.pop(oldest, None)
+            self._client_surfaces[client_id] = copy.deepcopy(manifest)
+            self._last_client_surface_id = client_id
+
+    def get_client_surface(self, client_id: str = "") -> dict[str, Any] | None:
+        """Return a deep copy of a registered client UI surface descriptor, if available."""
+        with self._surface_lock:
+            if client_id and client_id != "ui":
+                found = self._client_surfaces.get(client_id)
+                return copy.deepcopy(found) if found is not None else None
+            if self._last_client_surface_id and self._last_client_surface_id in self._client_surfaces:
+                return copy.deepcopy(self._client_surfaces[self._last_client_surface_id])
+            return None
 
     def check_recipient(self) -> None:
         if (self.route != self.mmu.recipient or KernelConfig.load(self.config.home).recipient() != self.route
@@ -687,16 +776,9 @@ class KernelRuntime:
                     if ev.source != "operator":
                         raise ValueError("Only local operator requests are accepted")
                     self._mark_dispatch(ev.id)
-                    target_model = str(payload.get("model", "")).strip()
-                    if (
-                        not target_model
-                        or len(target_model) > 255
-                        or not target_model.isprintable()
-                        or any(ch.isspace() for ch in target_model)
-                    ):
-                        raise ValueError("Invalid target model name")
+                    target_model = _validate_model_slug(payload.get("model", ""))
                     target_provider = str(payload.get("provider") or "").strip()
-                    if target_provider and target_provider not in {"anthropic", "openai_compat", "gemini"}:
+                    if target_provider and target_provider not in {"anthropic", "openai_compat", "gemini", "chatgpt"}:
                         raise ValueError("Unsupported target provider")
                     has_base_url = "base_url" in payload
                     target_base_url = str(payload.get("base_url") or "").strip().rstrip("/")
@@ -707,37 +789,59 @@ class KernelRuntime:
                         )
                     target_key_ref = str(payload.get("api_key_ref") or "").strip()
                     if target_key_ref:
-                        if target_key_ref.startswith("file://"):
-                            raw_p = Path(target_key_ref.removeprefix("file://")).expanduser()
-                            runtime_dir = (self.config.home / "runtime").resolve()
-                            resolved = raw_p.resolve()
-                            if raw_p.is_symlink() or not resolved.is_file() or not resolved.is_relative_to(runtime_dir):
-                                raise ValueError("api_key_ref file must reside inside runtime/")
-                        elif not is_supported_secret_ref(target_key_ref):
-                            raise ValueError("Unsupported api_key_ref scheme")
+                        _validate_key_ref_for_runtime(self.config.home, target_key_ref)
 
                     eff_provider = target_provider or self.config.root.provider
-                    if eff_provider == "chatgpt":
-                        raise ValueError("Use `evi chatgpt login --model SLUG` for ChatGPT plan accounts")
-                    eff_base_url = target_base_url if has_base_url else self.config.root.base_url
-                    eff_key_ref = target_key_ref or self.config.root.api_key_ref
+                    target_account = str(payload.get("chatgpt_account") or "").strip()
+                    updates: dict[str, str | int] = {}
+                    already_active = False
 
-                    if (
-                        eff_provider == self.config.root.provider
-                        and target_model == self.config.root.model
-                        and eff_base_url == self.config.root.base_url
-                        and eff_key_ref == self.config.root.api_key_ref
-                    ):
+                    if eff_provider == "chatgpt":
+                        if not target_account:
+                            raise ValueError("Use `evi chatgpt login --model SLUG` for ChatGPT plan accounts")
+                        _validate_chatgpt_session_account(self.config.home, target_account)
+                        if target_base_url or target_key_ref:
+                            raise ValueError("ChatGPT uses a fixed endpoint and no API key")
+                        cur_account = (
+                            self.config.root.chatgpt_session.stem if self.config.root.chatgpt_session else ""
+                        )
+                        if (
+                            self.config.root.provider == "chatgpt"
+                            and target_model == self.config.root.model
+                            and target_account == cur_account
+                        ):
+                            already_active = True
+                        else:
+                            updates = {
+                                "provider": "chatgpt",
+                                "model": target_model,
+                                "chatgpt_account": target_account,
+                                "base_url": "",
+                                "api_key_ref": "",
+                            }
+                    else:
+                        eff_base_url = target_base_url if has_base_url else self.config.root.base_url
+                        eff_key_ref = target_key_ref or self.config.root.api_key_ref
+                        if (
+                            eff_provider == self.config.root.provider
+                            and target_model == self.config.root.model
+                            and eff_base_url == self.config.root.base_url
+                            and eff_key_ref == self.config.root.api_key_ref
+                        ):
+                            already_active = True
+                        else:
+                            updates = {"model": target_model}
+                            if target_provider or self.config.root.provider == "chatgpt":
+                                updates["provider"] = eff_provider
+                                updates["chatgpt_account"] = ""
+                            if has_base_url:
+                                updates["base_url"] = target_base_url
+                            if target_key_ref:
+                                updates["api_key_ref"] = target_key_ref
+
+                    if already_active:
                         notice = f"[P0 interrupt] Active model is already {eff_provider}/{target_model}"
                     else:
-                        updates: dict[str, str | int] = {"model": target_model}
-                        if target_provider:
-                            updates["provider"] = target_provider
-                            updates["chatgpt_account"] = ""
-                        if has_base_url:
-                            updates["base_url"] = target_base_url
-                        if target_key_ref:
-                            updates["api_key_ref"] = target_key_ref
                         cfg_path = self.config.home / "kernel.toml"
                         original = cfg_path.read_text(encoding="utf-8")
                         updated_toml = edit_root_settings(self.config.home, original, updates)
@@ -810,6 +914,295 @@ class KernelRuntime:
                             model=new_cfg.root.model,
                             epoch_id=self.mmu.epoch_id,
                         )
+                except (ValueError, KeyError, OSError) as exc:
+                    notice = f"Error: {self.scrubber.scrub(str(exc))}"
+            elif ev.event_type == "setup_apply":
+                try:
+                    if ev.source != "operator":
+                        raise ValueError("Only local operator requests are accepted")
+                    self._mark_dispatch(ev.id)
+
+                    node_name: str | None = None
+                    if "node_name" in payload and payload["node_name"] is not None:
+                        if not isinstance(payload["node_name"], str):
+                            raise ValueError("Invalid node_name")
+                        cleaned_node = payload["node_name"].strip()
+                        if not cleaned_node or len(cleaned_node) > 64 or not cleaned_node.isprintable():
+                            raise ValueError("Invalid node_name")
+                        node_name = cleaned_node
+
+                    node_profile: str | None = None
+                    if "node_profile" in payload and payload["node_profile"] is not None:
+                        if not isinstance(payload["node_profile"], str):
+                            raise ValueError("Invalid node_profile")
+                        cleaned_prof = payload["node_profile"].strip().lower()
+                        if cleaned_prof not in SUPPORTED_NODE_PROFILES:
+                            raise ValueError("Invalid node_profile")
+                        node_profile = cleaned_prof
+
+                    node_accent: str | None = None
+                    if "node_accent" in payload and payload["node_accent"] is not None:
+                        if not isinstance(payload["node_accent"], str):
+                            raise ValueError("Invalid node_accent")
+                        cleaned_accent = payload["node_accent"].strip().lower()
+                        if cleaned_accent and not HEX_COLOR_RE.fullmatch(cleaned_accent):
+                            raise ValueError("Invalid node_accent")
+                        node_accent = cleaned_accent
+
+                    user_md: str | None = None
+                    if "user_md" in payload and payload["user_md"] is not None:
+                        if not isinstance(payload["user_md"], str):
+                            raise ValueError("Invalid user_md")
+                        if len(payload["user_md"].encode("utf-8")) > _MAX_IDENTITY_DOC_BYTES:
+                            raise ValueError("user_md exceeds 64 KiB limit")
+                        user_md = payload["user_md"]
+
+                    soul_md: str | None = None
+                    if "soul_md" in payload and payload["soul_md"] is not None:
+                        if not isinstance(payload["soul_md"], str):
+                            raise ValueError("Invalid soul_md")
+                        if len(payload["soul_md"].encode("utf-8")) > _MAX_IDENTITY_DOC_BYTES:
+                            raise ValueError("soul_md exceeds 64 KiB limit")
+                        soul_md = payload["soul_md"]
+
+                    model_keys = ("provider", "model", "base_url", "api_key_ref", "chatgpt_account")
+                    has_model_fields = any(k in payload for k in model_keys)
+                    root_updates: dict[str, str | int] = {}
+                    if has_model_fields:
+                        raw_prov = payload.get("provider")
+                        target_provider = str(raw_prov or "").strip() if raw_prov is not None else ""
+                        if target_provider and target_provider not in {
+                            "anthropic",
+                            "openai_compat",
+                            "gemini",
+                            "chatgpt",
+                        }:
+                            raise ValueError("Unsupported target provider")
+                        eff_provider = target_provider or self.config.root.provider
+                        target_model = (
+                            _validate_model_slug(payload.get("model", ""))
+                            if "model" in payload
+                            else self.config.root.model
+                        )
+                        has_base_url = "base_url" in payload
+                        target_base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+                        if has_base_url and target_base_url:
+                            target_base_url = validate_endpoint_url(
+                                target_base_url,
+                                allow_insecure_http=self.config.root.allow_insecure_http,
+                            )
+                        target_key_ref = str(payload.get("api_key_ref") or "").strip()
+                        if target_key_ref:
+                            _validate_key_ref_for_runtime(self.config.home, target_key_ref)
+                        target_account = str(payload.get("chatgpt_account") or "").strip()
+
+                        if eff_provider == "chatgpt":
+                            if not target_account:
+                                raise ValueError("ChatGPT setup requires a validated chatgpt_account")
+                            _validate_chatgpt_session_account(self.config.home, target_account)
+                            if target_base_url or target_key_ref:
+                                raise ValueError("ChatGPT uses a fixed endpoint and no API key")
+                            root_updates = {
+                                "provider": "chatgpt",
+                                "model": target_model,
+                                "chatgpt_account": target_account,
+                                "base_url": "",
+                                "api_key_ref": "",
+                            }
+                        else:
+                            root_updates = {"model": target_model}
+                            if target_provider or self.config.root.provider == "chatgpt":
+                                root_updates["provider"] = eff_provider
+                                root_updates["chatgpt_account"] = ""
+                            if has_base_url:
+                                root_updates["base_url"] = target_base_url
+                            if target_key_ref:
+                                root_updates["api_key_ref"] = target_key_ref
+
+                    cfg_path = self.config.home / "kernel.toml"
+                    orig_toml = cfg_path.read_text(encoding="utf-8")
+                    updated_toml = orig_toml
+                    node_updates: dict[str, str | bool] = {}
+                    if node_name is not None and node_name != self.config.node.name:
+                        node_updates["name"] = node_name
+                    if node_profile is not None and node_profile != self.config.node.profile:
+                        node_updates["profile"] = node_profile
+                    if node_accent is not None and node_accent != self.config.node.accent:
+                        node_updates["accent"] = node_accent
+                    if node_updates:
+                        updated_toml = edit_node_settings(self.config.home, updated_toml, node_updates)
+                    if root_updates:
+                        updated_toml = edit_root_settings(self.config.home, updated_toml, root_updates)
+
+                    raw_identity_dir = self.config.home / "identity"
+                    if raw_identity_dir.is_symlink():
+                        raise ValueError("Identity directory must not be a symlink")
+                    identity_dir = raw_identity_dir.resolve()
+                    user_path = raw_identity_dir / "USER.md"
+                    soul_path = raw_identity_dir / "SOUL.md"
+                    if (
+                        user_path.is_symlink()
+                        or soul_path.is_symlink()
+                        or not user_path.resolve().is_relative_to(identity_dir)
+                        or not soul_path.resolve().is_relative_to(identity_dir)
+                    ):
+                        raise ValueError("Identity files must be regular files inside identity/")
+                    orig_user = user_path.read_text(encoding="utf-8") if user_path.is_file() else None
+                    orig_soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else None
+                    user_changed = user_md is not None and user_md != orig_user
+                    soul_changed = soul_md is not None and soul_md != orig_soul
+
+                    new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
+                    model_changed = (
+                        new_cfg.root.provider != self.config.root.provider
+                        or new_cfg.root.model != self.config.root.model
+                        or new_cfg.root.base_url != self.config.root.base_url
+                        or new_cfg.root.api_key_ref != self.config.root.api_key_ref
+                        or new_cfg.root.chatgpt_session != self.config.root.chatgpt_session
+                    )
+                    new_llm = (
+                        self.extensions.llm_factory(new_cfg.root)
+                        if (not self._custom_llm and self.extensions.llm_factory is not None)
+                        else self.llm
+                    )
+                    new_decision_backend = self.decision_backend
+                    if (
+                        self.extensions.decision_backend is None
+                        and self.extensions.decision_backend_factory is not None
+                    ):
+                        new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
+                    extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
+                    new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
+
+                    prev_cfg = self.config
+                    prev_scrubber = self.scrubber
+                    prev_base_secrets = self.procmgr._base_secrets
+                    prev_db_model = self.db.model
+                    prev_llm = self.llm
+                    prev_decision_backend = self.decision_backend
+                    prev_epoch = self.mmu.epoch_id
+                    prev_route = self.route
+                    new_route = new_cfg.recipient()
+
+                    if updated_toml != orig_toml:
+                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
+                    try:
+                        if user_changed and user_md is not None:
+                            atomic_write_text(user_path, user_md, mode=0o600)
+                        if soul_changed and soul_md is not None:
+                            atomic_write_text(soul_path, soul_md, mode=0o600)
+
+                        self.config = new_cfg
+                        self.mmu.config = new_cfg
+                        self.procmgr.config = new_cfg
+                        self.scrubber = new_scrubber
+                        self.db.scrub_fn = new_scrubber.scrub
+                        self.mmu._scrubber = new_scrubber
+                        self.procmgr.scrubber = new_scrubber
+                        self.procmgr._base_secrets = tuple(extra)
+                        self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                        self.route = new_route
+                        self.llm = new_llm
+                        self.decision_backend = new_decision_backend
+                        self.egress_gate.config = new_cfg
+                        self.egress_gate.backend = new_decision_backend
+                        self._egress_cleared.clear()
+
+                        if (
+                            self.route != prev_route
+                            or self.mmu.recipient != self.route
+                            or self.db.get_meta("recipient") != self.route
+                        ):
+                            self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                            self._emit(
+                                "epoch_rotated",
+                                closed_epoch_id=prev_epoch,
+                                new_epoch_id=self.mmu.epoch_id,
+                            )
+                        elif user_changed or soul_changed:
+                            rec = self.mmu.rotate_epoch(
+                                "",
+                                note="Onboarding identity updated",
+                                reason="identity_setup",
+                            )
+                            self._emit(
+                                "epoch_rotated",
+                                closed_epoch_id=rec.closed_epoch_id,
+                                new_epoch_id=rec.new_epoch_id,
+                            )
+                    except Exception:
+                        with contextlib.suppress(OSError):
+                            if updated_toml != orig_toml:
+                                atomic_write_text(cfg_path, orig_toml, mode=0o600)
+                            if user_changed and orig_user is not None:
+                                atomic_write_text(user_path, orig_user, mode=0o600)
+                            if soul_changed and orig_soul is not None:
+                                atomic_write_text(soul_path, orig_soul, mode=0o600)
+                        self.config = prev_cfg
+                        self.mmu.config = prev_cfg
+                        self.procmgr.config = prev_cfg
+                        self.scrubber = prev_scrubber
+                        self.db.scrub_fn = prev_scrubber.scrub
+                        self.mmu._scrubber = prev_scrubber
+                        self.procmgr.scrubber = prev_scrubber
+                        self.procmgr._base_secrets = prev_base_secrets
+                        self.db.model = prev_db_model
+                        self.route = prev_route
+                        self.llm = prev_llm
+                        self.decision_backend = prev_decision_backend
+                        self.egress_gate.config = prev_cfg
+                        self.egress_gate.backend = prev_decision_backend
+                        raise
+
+                    self.db.set_meta("onboarding_complete", "1")
+                    if self.db.get_meta("soul_copied") == "1":
+                        self.db.set_meta("soul_copied", "0")
+                    cleanup_orphan_managed_keys(
+                        self.config.home,
+                        (
+                            new_cfg.root.api_key_ref,
+                            new_cfg.telegram.bot_token_ref,
+                            *self.db.pending_switch_key_refs(),
+                        ),
+                    )
+                    if model_changed:
+                        self._emit(
+                            "model_switched",
+                            provider=new_cfg.root.provider,
+                            model=new_cfg.root.model,
+                            epoch_id=self.mmu.epoch_id,
+                        )
+                    self._emit(
+                        "setup_completed",
+                        node_name=new_cfg.node.name,
+                        provider=new_cfg.root.provider,
+                        model=new_cfg.root.model,
+                        epoch_id=self.mmu.epoch_id,
+                    )
+                    notice = (
+                        f"[P0 interrupt] Setup applied "
+                        f"({new_cfg.node.name}, {new_cfg.root.provider}/{new_cfg.root.model})"
+                    )
+                except (ValueError, KeyError, OSError) as exc:
+                    notice = f"Error: {self.scrubber.scrub(str(exc))}"
+            elif ev.event_type == "reload_config":
+                try:
+                    if ev.source != "operator":
+                        raise ValueError("Only local operator requests are accepted")
+                    new_cfg = KernelConfig.load(self.config.home)
+                    extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
+                    new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
+                    self.config = new_cfg
+                    self.mmu.config = new_cfg
+                    self.procmgr.config = new_cfg
+                    self.scrubber = new_scrubber
+                    self.db.scrub_fn = new_scrubber.scrub
+                    self.mmu._scrubber = new_scrubber
+                    self.procmgr.scrubber = new_scrubber
+                    self.procmgr._base_secrets = tuple(extra)
+                    self.egress_gate.config = new_cfg
+                    self._emit("config_reloaded", mounts=sorted(new_cfg.mounts))
+                    notice = f"[P0 interrupt] Reloaded node config ({len(new_cfg.mounts)} mount(s))"
                 except (ValueError, KeyError, OSError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
             elif ev.event_type == "egress_grant":
@@ -901,6 +1294,14 @@ class KernelRuntime:
                 self.db.conn.execute("UPDATE runs SET status=?,result_hash=? WHERE id=?",
                                      (turn.status, digest(turn.reply_text), self.run_id))
         except Exception as exc:
+            if publish and not isinstance(exc, TurnCancelledError):
+                logging.getLogger(__name__).warning(
+                    "Turn failed for event %s (%s): %s at %s",
+                    ev.id,
+                    ev.event_type,
+                    type(exc).__name__,
+                    _exc_location(exc),
+                )
             with self.db.conn:
                 self.db.conn.execute("UPDATE runs SET status='interrupted' WHERE id=? AND event_id=?",
                                      (self.run_id, ev.id))
@@ -998,6 +1399,13 @@ class KernelRuntime:
         with self._cancel_lock:
             self._active_turn_id = ev.id
             self._cancel_turn = cancel_ev
+        raw_surface = data.get("surface")
+        if isinstance(raw_surface, str) and raw_surface.strip():
+            self.active_surface = raw_surface.strip()[:40]
+        elif reply_channel == "telegram" or reply_channel.startswith("telegram:"):
+            self.active_surface = "telegram"
+        else:
+            self.active_surface = "cli"
         try:
             trace.record("start", channel=reply_channel, model=self.db.model, event_type=ev.event_type)
             self._emit("turn_start", event_id=ev.id, epoch_id=self.mmu.epoch_id, channel=reply_channel)
@@ -1524,6 +1932,7 @@ class KernelRuntime:
                     broker_sandbox=self.config.security.broker_sandbox,
                     allowed_cred_files=scoped_creds,
                     egress_allowlist=manifest.egress_allowlist,
+                    skill_dir=skill_dir,
                     target_workbench=target_manifest,
                     evi_home=self.config.home,
                     hidden_secret_dirs=hidden_secrets,

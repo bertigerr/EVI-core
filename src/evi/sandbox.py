@@ -691,6 +691,7 @@ def broker_bwrap_command(
     allowed_cred_files: Iterable[str] | None = None,
     resolved_cred_overlays: Mapping[Path, Path] | None = None,
     extra_ro_paths: Iterable[Path] = (),
+    skill_dir: Path | None = None,
     sdk_dir: Path | None = None,
     target_work: Path | None = None,
     inbox_files: Sequence[tuple[Path, str]] = (),
@@ -717,6 +718,13 @@ def broker_bwrap_command(
     # Mount the workbench read-only at its real path so relative script imports work identically,
     # then overlay the secrets directory with tmpfs and selectively ro-bind only authorized files.
     args.extend(["--ro-bind", str(wb_root_res), str(wb_root_res)])
+    # Shared toolbox skills live outside workbench_root; bind only the authorized skill directory RO.
+    skill_bind_root = skill_dir.resolve() if skill_dir is not None else entry_res.parent
+    if skill_dir is not None and (skill_dir.is_symlink() or not skill_bind_root.is_dir()):
+        raise SandboxViolationError("Invalid skill directory for broker bind")
+    ensure_within_directory(entry_res, skill_bind_root)
+    if not skill_bind_root.is_relative_to(wb_root_res):
+        args.extend(["--ro-bind", str(skill_bind_root), str(skill_bind_root)])
     args.extend(["--bind", str(rt_res), str(rt_res)])
     args.extend(["--bind", str(scratch_res), str(scratch_res)])
     if secrets_res.is_dir() and not secrets_res.is_symlink():

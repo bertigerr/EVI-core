@@ -42,7 +42,11 @@ You are ROOT, the supervisor process of an EVI node. Operate under these system 
    state_update(workbench, new_state_md), session_rotate(new_global_state_md, note?), escalate(kind, message),
    plus bash only when enabled in security.bash_mode ('bwrap' OS namespace or 'host_unsandboxed' opt-in).
 4. Rotation: Watch [kernel: epoch=N | ctx=X% | kv_hit=Y% | running=...]. Rotate at logical pause when
-   ctx >= 65%, and immediately when ctx >= 90% (hard OOM)."""
+   ctx >= 65%, and immediately when ctx >= 90% (hard OOM).
+5. Self-Check: Never guess EVI capabilities, UI controls, setup steps, or why a feature is unavailable.
+   When the Pilot asks what you can do or how to use/configure EVI—or before saying a capability is
+   unavailable—call self_inspect(topic?) if present and ground your answer in this node's live state and
+   active interface. Do not volunteer feature tours during ordinary tasks."""
 
 def snapshot_kv_hit_pct(raw: dict[str, Any]) -> float | None:
     # Before per-counter telemetry, zero also meant the provider omitted cache usage.

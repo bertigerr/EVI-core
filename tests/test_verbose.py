@@ -1,8 +1,10 @@
 """Opt-in cold ROOT traces on disposable nodes, without provider calls."""
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import logging
 import os
 import select
 import stat
@@ -173,3 +175,99 @@ def test_service_and_attached_chat_trace_scope(tmp_path: Path, service_verbose: 
             proc.terminate()
             proc.wait(timeout=5)
     assert len({r["event_id"] for r in records(home)}) == (2 if service_verbose else 1)
+
+
+def test_service_turn_failure_logs_warning_without_secret_detail(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    home = init_evi_home(tmp_path / "node").home
+
+    class FailingModel:
+        def complete(self, request: LLMRequest) -> LLMResponse:
+            raise LLMError("upstream body with private-secret-token-xyz")
+
+    with KernelRuntime.open(home, llm=FailingModel(), owner="service", verbose=False) as rt:
+        rt.enqueue_user_message("hello")
+        with caplog.at_level(logging.WARNING, logger="evi.daemon"):
+            rt.pump()
+
+    assert "Turn failed for event 1 (message): LLMError at " in caplog.text
+    assert "private-secret-token-xyz" not in caplog.text
+
+
+def test_configure_service_logging_formats_utc_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from evi_adapters.operator import configure_service_logging
+
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", buf)
+    root_log = logging.getLogger()
+    saved_handlers = list(root_log.handlers)
+    saved_level = root_log.level
+    saved_evi_level = logging.getLogger("evi").level
+    saved_adapters_level = logging.getLogger("evi_adapters").level
+    try:
+        root_log.handlers.clear()
+        configure_service_logging(verbose=True)
+        logging.getLogger("evi_adapters.test_utc").warning("test warning %s", "ok")
+        out = buf.getvalue()
+        assert "Z [WARNING] evi_adapters.test_utc: test warning ok" in out
+        assert logging.getLogger("evi").level == logging.DEBUG
+        assert logging.getLogger("evi_adapters").level == logging.DEBUG
+    finally:
+        for h in list(root_log.handlers):
+            root_log.removeHandler(h)
+        for h in saved_handlers:
+            root_log.addHandler(h)
+        root_log.setLevel(saved_level)
+        logging.getLogger("evi").setLevel(saved_evi_level)
+        logging.getLogger("evi_adapters").setLevel(saved_adapters_level)
+
+
+def test_evi_ui_trace_rows_allowlists_safe_js_error_context() -> None:
+    serve_path = Path(__file__).resolve().parents[2] / "EVI-ui" / "serve.py"
+    if not serve_path.is_file():
+        pytest.skip("Sibling EVI-ui repo not present")
+    spec = importlib.util.spec_from_file_location("evi_ui_serve_trace_test", serve_path)
+    assert spec and spec.loader
+    serve_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve_mod)
+
+    payload = json.dumps([
+        {
+            "kind": "error",
+            "at": 1700000000000,
+            "source": "space.js",
+            "error_name": "TypeError",
+            "line": 42,
+            "col": 9,
+            "message": "secret message must be dropped",
+            "stack": "http://127.0.0.1:8787/space.js?tok=leak:42:9",
+        },
+        {
+            "kind": "error",
+            "source": "../etc/passwd",
+            "error_name": "ArbitraryLeakName",
+            "line": -5,
+            "col": "99",
+        },
+        {
+            "kind": "worker_error",
+            "source": "terrain.js",
+            "error_name": "WorkerError",
+            "line": 17,
+            "col": 4,
+        },
+        {"kind": "setup_completed", "ms": 120},
+    ]).encode("utf-8")
+
+    rows = [json.loads(line) for line in serve_mod.trace_rows(payload)]
+    assert len(rows) == 4
+    assert rows[0]["source"] == "space.js"
+    assert rows[0]["error_name"] == "TypeError"
+    assert rows[0]["line"] == 42 and rows[0]["col"] == 9
+    assert "message" not in rows[0] and "stack" not in rows[0]
+    assert "source" not in rows[1] and "error_name" not in rows[1]
+    assert "line" not in rows[1] and "col" not in rows[1]
+    assert rows[2]["source"] == "terrain.js" and rows[2]["error_name"] == "WorkerError"
+    assert rows[2]["line"] == 17 and rows[2]["col"] == 4
+    assert rows[3]["kind"] == "setup_completed" and rows[3]["ms"] == 120

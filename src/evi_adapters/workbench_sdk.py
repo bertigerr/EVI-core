@@ -8,25 +8,35 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
+import shutil
 import stat
+import subprocess
 import tempfile
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from evi import skill_io
 from evi.config import (
     SUPPORTED_SKILL_KINDS,
     SUPPORTED_WB_ROLES,
     WB_ID_RE,
+    KernelConfig,
     WorkbenchManifest,
+    add_broker_skill,
     atomic_write_text,
     init_evi_home,
     load_skill_manifest,
+    mount_workbench,
+    resolve_evi_home,
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
 from evi.db import KernelDB
+from evi.decision import run_b0
 from evi.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -38,6 +48,10 @@ from evi_adapters import skills
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _BANNED_BROKER_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
+_SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$")
+_BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_GIT_TIMEOUT_SEC = 120
+_MAX_SHARE_FILE_BYTES = 131_072
 
 
 def _default_wb_id(target: Path) -> str:
@@ -497,4 +511,481 @@ def check_workbench(
         "errors": errors,
         "warnings": warnings,
         "skills": skills_report,
+    }
+
+
+def default_workbenches_dir() -> Path:
+    """Default parent directory for UI-created or Git-installed workbenches."""
+    return (Path.home() / "evi-workbenches").resolve()
+
+
+def validate_git_url(raw: str) -> str:
+    """Validate a Git remote URL (https://, ssh://, or SCP git@host:org/repo.git) with zero option injection."""
+    url = raw.strip()
+    if not url or len(url) > 512:
+        raise ValueError("Git URL must be 1..512 characters")
+    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ValueError("Git URL must not start with '-' or contain whitespace/control characters")
+    if _SCP_GIT_URL_RE.fullmatch(url):
+        if ".." in url:
+            raise ValueError("Git URL must not contain '..'")
+        return url
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"https", "ssh"} or not parsed.hostname or not parsed.path.strip("/"):
+        raise ValueError("Use an https://, ssh://, or git@host:org/repo.git remote URL")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Git URL must not contain query parameters or fragments")
+    return url
+
+
+def _repo_slug_from_url(url: str) -> str:
+    tail = url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    slug = _SLUG_CLEAN_RE.sub("-", tail.strip().lower()).strip("-._")
+    if not slug or not WB_ID_RE.fullmatch(slug):
+        return "team-tools"
+    return slug[:48]
+
+
+def _run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = _GIT_TIMEOUT_SEC,
+) -> subprocess.CompletedProcess[str]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise RuntimeError("git is not installed or not on PATH")
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    proc = subprocess.run(
+        [git_bin, *args],
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        shell=False,
+        check=False,
+    )
+    return proc
+
+
+def _git_info(wb_root: Path) -> dict[str, Any]:
+    if not (wb_root / ".git").exists():
+        return {"is_git": False, "branch": "", "remote": "", "dirty": False}
+    branch = ""
+    remote = ""
+    dirty = False
+    p_br = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wb_root, timeout=10)
+    if p_br.returncode == 0:
+        branch = p_br.stdout.strip()
+    p_rem = _run_git(["remote", "get-url", "origin"], cwd=wb_root, timeout=10)
+    if p_rem.returncode == 0:
+        raw_rem = p_rem.stdout.strip()
+        # Strip any embedded credentials before returning to UI.
+        if "://" in raw_rem:
+            parsed = urlsplit(raw_rem)
+            host = parsed.hostname or ""
+            port_s = f":{parsed.port}" if parsed.port else ""
+            remote = f"{parsed.scheme}://{host}{port_s}{parsed.path}"
+        else:
+            remote = raw_rem
+    p_st = _run_git(["status", "--porcelain"], cwd=wb_root, timeout=10)
+    if p_st.returncode == 0:
+        dirty = bool(p_st.stdout.strip())
+    return {"is_git": True, "branch": branch, "remote": remote, "dirty": dirty}
+
+
+def _broker_summary(cfg: KernelConfig, wb_id: str, wb_root: Path) -> tuple[list[str], list[str], list[str]]:
+    mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+    declared = [f"{wb_id}/{slug}" for slug in mf.declared_broker_skills]
+    approved_set = set(cfg.security.broker_skills)
+    approved = [ref for ref in declared if ref in approved_set]
+    pending = [ref for ref in declared if ref not in approved_set]
+    return declared, approved, pending
+
+
+def describe_workbenches(cfg: KernelConfig) -> list[dict[str, Any]]:
+    """Return structured metadata for every mounted workbench (role, Git status, brokers, skill counts)."""
+    out: list[dict[str, Any]] = []
+    for wb_id, wb_root in sorted(cfg.mounts.items()):
+        mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+        declared, approved, pending = _broker_summary(cfg, wb_id, wb_root)
+        git_meta = _git_info(wb_root)
+        skills_dir = wb_root / "skills"
+        skill_count = 0
+        if skills_dir.is_dir() and not skills_dir.is_symlink():
+            for child in skills_dir.iterdir():
+                if (
+                    child.is_dir()
+                    and not child.is_symlink()
+                    and SKILL_NAME_RE.fullmatch(child.name)
+                    and (child / "SKILL.md").is_file()
+                ):
+                    skill_count += 1
+        out.append({
+            "id": wb_id,
+            "name": mf.name,
+            "role": mf.role,
+            "path": str(wb_root),
+            "skill_count": skill_count,
+            "is_git": git_meta["is_git"],
+            "git_branch": git_meta["branch"],
+            "git_remote": git_meta["remote"],
+            "git_dirty": git_meta["dirty"],
+            "declared_brokers": declared,
+            "approved_brokers": approved,
+            "pending_brokers": pending,
+            "has_example_config": (wb_root / "workstation.example.toml").is_file(),
+        })
+    return out
+
+
+def install_workbench(
+    home: Path | str | None,
+    git_url: str,
+    *,
+    dest_dir: Path | str | None = None,
+    wb_id: str = "",
+    approve_brokers: bool = False,
+    run_bwrap: bool = True,
+) -> dict[str, Any]:
+    """Clone a Git workbench repository, validate it offline, and mount it into EVI_HOME."""
+    clean_url = validate_git_url(git_url)
+    evi_home = resolve_evi_home(home)
+    slug = wb_id.strip() or _repo_slug_from_url(clean_url)
+    if not WB_ID_RE.fullmatch(slug):
+        raise ValueError(f"Invalid workbench directory slug: {slug!r}")
+
+    if dest_dir is not None and str(dest_dir).strip():
+        target = Path(dest_dir).expanduser().resolve()
+    else:
+        base = default_workbenches_dir()
+        base.mkdir(parents=True, exist_ok=True, mode=0o755)
+        target = (base / slug).resolve()
+        ensure_within_directory(target, base)
+
+    if target == evi_home or target.is_relative_to(evi_home) or evi_home.is_relative_to(target):
+        raise ValueError("Workbench directory must not overlap EVI_HOME")
+    if target.exists():
+        raise FileExistsError(f"Target directory already exists: {target}")
+
+    proc = _run_git(["clone", "--", clean_url, str(target)])
+    if proc.returncode != 0:
+        shutil.rmtree(target, ignore_errors=True)
+        detail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()[-1]
+        raise RuntimeError(f"git clone failed: {detail[:240]}")
+
+    try:
+        mf = WorkbenchManifest.load(target)
+        check = check_workbench(target, run_bwrap=run_bwrap)
+        mount_workbench(evi_home, target)
+    except Exception:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+
+    if approve_brokers:
+        for sk in mf.declared_broker_skills:
+            add_broker_skill(evi_home, f"{mf.id}/{sk}")
+
+    cfg = KernelConfig.load(evi_home)
+    declared, approved, pending = _broker_summary(cfg, mf.id, mf.root)
+    return {
+        "installed": True,
+        "id": mf.id,
+        "name": mf.name,
+        "role": mf.role,
+        "path": str(mf.root),
+        "check": check,
+        "declared_brokers": declared,
+        "approved_brokers": approved,
+        "pending_brokers": pending,
+        "is_git": True,
+    }
+
+
+def create_and_mount_workbench(
+    home: Path | str | None,
+    wb_id: str,
+    *,
+    name: str = "",
+    role: str = "toolbox",
+    dest_dir: Path | str | None = None,
+    with_sdk: bool = True,
+) -> dict[str, Any]:
+    """Create a new local workbench cartridge (default under ~/evi-workbenches/<id>) and mount it."""
+    clean_id = wb_id.strip()
+    if not WB_ID_RE.fullmatch(clean_id):
+        raise ValueError(f"Invalid workbench id {wb_id!r}; expected alphanumeric slug")
+    evi_home = resolve_evi_home(home)
+    if dest_dir is not None and str(dest_dir).strip():
+        target = Path(dest_dir).expanduser().resolve()
+    else:
+        base = default_workbenches_dir()
+        base.mkdir(parents=True, exist_ok=True, mode=0o755)
+        target = (base / clean_id).resolve()
+        ensure_within_directory(target, base)
+    if target == evi_home or target.is_relative_to(evi_home) or evi_home.is_relative_to(target):
+        raise ValueError("Workbench directory must not overlap EVI_HOME")
+
+    created = init_workbench(target, wb_id=clean_id, name=name, role=role, with_sdk=with_sdk)
+    mount_workbench(evi_home, target)
+    return {**created, "mounted": True}
+
+
+def mount_existing_workbench(
+    home: Path | str | None,
+    path: Path | str,
+    *,
+    approve_brokers: bool = False,
+) -> dict[str, Any]:
+    """Validate and mount an existing local workbench directory into EVI_HOME."""
+    evi_home = resolve_evi_home(home)
+    mf = mount_workbench(evi_home, path)
+    if approve_brokers:
+        for sk in mf.declared_broker_skills:
+            add_broker_skill(evi_home, f"{mf.id}/{sk}")
+    cfg = KernelConfig.load(evi_home)
+    declared, approved, pending = _broker_summary(cfg, mf.id, mf.root)
+    return {
+        "mounted": True,
+        "id": mf.id,
+        "name": mf.name,
+        "role": mf.role,
+        "path": str(mf.root),
+        "declared_brokers": declared,
+        "approved_brokers": approved,
+        "pending_brokers": pending,
+    }
+
+
+def approve_workbench_brokers(
+    home: Path | str | None,
+    wb_id: str,
+    skill_slugs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Explicitly approve declared broker skills for a mounted workbench."""
+    cfg = KernelConfig.load(home)
+    if wb_id not in cfg.mounts:
+        raise FileNotFoundError(f"Unknown mounted workbench: {wb_id}")
+    wb_root = cfg.mounts[wb_id]
+    mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+    declared_set = set(mf.declared_broker_skills)
+    if not declared_set:
+        return {"workbench": wb_id, "approved": [], "pending": []}
+
+    if skill_slugs is None:
+        targets = list(mf.declared_broker_skills)
+    else:
+        targets = []
+        for raw in skill_slugs:
+            slug = str(raw).strip()
+            if "/" in slug:
+                prefix, _, tail = slug.partition("/")
+                if prefix != wb_id:
+                    raise ValueError(f"Skill {raw!r} does not belong to workbench {wb_id!r}")
+                slug = tail
+            if slug not in declared_set:
+                raise ValueError(f"Skill {slug!r} is not declared in [toolbox].broker_skills of {wb_id}")
+            if slug not in targets:
+                targets.append(slug)
+
+    added: list[str] = []
+    for slug in targets:
+        ref = f"{wb_id}/{slug}"
+        if ref not in cfg.security.broker_skills:
+            add_broker_skill(cfg.home, ref)
+            added.append(ref)
+    fresh_cfg = KernelConfig.load(cfg.home)
+    declared, approved, pending = _broker_summary(fresh_cfg, wb_id, wb_root)
+    return {
+        "workbench": wb_id,
+        "newly_approved": added,
+        "declared_brokers": declared,
+        "approved_brokers": approved,
+        "pending_brokers": pending,
+    }
+
+
+def sync_workbench(
+    home: Path | str | None,
+    wb_id: str,
+    *,
+    run_bwrap: bool = True,
+) -> dict[str, Any]:
+    """Safely fetch, fast-forward pull, and re-validate a mounted Git workbench (never auto-approves brokers)."""
+    cfg = KernelConfig.load(home)
+    if wb_id not in cfg.mounts:
+        raise FileNotFoundError(f"Unknown mounted workbench: {wb_id}")
+    wb_root = cfg.mounts[wb_id]
+    if not (wb_root / ".git").exists():
+        raise ValueError(f"Workbench '{wb_id}' is not a Git repository")
+
+    st_proc = _run_git(["status", "--porcelain"], cwd=wb_root, timeout=15)
+    if st_proc.returncode != 0:
+        raise RuntimeError(f"git status failed: {st_proc.stderr.strip()[:200]}")
+    if st_proc.stdout.strip():
+        raise ValueError(
+            f"Workbench '{wb_id}' has uncommitted local changes; commit or stash before syncing."
+        )
+
+    old_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
+    fetch = _run_git(["fetch", "--prune"], cwd=wb_root)
+    if fetch.returncode != 0:
+        detail = (fetch.stderr or fetch.stdout or "git fetch failed").strip().splitlines()[-1]
+        raise RuntimeError(f"git fetch failed: {detail[:240]}")
+
+    pull = _run_git(["pull", "--ff-only"], cwd=wb_root)
+    if pull.returncode != 0:
+        detail = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip().splitlines()[-1]
+        raise RuntimeError(f"git pull --ff-only failed: {detail[:240]}")
+
+    new_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
+    diff_stat = ""
+    if old_rev and new_rev and old_rev != new_rev:
+        diff_proc = _run_git(["diff", "--stat", f"{old_rev}..{new_rev}"], cwd=wb_root, timeout=15)
+        if diff_proc.returncode == 0:
+            diff_stat = diff_proc.stdout.strip()
+
+    check = check_workbench(wb_root, run_bwrap=run_bwrap)
+    declared, approved, pending = _broker_summary(cfg, wb_id, wb_root)
+    return {
+        "synced": True,
+        "workbench": wb_id,
+        "updated": old_rev != new_rev,
+        "from_rev": old_rev,
+        "to_rev": new_rev,
+        "diff_stat": diff_stat,
+        "check": check,
+        "declared_brokers": declared,
+        "approved_brokers": approved,
+        "pending_brokers": pending,
+    }
+
+
+def _scan_skill_dir_for_share(skill_dir: Path) -> list[str]:
+    """Inspect every file in a skill directory for symlinks, oversized blobs, or B0 secrets."""
+    skills._check_no_symlinks_tree(skill_dir)
+    issues: list[str] = []
+    for path in sorted(skill_dir.rglob("*")):
+        if path.is_dir():
+            continue
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        if path.stat().st_size > _MAX_SHARE_FILE_BYTES:
+            issues.append(f"{path.relative_to(skill_dir)}: exceeds 128 KiB share limit")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            issues.append(f"{path.relative_to(skill_dir)}: binary files are not allowed in shared skills")
+            continue
+        for finding in run_b0(text):
+            if finding.kind == "secret":
+                issues.append(f"{path.relative_to(skill_dir)}: detected secret ({finding.rule})")
+    return issues
+
+
+def share_skill(
+    home: Path | str | None,
+    ref: str,
+    target_wb_id: str,
+    *,
+    branch_name: str = "",
+    run_bwrap: bool = True,
+) -> dict[str, Any]:
+    """Validate an installed skill (AST + B0 secret scan + smoke) and prepare a clean Git branch in a team workbench."""
+    cfg = KernelConfig.load(home)
+    src_wb_id, slug = skills.parse_skill_ref(ref)
+    if src_wb_id not in cfg.mounts:
+        raise FileNotFoundError(f"Unknown source workbench: {src_wb_id}")
+    if target_wb_id not in cfg.mounts:
+        raise FileNotFoundError(f"Unknown target workbench: {target_wb_id}")
+
+    src_root = cfg.mounts[src_wb_id]
+    dst_root = cfg.mounts[target_wb_id]
+    src_skill_dir = src_root / "skills" / slug
+    if not src_skill_dir.is_dir() or src_skill_dir.is_symlink():
+        raise FileNotFoundError(f"Installed skill not found: {src_wb_id}/{slug}")
+
+    # 1. Scan skill files for secrets & symlinks before copying anything.
+    share_issues = _scan_skill_dir_for_share(src_skill_dir)
+    if share_issues:
+        raise ValueError("Refusing to share skill: " + "; ".join(share_issues[:5]))
+
+    # 2. Validate source workbench skill (AST + optional offline bwrap smoke).
+    check = check_workbench(src_root, run_bwrap=run_bwrap)
+    skill_entry = next((item for item in check["skills"] if item["skill"] == slug), None)
+    if skill_entry is None or not skill_entry["ok"]:
+        errs = skill_entry["errors"] if skill_entry else ["Skill failed validation"]
+        raise ValueError("Skill failed validation: " + "; ".join(errs[:5]))
+
+    # 3. Verify target workbench is a clean Git repository.
+    if not (dst_root / ".git").exists():
+        raise ValueError(f"Target workbench '{target_wb_id}' is not a Git repository")
+    st_proc = _run_git(["status", "--porcelain"], cwd=dst_root, timeout=15)
+    if st_proc.returncode != 0 or st_proc.stdout.strip():
+        raise ValueError(
+            f"Target workbench '{target_wb_id}' has uncommitted changes; commit or clean it before sharing."
+        )
+
+    branch = branch_name.strip() or f"skill/{slug}"
+    if not _BRANCH_NAME_RE.fullmatch(branch) or ".." in branch or branch.endswith(("/", ".lock")):
+        raise ValueError(f"Invalid Git branch name: {branch!r}")
+
+    existing_branch = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=dst_root, timeout=10)
+    if existing_branch.returncode == 0:
+        raise ValueError(f"Branch '{branch}' already exists in '{target_wb_id}'; specify a different branch name.")
+
+    prev_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=dst_root, timeout=10).stdout.strip()
+    co = _run_git(["checkout", "-b", branch], cwd=dst_root, timeout=15)
+    if co.returncode != 0:
+        raise RuntimeError(f"git checkout -b {branch} failed: {co.stderr.strip()[:200]}")
+
+    copied_files: list[str] = []
+    dst_skill_dir = dst_root / "skills" / slug
+    try:
+        if dst_skill_dir.exists():
+            shutil.rmtree(dst_skill_dir)
+        dst_skill_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        for src_file in sorted(src_skill_dir.rglob("*")):
+            if src_file.is_dir() or "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
+                continue
+            rel = src_file.relative_to(src_skill_dir)
+            if rel.parts and rel.parts[0] == ".creds":
+                continue
+            dst_file = dst_skill_dir / rel
+            dst_file.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            mode = 0o755 if src_file.stat().st_mode & 0o111 else 0o644
+            atomic_write_text(dst_file, src_file.read_text(encoding="utf-8"), mode=mode)
+            copied_files.append(str(Path("skills") / slug / rel))
+
+        add_p = _run_git(["add", "--", str(Path("skills") / slug)], cwd=dst_root, timeout=15)
+        if add_p.returncode != 0:
+            raise RuntimeError(f"git add failed: {add_p.stderr.strip()[:200]}")
+        commit_msg = f"Add skill {slug}"
+        cm_p = _run_git(["commit", "-m", commit_msg], cwd=dst_root, timeout=15)
+        if cm_p.returncode != 0:
+            raise RuntimeError(f"git commit failed: {(cm_p.stderr or cm_p.stdout).strip()[:200]}")
+    except Exception:
+        # Roll back partial branch state on failure.
+        _run_git(["reset", "--hard", "HEAD"], cwd=dst_root, timeout=15)
+        if prev_branch:
+            _run_git(["checkout", prev_branch], cwd=dst_root, timeout=15)
+        _run_git(["branch", "-D", branch], cwd=dst_root, timeout=15)
+        raise
+
+    return {
+        "shared": True,
+        "skill_ref": f"{src_wb_id}/{slug}",
+        "target_workbench": target_wb_id,
+        "target_path": str(dst_root),
+        "branch": branch,
+        "files_copied": copied_files,
+        "push_command": f"git -C {dst_root} push -u origin {branch}",
+        "note": "Committed locally on a new branch. Review and push to open a PR/MR (never pushed automatically).",
     }

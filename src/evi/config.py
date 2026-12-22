@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -41,6 +42,21 @@ SUPPORTED_DECISION_MODES = frozenset({"off", "b0", "systemone"})
 SUPPORTED_RECIPIENT_TIERS = frozenset({"auto", "local", "trusted_zdr", "public_cloud"})
 SUPPORTED_BG_ASK_POLICIES = frozenset({"block", "local_only"})
 SUPPORTED_WB_ROLES = frozenset({"project", "toolbox"})
+SUPPORTED_NODE_PROFILES = frozenset({"personal", "work"})
+NODE_PROFILE_DEFAULTS: dict[str, dict[str, str]] = {
+    "personal": {"name": "Personal", "listen": "127.0.0.1:7700", "accent": "#f1ce65", "dir": ".evi"},
+    "work": {"name": "Work", "listen": "127.0.0.1:7701", "accent": "#b19afd", "dir": ".evi-work"},
+}
+NODE_ACCENT_SWATCHES: tuple[tuple[str, str], ...] = (
+    ("Yellow", "#f1ce65"),
+    ("Violet", "#b19afd"),
+    ("Ice", "#86b8f5"),
+    ("Mint", "#62cfbb"),
+    ("Rose", "#ef96b9"),
+    ("Coral", "#ee9879"),
+)
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_MAX_SOUL_COPY_BYTES = 65_536
 SUPPORTED_SKILL_KINDS = frozenset({"tool", "connector", "document", "transform", "generate"})
 SUPPORTED_SKILL_MODES = frozenset({"read", "transform", "generate", "draft", "write"})
 SUPPORTED_SKILL_ARG_TYPES = frozenset({"string", "integer", "boolean", "enum", "file"})
@@ -65,6 +81,21 @@ class NodeConfig:
     name: str = "Workstation Node"
     listen: str = "127.0.0.1:7700"
     git_autocommit_identity: bool = True
+    profile: str = "personal"
+    accent: str = ""
+
+    def effective_accent(self) -> str:
+        if self.accent and HEX_COLOR_RE.fullmatch(self.accent):
+            return self.accent.lower()
+        return NODE_PROFILE_DEFAULTS.get(self.profile, NODE_PROFILE_DEFAULTS["personal"])["accent"]
+
+    def listen_port(self) -> int:
+        _, _, raw_port = self.listen.rpartition(":")
+        if raw_port.isdigit():
+            port = int(raw_port)
+            if 1 <= port <= 65535:
+                return port
+        return 7701 if self.profile == "work" else 7700
 
 @dataclass(frozen=True, slots=True)
 class TelegramConfig:
@@ -357,10 +388,21 @@ class KernelConfig:
         for profile in profiles.values():
             if not (profile.timeout_sec > 0 and 0 < profile.max_cost_usd < float("inf")):
                 raise ValueError(f"Invalid budget for {profile.name}")
+        raw_profile = str(node_tb.get("profile", "personal") or "personal").strip().lower()
+        if raw_profile not in SUPPORTED_NODE_PROFILES:
+            raise ValueError(f"Unsupported node.profile: {raw_profile!r}")
+        raw_accent = str(node_tb.get("accent", "") or "").strip()
+        if raw_accent and not HEX_COLOR_RE.fullmatch(raw_accent):
+            raise ValueError(f"Invalid node.accent color: {raw_accent!r}; expected #RRGGBB")
         return cls(
             home=home,
-            node=NodeConfig(str(node_tb.get("name", "Workstation Node")), str(node_tb.get("listen", "127.0.0.1:7700")),
-                            bool(node_tb.get("git_autocommit_identity", True))),
+            node=NodeConfig(
+                str(node_tb.get("name", "Workstation Node")),
+                str(node_tb.get("listen", "127.0.0.1:7700")),
+                bool(node_tb.get("git_autocommit_identity", True)),
+                raw_profile,
+                raw_accent.lower(),
+            ),
             telegram=TelegramConfig(
                 bool(tg_tb.get("enabled", False)), str(tg_tb.get("bot_token_ref", DEFAULT_TG_ENV_REF)),
                 int(tg_tb.get("allowed_user_id", 0)), home),
@@ -570,11 +612,139 @@ def collect_node_secrets(cfg: KernelConfig, *, extra: Iterable[str] = ()) -> lis
     collected.extend(s.strip() for s in extra if isinstance(s, str) and s.strip())
     return collected
 
-def resolve_evi_home(explicit: Path | str | None = None) -> Path:
+def node_profile_home(profile: str) -> Path:
+    """Return the canonical home directory for a built-in node profile ('personal' or 'work')."""
+    clean = profile.strip().lower()
+    if clean not in SUPPORTED_NODE_PROFILES:
+        raise ValueError(f"Unsupported node profile: {profile!r}; expected 'personal' or 'work'")
+    return (Path.home() / NODE_PROFILE_DEFAULTS[clean]["dir"]).resolve()
+
+
+def default_node_config_path() -> Path:
+    """Return the per-user file storing the remembered default node profile."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return (base / "evi" / "default_node").resolve()
+
+
+def get_default_node() -> str:
+    """Read the remembered default node profile ('personal' or 'work'), failing safe to 'personal'."""
+    path = default_node_config_path()
+    if path.is_symlink() or not path.exists():
+        return "personal"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return "personal"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 64:
+            return "personal"
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd = -1
+            raw = fh.read(65)
+    except OSError:
+        return "personal"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    value = raw.decode("utf-8", errors="ignore").strip().lower()
+    return value if value in SUPPORTED_NODE_PROFILES else "personal"
+
+
+def set_default_node(profile: str) -> Path:
+    """Persist the remembered default node profile ('personal' or 'work') under XDG config."""
+    clean = profile.strip().lower()
+    if clean not in SUPPORTED_NODE_PROFILES:
+        raise ValueError(f"Unsupported node profile: {profile!r}; expected 'personal' or 'work'")
+    path = default_node_config_path()
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Refusing to write default node preference through a symlink")
+    atomic_write_text(path, clean + "\n", mode=0o600)
+    return path
+
+
+def sibling_node_profiles(current_home: Path) -> list[tuple[str, Path]]:
+    """Return standard sibling profile homes when current_home itself is a standard profile home."""
+    resolved = current_home.resolve()
+    standard = {name: node_profile_home(name) for name in ("personal", "work")}
+    if resolved not in standard.values():
+        return []
+    return [(name, path) for name, path in standard.items() if path != resolved]
+
+
+def validate_soul_text(text: str) -> str:
+    """Validate candidate SOUL.md content (size, UTF-8 text safety, and B0 secret check)."""
+    if not isinstance(text, str):
+        raise ValueError("SOUL content must be a string")
+    if "\x00" in text or not text.strip():
+        raise ValueError("SOUL document must be non-empty plain text")
+    raw = text.encode("utf-8")
+    if len(raw) > _MAX_SOUL_COPY_BYTES:
+        raise ValueError("SOUL document exceeds 64 KiB limit")
+    from evi.decision import run_b0
+
+    if any(f.kind == "secret" for f in run_b0(text)):
+        raise ValueError("SOUL document appears to contain credentials or secrets; remove them before copying")
+    return text if text.endswith("\n") else text + "\n"
+
+
+def read_soul_source(source: Path | str) -> str:
+    """Safely read a regular, non-symlink SOUL.md file from a profile name, node home, or file path."""
+    raw_src = str(source).strip()
+    if not raw_src:
+        raise ValueError("SOUL source must not be empty")
+    if raw_src.lower() in SUPPORTED_NODE_PROFILES:
+        target = node_profile_home(raw_src.lower()) / "identity" / "SOUL.md"
+    else:
+        cand = Path(raw_src).expanduser()
+        if cand.is_symlink():
+            raise ValueError("Refusing to read SOUL from a symlink")
+        if cand.is_dir():
+            ident = cand / "identity"
+            if ident.is_symlink():
+                raise ValueError("Refusing to read SOUL from a symlinked identity directory")
+            target = ident / "SOUL.md"
+        else:
+            target = cand
+    if target.parent.is_symlink() or target.is_symlink():
+        raise ValueError("Refusing to read SOUL from a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        raise FileNotFoundError(f"SOUL.md not found at {target}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"SOUL source is not a regular file: {target}")
+        if st.st_size > _MAX_SOUL_COPY_BYTES:
+            raise ValueError("SOUL document exceeds 64 KiB limit")
+        with os.fdopen(fd, "rb", closefd=True) as fh:
+            fd = -1
+            data = fh.read(_MAX_SOUL_COPY_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > _MAX_SOUL_COPY_BYTES:
+        raise ValueError("SOUL document exceeds 64 KiB limit")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("SOUL source must be valid UTF-8 text") from exc
+    return validate_soul_text(text)
+
+
+def resolve_evi_home(explicit: Path | str | None = None, *, profile: str | None = None) -> Path:
     if explicit is not None and str(explicit).strip():
         return Path(explicit).expanduser().resolve()
+    if profile is not None and profile.strip():
+        return node_profile_home(profile)
     env_home = os.environ.get("EVI_HOME", "").strip()
-    return Path(env_home).expanduser().resolve() if env_home else (Path.home() / ".evi").resolve()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return node_profile_home(get_default_node())
 
 def atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None:
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -590,6 +760,35 @@ def atomic_write_text(target: Path, content: str, *, mode: int = 0o600) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+def edit_node_settings(home: Path, original: str, values: Mapping[str, str | bool]) -> str:
+    """Change simple [node] fields only. Refuse to rewrite unrelated TOML policy."""
+    expected = tomllib.loads(original)
+    if not values:
+        KernelConfig.from_dict(home, expected)
+        return original
+    updated: list[str] = []
+    inside = False
+    found_node = False
+    for line in original.splitlines():
+        if line.strip().startswith("["):
+            inside = bool(re.fullmatch(r"\s*\[node\]\s*(#.*)?", line))
+            if inside:
+                found_node = True
+            updated.append(line)
+            if inside:
+                updated.extend(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in values.items())
+        elif not inside or line.partition("=")[0].strip() not in values:
+            updated.append(line)
+    if not found_node:
+        header = ["[node]", *(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in values.items()), ""]
+        updated = [*header, *updated]
+    text = "\n".join(updated) + "\n"
+    expected.setdefault("node", {}).update(values)
+    if tomllib.loads(text) != expected:
+        raise ValueError("Edit complex TOML manually")
+    KernelConfig.from_dict(home, expected)
+    return text
 
 def edit_root_settings(home: Path, original: str, values: Mapping[str, str | int]) -> str:
     """Change simple ROOT fields only. Refuse to rewrite unrelated TOML policy."""
@@ -994,16 +1193,52 @@ def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> Work
     atomic_write_text(cfg.home / "index.md", render_index_md(KernelConfig.load(cfg.home).mounts), mode=0o600)
     return mf
 
-def init_evi_home(home: Path | str | None = None) -> InitReport:
-    root = resolve_evi_home(home)
+def init_evi_home(
+    home: Path | str | None = None,
+    *,
+    profile: str | None = None,
+    node_name: str | None = None,
+    accent: str | None = None,
+    listen: str | None = None,
+    soul_source: Path | str | None = None,
+) -> InitReport:
+    clean_profile: str | None = None
+    if profile is not None and profile.strip():
+        clean_profile = profile.strip().lower()
+        if clean_profile not in SUPPORTED_NODE_PROFILES:
+            raise ValueError(f"Unsupported node profile: {profile!r}; expected 'personal' or 'work'")
+    if accent is not None and accent.strip() and not HEX_COLOR_RE.fullmatch(accent.strip()):
+        raise ValueError(f"Invalid accent color: {accent!r}; expected #RRGGBB")
+    copied_soul = read_soul_source(soul_source) if soul_source is not None else None
+    root = resolve_evi_home(home, profile=clean_profile if home is None else None)
     for rel in ("", "identity", "global", "runtime", "runtime/sockets", "runtime/staging/skills",
                 "runtime/staging/diffs", "runtime/tasks", "logs", "logs/epochs"):
         d = root / rel if rel else root
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(d, 0o700)
+    default_toml = _read_template("kernel.example.toml", '[root]\nprovider = "anthropic"\n')
+    node_updates: dict[str, str | bool] = {}
+    if clean_profile is not None:
+        defaults = NODE_PROFILE_DEFAULTS[clean_profile]
+        node_updates["profile"] = clean_profile
+        node_updates["name"] = defaults["name"]
+        node_updates["listen"] = defaults["listen"]
+        node_updates["accent"] = defaults["accent"]
+    if node_name is not None and node_name.strip():
+        cleaned_name = node_name.strip()
+        if len(cleaned_name) > 64 or not cleaned_name.isprintable():
+            raise ValueError("node_name must be 1..64 printable characters")
+        node_updates["name"] = cleaned_name
+    if accent is not None and accent.strip():
+        node_updates["accent"] = accent.strip().lower()
+    if listen is not None and listen.strip():
+        node_updates["listen"] = listen.strip()
+    if node_updates:
+        default_toml = edit_node_settings(root, default_toml, node_updates)
+    default_soul = _read_template("SOUL.example.md", "# SOUL\nDirect systems peer.\n")
     seeds = (
-        (root / "kernel.toml", _read_template("kernel.example.toml", '[root]\nprovider = "anthropic"\n')),
-        (root / "identity" / "SOUL.md", _read_template("SOUL.example.md", "# SOUL\nDirect systems peer.\n")),
+        (root / "kernel.toml", default_toml),
+        (root / "identity" / "SOUL.md", copied_soul if copied_soul is not None else default_soul),
         (root / "identity" / "USER.md", _read_template("PILOT.example.md", "# PILOT\nOperator profile.\n")),
         (root / "global" / "state.md", DEFAULT_GLOBAL_STATE_MD),
     )
@@ -1012,6 +1247,15 @@ def init_evi_home(home: Path | str | None = None) -> InitReport:
         if not path.exists():
             atomic_write_text(path, content, mode=0o600)
             created.append(path)
+    if copied_soul is not None:
+        soul_path = root / "identity" / "SOUL.md"
+        if (
+            soul_path not in created
+            and soul_path.is_file()
+            and not soul_path.is_symlink()
+            and soul_path.read_text(encoding="utf-8") == default_soul
+        ):
+            atomic_write_text(soul_path, copied_soul, mode=0o600)
     cfg = KernelConfig.load(root)
     if not (index_path := root / "index.md").exists():
         atomic_write_text(index_path, render_index_md(cfg.mounts), mode=0o600)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import stat
 import subprocess
 import sys
@@ -831,4 +832,41 @@ def test_kernel_emits_scrubbed_thinking_delta_and_kv_counters(
         st, _, state = _http_json(port, "GET", "/api/v1/state", token=token)
         assert st == 200
         assert "cached_tokens" in state and "reasoning_tokens" in state
+
+
+def test_ui_http_logs_500_without_leaking_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from evi_adapters.ui_http import UIBackend
+
+    secret = "sk-ui500-secret-9876543210abcdef"
+    monkeypatch.setenv("EVI_ROOT_API_KEY", secret)
+    home = init_evi_home(tmp_path / "node").home
+
+    def _boom_state(self: UIBackend) -> dict[str, Any]:
+        raise RuntimeError(f"internal failure with {secret}")
+
+    def _boom_chat(
+        self: UIBackend, text: str, *, attachments: list[str] | tuple[str, ...] = (), surface: str = "ui"
+    ) -> dict[str, Any]:
+        raise RuntimeError(f"chat boom {secret}")
+
+    with open_runtime(home, llm=_StreamingFakeLLM([]), owner="service") as rt, serve_ui(rt, port=0) as (
+        port, token_path, _tick
+    ):
+        token = token_path.read_text(encoding="utf-8").strip()
+        monkeypatch.setattr(UIBackend, "get_state", _boom_state)
+        monkeypatch.setattr(UIBackend, "enqueue_chat", _boom_chat)
+        with caplog.at_level(logging.ERROR, logger="evi_adapters.ui_http"):
+            st_get, _, body_get = _http_json(port, "GET", "/api/v1/state?secret_q=leakme", token=token)
+            st_post, _, body_post = _http_json(
+                port, "POST", "/api/v1/chat", token=token, body={"text": "hello"}
+            )
+
+    assert st_get == 500 and body_get == {"error": "internal_error", "message": "Internal server error"}
+    assert st_post == 500 and body_post == {"error": "internal_error", "message": "Internal server error"}
+    assert "UI HTTP 500 GET /api/v1/state: RuntimeError at " in caplog.text
+    assert "UI HTTP 500 POST /api/v1/chat: RuntimeError at " in caplog.text
+    assert secret not in caplog.text
+    assert "leakme" not in caplog.text
 

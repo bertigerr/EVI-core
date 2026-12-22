@@ -1,5 +1,7 @@
 [node]
 name = "Workstation Node"
+profile = "personal"
+accent = ""
 listen = "127.0.0.1:7700"
 git_autocommit_identity = true
 

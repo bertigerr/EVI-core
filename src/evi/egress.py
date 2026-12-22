@@ -11,6 +11,7 @@ import os
 import secrets
 import select
 import socket
+import stat
 import threading
 import time
 from collections import deque
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit
 _MAX_HEADER_BYTES = 16_384
 _MAX_AUDIT_EVENTS = 500
 _RELAY_BUFFER = 16_384
+AUDIT_LOG_ROTATE_BYTES = 16 * 1024 * 1024
 _CLOUD_METADATA_HOSTS = frozenset({
     "169.254.169.254",
     "169.254.170.2",
@@ -213,6 +215,18 @@ class EgressAllowlistProxy:
             if self._audit_log_path is not None:
                 with contextlib.suppress(OSError):
                     self._audit_log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    try:
+                        st = self._audit_log_path.lstat()
+                    except FileNotFoundError:
+                        st = None
+                    if st is not None:
+                        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                            return
+                        if st.st_size >= AUDIT_LOG_ROTATE_BYTES:
+                            backup = self._audit_log_path.with_name(self._audit_log_path.name + ".1")
+                            if not backup.is_symlink():
+                                with contextlib.suppress(FileNotFoundError):
+                                    self._audit_log_path.replace(backup)
                     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
                     fd = os.open(self._audit_log_path, flags, 0o600)
                     try:

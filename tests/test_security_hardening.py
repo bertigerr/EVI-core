@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import socket
+import stat
 import threading
 import urllib.error
 import urllib.request
@@ -506,6 +507,28 @@ def test_broker_bwrap_argv_and_egress_allowlist_proxy(tmp_path: Path, monkeypatc
     assert str((wb / ".creds" / "jira.json").resolve()) in argv
     assert str((wb / ".creds" / "mail.json").resolve()) not in argv
 
+    # 1b. Shared toolbox skill outside workbench_root binds only its own skill_dir RO, not sibling skills
+    tb_root = tmp_path / "shared-toolbox"
+    allowed_dir = tb_root / "pdf-reader"
+    sibling_dir = tb_root / "secret-sibling"
+    (allowed_dir / "scripts").mkdir(parents=True, mode=0o700)
+    sibling_dir.mkdir(parents=True, mode=0o700)
+    tb_entry = allowed_dir / "scripts" / "run.py"
+    tb_entry.write_text("print('pdf')\n", encoding="utf-8")
+    tb_argv = broker_bwrap_command(
+        ["/usr/bin/python3", str(tb_entry)],
+        workbench_root=wb,
+        entrypoint=tb_entry,
+        secrets_dir=wb / ".creds",
+        wb_runtime=wb / ".runtime",
+        scratch_home=scratch,
+        env={},
+        skill_dir=allowed_dir,
+    )
+    assert str(allowed_dir.resolve()) in tb_argv
+    assert str(tb_root.resolve()) not in tb_argv
+    assert str(sibling_dir.resolve()) not in tb_argv
+
     # 2. Live EgressAllowlistProxy enforces host:port allowlist, proxy auth, and blocks metadata/disallowed hosts
     class _OKHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -862,3 +885,32 @@ def test_crosscheck_p0_p1_security_and_contract_regressions(
     )
     with pytest.raises(LLMError, match="Malformed tool-call JSON"):
         bad_json_client.complete_stream(req)
+
+
+def test_egress_audit_log_rotates_and_refuses_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evi import egress
+
+    audit_file = tmp_path / "egress_audit.jsonl"
+    monkeypatch.setattr(egress, "AUDIT_LOG_ROTATE_BYTES", 1)
+    proxy = EgressAllowlistProxy(("allowed.example:443",), audit_log_path=audit_file, audit_context="rot:ctx")
+    proxy._record("one.example", 443, allowed=False, reason="not_in_allowlist")
+    proxy._record("two.example", 443, allowed=True, reason="allowlist_match")
+
+    backup = tmp_path / "egress_audit.jsonl.1"
+    assert backup.is_file() and audit_file.is_file()
+    assert stat.S_IMODE(audit_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    first_rows = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
+    second_rows = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["host"] for r in first_rows] == ["one.example"]
+    assert [r["host"] for r in second_rows] == ["two.example"]
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    link = tmp_path / "symlink_audit.jsonl"
+    link.symlink_to(victim)
+    sym_proxy = EgressAllowlistProxy(("allowed.example:443",), audit_log_path=link, audit_context="sym:ctx")
+    sym_proxy._record("three.example", 443, allowed=False, reason="not_in_allowlist")
+    assert victim.read_text(encoding="utf-8") == "untouched"

@@ -373,6 +373,24 @@ def distill_skill(
     }
 
 
+def _is_smoke_passed(staged_dir: Path) -> bool:
+    receipt_path = staged_dir / "smoke_passed.json"
+    script_path = staged_dir / "scripts/run.py"
+    if (
+        not receipt_path.is_file()
+        or receipt_path.is_symlink()
+        or not script_path.is_file()
+        or script_path.is_symlink()
+    ):
+        return False
+    try:
+        script_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
+        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(rec, dict) and rec.get("passed") is True and rec.get("script_sha256") == script_sha
+
+
 def list_staged_skills(cfg: KernelConfig) -> list[dict[str, Any]]:
     root = staging_skills_dir(cfg.home)
     items: list[dict[str, Any]] = []
@@ -407,6 +425,7 @@ def list_staged_skills(cfg: KernelConfig) -> list[dict[str, Any]]:
                     "has_script": (slug_dir / "scripts/run.py").is_file()
                     and not (slug_dir / "scripts/run.py").is_symlink(),
                     "has_smoke": (slug_dir / "smoke.json").is_file() and not (slug_dir / "smoke.json").is_symlink(),
+                    "smoke_passed": _is_smoke_passed(slug_dir),
                     "installed_exists": installed_exists,
                 }
             )
@@ -451,7 +470,15 @@ def show_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
             audit_out = audit_script_py(files_out["scripts/run.py"])
         except SyntaxError:
             audit_out = {"error": "syntax_error"}
-    return {"ref": f"{wb_id}/{slug}", "files": files_out, "diffs": diffs_out, "audit": audit_out}
+    existing_installed = bool(installed_dir is not None and installed_dir.is_dir() and not installed_dir.is_symlink())
+    return {
+        "ref": f"{wb_id}/{slug}",
+        "files": files_out,
+        "diffs": diffs_out,
+        "audit": audit_out,
+        "smoke_passed": _is_smoke_passed(staged_dir),
+        "existing_installed": existing_installed,
+    }
 
 
 def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber | None = None) -> dict[str, Any]:
@@ -557,22 +584,8 @@ def approve_staged_skill(
     if smoke_text and (active_scrubber.scrub(smoke_text) != smoke_text or REDACTED in smoke_text):
         raise ValueError("Refusing to approve smoke.json containing secrets")
 
-    if broker:
-        receipt_path = staged_dir / "smoke_passed.json"
-        script_sha = hashlib.sha256(script_py.encode("utf-8")).hexdigest()
-        receipt_ok = False
-        if receipt_path.is_file() and not receipt_path.is_symlink():
-            try:
-                rec = json.loads(receipt_path.read_text(encoding="utf-8"))
-                receipt_ok = (
-                    isinstance(rec, dict)
-                    and rec.get("passed") is True
-                    and rec.get("script_sha256") == script_sha
-                )
-            except (OSError, ValueError):
-                receipt_ok = False
-        if not receipt_ok:
-            raise ValueError(
+    if broker and not _is_smoke_passed(staged_dir):
+        raise ValueError(
                 f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before approving with --broker"
             )
 

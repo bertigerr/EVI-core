@@ -12,7 +12,7 @@ from evi.db import KernelDB
 from evi.decision import DecisionBackend
 from evi.model import LLMClient, ToolSpec
 from evi.sandbox import REDACTED
-from evi_adapters import pilot_log, reflect, telegram, web_search
+from evi_adapters import pilot_log, reflect, self_guide, telegram, web_search
 from evi_adapters.http import HttpLLMClient
 from evi_adapters.systemone import build_decision_backend
 
@@ -49,6 +49,22 @@ REFLECT_RUN_TOOL = _spec(
     "Run offline reflection over recent closed epochs to stage pending memory/rule diff proposals "
     "(staging-only; never mutates SOUL.md, USER.md, or state files directly).",
     {"epochs": "integer"},
+)
+SELF_INSPECT_TOOL = _spec(
+    "self_inspect",
+    "Read-only self-check of this EVI node's live capabilities, runtime status, active interface controls, "
+    "and verified operational guides. Call whenever the Pilot asks what you can do, how to use the UI/CLI, "
+    "how to configure a feature, or before explaining why a tool, skill, worker, or search is unavailable. "
+    "Topics: overview (default), interface, memory, skills, workers, privacy, setup.",
+    {"topic": "string"},
+)
+SKILL_DISTILL_TOOL = _spec(
+    "skill_distill",
+    "Compile a new deterministic Python stdlib-only tool (skill) into quarantine (runtime/staging/skills/) "
+    "for a mounted workbench. Staging-only: NEVER installs directly or grants network/broker access. "
+    "After staging, ask the Pilot to review code, run offline smoke tests, and approve in Artefacts.",
+    {"workbench": "string", "name": "string", "goal": "string"},
+    ("workbench", "name", "goal"),
 )
 
 
@@ -121,6 +137,54 @@ def _reflect_run_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
     return reflect.tool_stage_reflection(rt, args)
 
 
+def _self_inspect_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    return self_guide.tool_self_inspect(rt, args)
+
+
+def _skill_distill_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    wb_id = str(args.get("workbench") or "").strip()
+    slug = str(args.get("name") or "").strip()
+    goal = str(args.get("goal") or "").strip()
+    if not wb_id or not slug or not goal:
+        return json.dumps({"ok": False, "error": "workbench, name, and goal are required"}, ensure_ascii=False)
+    if not rt.config.mounts:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": (
+                    "No workbenches are mounted on this node. "
+                    "Open Workbenches -> Add workbench to create a local toolbox first."
+                ),
+            },
+            ensure_ascii=False,
+        )
+    if wb_id not in rt.config.mounts:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"Unknown workbench '{wb_id}'. Mounted workbenches: {sorted(rt.config.mounts)}",
+            },
+            ensure_ascii=False,
+        )
+    from evi_adapters import skills
+
+    report = skills.distill_skill(
+        rt.config,
+        workbench=wb_id,
+        name=slug,
+        goal=goal,
+        llm=rt.llm,
+        scrubber=rt.scrubber,
+        decision_backend=rt.decision_backend,
+    )
+    report["ok"] = True
+    report["next_step"] = (
+        "Staged in quarantine only. Open Artefacts in EVI-ui (or run `evi skill show / test / approve`) "
+        "to review the code, run offline bwrap smoke tests, and approve."
+    )
+    return json.dumps(report, ensure_ascii=False)
+
+
 def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     telegram.decide(
         db,
@@ -165,6 +229,18 @@ def default_extensions(*, decision_backend: DecisionBackend | None = None) -> Ke
                 name="reflect_run",
                 spec_fn=lambda _rt: REFLECT_RUN_TOOL,
                 handler=_reflect_run_handler,
+                max_output_chars=12000,
+            ),
+            ToolExtension(
+                name="self_inspect",
+                spec_fn=lambda _rt: SELF_INSPECT_TOOL,
+                handler=_self_inspect_handler,
+                max_output_chars=12000,
+            ),
+            ToolExtension(
+                name="skill_distill",
+                spec_fn=lambda _rt: SKILL_DISTILL_TOOL,
+                handler=_skill_distill_handler,
                 max_output_chars=12000,
             ),
         ),

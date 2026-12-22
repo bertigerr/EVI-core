@@ -398,7 +398,8 @@ def _chatgpt_rows(session: Path) -> list[dict[str, str]]:
     return [{"id": slug, "label": label} for slug, label in catalog.items()][:MAX_MODELS]
 
 
-def _op_chatgpt_poll(home: Path, payload: dict[str, Any]) -> dict[str, object]:
+def chatgpt_poll_info() -> dict[str, Any]:
+    """Return live ChatGPT OAuth poll state, including the verified account stem when models are ready."""
     with _CHATGPT_LOCK:
         if error := str(_CHATGPT.get("error") or ""):
             _CHATGPT["thread"] = None
@@ -407,9 +408,31 @@ def _op_chatgpt_poll(home: Path, payload: dict[str, Any]) -> dict[str, object]:
         if isinstance(running, threading.Thread) and running.is_alive():
             return {"status": "pending", "url": str(_CHATGPT.get("url") or "")}
         rows = _CHATGPT.get("models")
+        session = _CHATGPT.get("session")
         if isinstance(rows, list) and rows:
-            return {"status": "models", "models": rows}
+            out: dict[str, Any] = {"status": "models", "models": rows}
+            if isinstance(session, Path):
+                out["account"] = session.stem
+            return out
         return {"status": "idle"}
+
+
+def chatgpt_session_account() -> str:
+    """Return the 64-hex account stem of the active completed ChatGPT OAuth session, if any."""
+    with _CHATGPT_LOCK:
+        session = _CHATGPT.get("session")
+        return session.stem if isinstance(session, Path) else ""
+
+
+def chatgpt_reset() -> None:
+    """Clear idle/pending/completed ChatGPT OAuth sign-in state."""
+    with _CHATGPT_LOCK:
+        _CHATGPT.update(thread=None, url="", models=None, session=None, error="")
+
+
+def _op_chatgpt_poll(home: Path, payload: dict[str, Any]) -> dict[str, object]:
+    info = chatgpt_poll_info()
+    return {k: v for k, v in info.items() if k != "account"}
 
 
 def _op_chatgpt_finish(home: Path, payload: dict[str, Any]) -> dict[str, object]:

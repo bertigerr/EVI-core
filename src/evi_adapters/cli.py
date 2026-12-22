@@ -7,6 +7,7 @@ import base64
 import getpass
 import hashlib
 import json
+import os
 import secrets
 import shlex
 import shutil
@@ -23,14 +24,22 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from evi import __version__, memory, meter
 from evi.config import (
+    HEX_COLOR_RE,
+    NODE_ACCENT_SWATCHES,
+    NODE_PROFILE_DEFAULTS,
     KernelConfig,
     WorkbenchManifest,
     atomic_write_text,
+    edit_node_settings,
     edit_root_settings,
+    get_default_node,
     init_evi_home,
     mount_workbench,
+    node_profile_home,
+    read_soul_source,
     resolve_evi_home,
     resolve_secret_ref,
+    set_default_node,
 )
 from evi.daemon import HomeRuntimeLock, RuntimeBusyError
 from evi.db import KernelDB
@@ -56,33 +65,97 @@ from evi_adapters.operator import (
 from evi_adapters.runtime import open_runtime
 
 
+def _add_node_flags(p: argparse.ArgumentParser) -> None:
+    grp = p.add_mutually_exclusive_group()
+    grp.add_argument(
+        "--personal",
+        dest="node_profile",
+        action="store_const",
+        const="personal",
+        default=argparse.SUPPRESS,
+        help="Target the Personal node (~/.evi)",
+    )
+    grp.add_argument(
+        "--work",
+        dest="node_profile",
+        action="store_const",
+        const="work",
+        default=argparse.SUPPRESS,
+        help="Target the Work node (~/.evi-work)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="evi", description="EVI supervisor CLI")
     parser.add_argument("--version", action="version", version=f"evi {__version__}")
+    top_node = parser.add_mutually_exclusive_group()
+    top_node.add_argument(
+        "--personal",
+        dest="node_profile",
+        action="store_const",
+        const="personal",
+        default=None,
+        help="Target the Personal node (~/.evi)",
+    )
+    top_node.add_argument(
+        "--work",
+        dest="node_profile",
+        action="store_const",
+        const="work",
+        default=None,
+        help="Target the Work node (~/.evi-work)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
+    p_node = sub.add_parser("node", help="List local Personal/Work nodes or switch the default node")
+    node_sub = p_node.add_subparsers(dest="node_action", required=True)
+    node_ls = node_sub.add_parser("list", help="Show Personal (~/.evi) and Work (~/.evi-work) node status")
+    node_ls.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON")
+    node_cur = node_sub.add_parser("current", help="Show the currently resolved default node")
+    node_cur.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON")
+    node_def = node_sub.add_parser("default", help="Remember 'personal' or 'work' as the default node")
+    node_def.add_argument("profile", choices=("personal", "work"), help="Default node profile")
     update = sub.add_parser("update", help="Check, install or roll back an Entity update")
     update.add_argument("--home")
+    _add_node_flags(update)
     update.add_argument("--check", action="store_true", help="Check only; do not install")
     target = update.add_mutually_exclusive_group()
     target.add_argument("--channel", choices=("stable", "dev"), help="Latest stable release (default) or main")
     target.add_argument("--version", help="Install a specific published version, e.g. 0.2.3")
     target.add_argument("--rollback", action="store_true", help="Return to the previous installation")
     update.add_argument("--restore-db", action="store_true", help="Also revert SQLite history with --rollback")
-    p_setup = sub.add_parser("setup", help="Connect a model interactively, then open chat")
+    p_setup = sub.add_parser("setup", help="Create or configure a Personal/Work node, SOUL, and model")
     p_setup.add_argument("--home")
+    _add_node_flags(p_setup)
+    p_setup.add_argument(
+        "--soul-from",
+        default=None,
+        help="Optional SOUL.md source to copy ('personal', 'work', a node home dir, or a SOUL.md file path)",
+    )
     p_setup.add_argument("--no-chat", action="store_true", help="Exit after saving setup instead of opening chat")
-    sub.add_parser("init", help="Initialize $EVI_HOME and probe worker harnesses").add_argument(
-        "--home", default=None)
+    p_init = sub.add_parser("init", help="Initialize $EVI_HOME and probe worker harnesses")
+    p_init.add_argument("--home", default=None)
+    _add_node_flags(p_init)
+    p_init.add_argument("--profile", choices=("personal", "work"), default=None, help="Node profile defaults")
+    p_init.add_argument("--name", default=None, help="Display name for [node].name")
+    p_init.add_argument("--accent", default=None, help="Accent colour hex (#RRGGBB) for [node].accent")
+    p_init.add_argument(
+        "--soul-from",
+        default=None,
+        help="Copy SOUL.md from another profile ('personal'/'work'), node home, or file path",
+    )
     plan = sub.add_parser("chatgpt", help="Connect a ChatGPT plan directly to ROOT (no API key)")
     plan.add_argument("action", choices=("login", "status", "logout"))
     plan.add_argument("--home")
+    _add_node_flags(plan)
     plan.add_argument("--model", default="", help="Select a model slug from your account instead of prompting")
     plan.add_argument("--account", default="", help="Registration prefix from status, or new for another account")
     p_diag = sub.add_parser("diagnose", help="Check local pilot readiness without provider calls")
     p_diag.add_argument("--home")
+    _add_node_flags(p_diag)
     p_diag.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before checking")
     p_sec = sub.add_parser("security", help="Audit key storage, permissions, sandboxing, and security policies")
     p_sec.add_argument("--home", default=None)
+    _add_node_flags(p_sec)
     sec_sub = p_sec.add_subparsers(dest="security_action", required=True)
     sec_chk = sec_sub.add_parser("check", help="Run read-only security posture and permissions audit")
     sec_chk.add_argument("--home", default=argparse.SUPPRESS)
@@ -150,8 +223,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat = sub.add_parser("chat", help="Interactive console REPL or single-turn pipe chat with ROOT")
     p_chat.add_argument("prompt", nargs="*", help="Optional single-turn prompt (combines with piped stdin)")
     p_chat.add_argument("--home", default=None)
+    _add_node_flags(p_chat)
     p_telegram = sub.add_parser("telegram", help="Run stdlib Telegram Long-Polling bridge")
     p_telegram.add_argument("--home", default=None)
+    _add_node_flags(p_telegram)
     trace_help = "Write private ROOT context, calls and replies to logs/verbose.jsonl"
     for cmd in (p_chat, p_telegram):
         cmd.add_argument("--verbose", action="store_true", help=trace_help)
@@ -196,6 +271,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_chk.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON report")
     p_wb_sdk = wb_sub.add_parser("export-sdk", help="Copy single-file stdlib evi_tool.py Micro-SDK to a target path")
     p_wb_sdk.add_argument("dest", help="Destination file or directory")
+    p_wb_inst = wb_sub.add_parser("install", help="Clone, check, and mount a Git workbench repository")
+    p_wb_inst.add_argument("url", help="Git repository URL (https://, ssh://, or git@host:org/repo.git)")
+    p_wb_inst.add_argument("--id", default="", help="Optional folder slug under ~/evi-workbenches")
+    p_wb_inst.add_argument("--dir", dest="dest_dir", default=None, help="Optional custom clone directory")
+    p_wb_inst.add_argument("--approve-brokers", action="store_true", help="Approve declared broker_skills immediately")
+    p_wb_inst.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke check during install")
+    p_wb_inst.add_argument("--home", default=None)
+    _add_node_flags(p_wb_inst)
+    p_wb_sync = wb_sub.add_parser("sync", help="Safely git pull --ff-only and re-validate a mounted Git workbench")
+    p_wb_sync.add_argument("wb_id", help="Mounted workbench ID")
+    p_wb_sync.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke check during sync")
+    p_wb_sync.add_argument("--home", default=None)
+    _add_node_flags(p_wb_sync)
     watch = sub.add_parser("watch", help="Return once when a local text file changes")
     watch.add_argument("--home")
     actions = watch.add_subparsers(dest="action", required=True)
@@ -297,6 +385,15 @@ def build_parser() -> argparse.ArgumentParser:
     sk_no = sk_sub.add_parser("reject", help="Delete a quarantined skill draft")
     sk_no.add_argument("ref", help="<workbench>/<skill>")
     sk_no.add_argument("--home", default=argparse.SUPPRESS)
+    sk_sh = sk_sub.add_parser(
+        "share",
+        help="Validate (AST + B0 + bwrap) and branch-commit a skill into a team Git workbench",
+    )
+    sk_sh.add_argument("ref", help="Source installed skill: <workbench>/<skill>")
+    sk_sh.add_argument("--to", dest="target_wb", required=True, help="Target mounted Git workbench ID")
+    sk_sh.add_argument("--branch", default="", help="Optional Git branch name (default: skill/<slug>)")
+    sk_sh.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke check")
+    sk_sh.add_argument("--home", default=argparse.SUPPRESS)
 
     p_caps = sub.add_parser("capabilities", help="Inspect node capabilities, mounted workbenches, and installed skills")
     p_caps.add_argument("--home", default=None)
@@ -308,13 +405,19 @@ def build_parser() -> argparse.ArgumentParser:
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
         client.add_argument("--home")
+        _add_node_flags(client)
         if command == "up":
             client.add_argument("--verbose", action="store_true", help=trace_help)
             client.add_argument(
                 "--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc into RAM at startup"
             )
             client.add_argument("--ui", action="store_true", help="Expose local 127.0.0.1 HTTP+SSE UI API")
-            client.add_argument("--ui-port", type=int, default=7700, help="Port for --ui on 127.0.0.1 (default: 7700)")
+            client.add_argument(
+                "--ui-port",
+                type=int,
+                default=None,
+                help="Port for --ui on 127.0.0.1 (defaults to [node].listen port: 7700 Personal / 7701 Work)",
+            )
             client.add_argument(
                 "--ui-origin", action="append", default=[],
                 help="Additional allowed Origin for --ui CORS (repeatable)",
@@ -329,9 +432,34 @@ def build_parser() -> argparse.ArgumentParser:
             client.add_argument("--profile", default="")
     return parser
 
-def _cmd_init(home: str | None, *, stdout: TextIO) -> int:
-    report = init_evi_home(home)
-    stdout.write(f"Initialized EVI home: {report.home}\nSQLite WAL database:      {report.db_path}\n")
+def _cmd_init(
+    home: str | None,
+    *,
+    stdout: TextIO,
+    profile: str | None = None,
+    node_name: str | None = None,
+    accent: str | None = None,
+    soul_source: str | None = None,
+) -> int:
+    report = init_evi_home(
+        home,
+        profile=profile,
+        node_name=node_name,
+        accent=accent,
+        soul_source=soul_source,
+    )
+    cfg = KernelConfig.load(report.home)
+    if soul_source is not None:
+        with KernelDB(report.db_path, initialize=False) as db:
+            db.set_meta("soul_copied", "1")
+    stdout.write(
+        f"Initialized EVI home: {report.home}\n"
+        f"Node profile:         {cfg.node.profile} "
+        f"({cfg.node.name} · {cfg.node.effective_accent()} · {cfg.node.listen})\n"
+        f"SQLite WAL database:  {report.db_path}\n"
+    )
+    if soul_source is not None:
+        stdout.write(f"Copied SOUL.md from:  {soul_source}\n")
     msg = (
         f"Created {len(report.created_files)} file(s).\n"
         if report.created_files
@@ -720,6 +848,25 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
             dest = workbench_sdk.export_sdk(args.dest)
             stdout.write(f"Exported evi_tool.py to {dest}\n")
             return 0
+        if args.wb_command == "install":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.install_workbench(
+                args.home,
+                args.url,
+                dest_dir=args.dest_dir,
+                wb_id=args.id,
+                approve_brokers=bool(args.approve_brokers),
+                run_bwrap=not args.no_bwrap,
+            )
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if args.wb_command == "sync":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.sync_workbench(args.home, args.wb_id, run_bwrap=not args.no_bwrap)
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0 if res["check"]["ok"] else 1
     except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
         stderr.write(f"Error: {exc}\n")
         return 1
@@ -1042,39 +1189,258 @@ def _setup_custom_api(home: Path) -> bool:
     return True
 
 
-def _setup(home: Path) -> bool:
+def _cmd_node(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    action = args.node_action
+    default_profile = get_default_node()
+    env_home = os.environ.get("EVI_HOME", "").strip()
+    if action == "default":
+        target_profile = str(args.profile).strip().lower()
+        set_default_node(target_profile)
+        target_home = node_profile_home(target_profile)
+        stdout.write(f"Default node set to: {target_profile} ({target_home})\n")
+        if env_home:
+            stdout.write(f"Note: EVI_HOME={env_home} is currently set in this shell and takes precedence.\n")
+        return 0
+    if action == "current":
+        effective = resolve_evi_home(getattr(args, "home", None), profile=getattr(args, "node_profile", None))
+        payload = {
+            "default_node": default_profile,
+            "env_override": env_home or None,
+            "home": str(effective),
+            "initialized": (effective / "kernel.toml").is_file(),
+        }
+        if getattr(args, "as_json", False):
+            stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        else:
+            stdout.write(f"Active node home: {effective}\nDefault profile:  {default_profile}\n")
+            if env_home:
+                stdout.write(f"EVI_HOME override: {env_home}\n")
+        return 0
+    if action == "list":
+        rows: list[dict[str, Any]] = []
+        for prof in ("personal", "work"):
+            path = node_profile_home(prof)
+            initialized = (path / "kernel.toml").is_file()
+            defaults = NODE_PROFILE_DEFAULTS[prof]
+            entry: dict[str, Any] = {
+                "profile": prof,
+                "home": str(path),
+                "default": prof == default_profile,
+                "initialized": initialized,
+                "name": defaults["name"],
+                "listen": defaults["listen"],
+                "accent": defaults["accent"],
+                "provider": "",
+                "model": "",
+            }
+            if initialized:
+                try:
+                    cfg = KernelConfig.load(path)
+                    entry.update({
+                        "name": cfg.node.name,
+                        "listen": cfg.node.listen,
+                        "accent": cfg.node.effective_accent(),
+                        "provider": cfg.root.provider,
+                        "model": cfg.root.model,
+                    })
+                except (OSError, ValueError):
+                    pass
+            rows.append(entry)
+        if getattr(args, "as_json", False):
+            out = json.dumps({"default_node": default_profile, "nodes": rows}, ensure_ascii=False, indent=2)
+            stdout.write(out + "\n")
+        else:
+            for item in rows:
+                marker = "*" if item["default"] else " "
+                status = f"{item['provider']}/{item['model']}" if item["initialized"] else "not initialized"
+                stdout.write(
+                    f"{marker} {item['profile']:<8}  {item['name']:<14}  {item['accent']}  "
+                    f"{item['listen']:<16}  {item['home']}  ({status})\n"
+                )
+        return 0
+    raise ValueError(f"Unknown node action: {action}")
+
+
+def _choose_accent_color(default_hex: str) -> str:
+    swatches = list(NODE_ACCENT_SWATCHES)
+    default_idx = next((i + 1 for i, (_, hex_c) in enumerate(swatches) if hex_c.lower() == default_hex.lower()), 1)
+    lines = ["Accent colour:"]
+    for idx, (label, hex_c) in enumerate(swatches, 1):
+        mark = " (default)" if idx == default_idx else ""
+        lines.append(f"  {idx}. {label:<7} {hex_c}{mark}")
+    print("\n".join(lines))
+    raw = input(f"Choose [1-{len(swatches)}] or #RRGGBB [{default_hex}]: ").strip()
+    if not raw:
+        return default_hex.lower()
+    if raw.isdigit() and 1 <= int(raw) <= len(swatches):
+        return swatches[int(raw) - 1][1].lower()
+    if HEX_COLOR_RE.fullmatch(raw):
+        return raw.lower()
+    raise ValueError("Invalid accent colour; choose a preset number or #RRGGBB")
+
+
+def _prompt_soul_transfer(
+    home: Path,
+    explicit_soul_from: str | None,
+    *,
+    allow_import_prompt: bool = False,
+) -> bool:
+    soul_path = home / "identity" / "SOUL.md"
+    if explicit_soul_from is not None:
+        copied = read_soul_source(explicit_soul_from)
+        atomic_write_text(soul_path, copied, mode=0o600)
+        with KernelDB(home / "runtime" / "kernel.sqlite", initialize=False) as db:
+            db.set_meta("soul_copied", "1")
+        print(f"✓ Copied SOUL.md from {explicit_soul_from} (independent snapshot).")
+        return True
+    if soul_path.is_file() and onboarding.preferences(soul_path, onboarding.SOUL):
+        return False
+    sources = onboarding.discover_soul_sources(home)
+    if sources:
+        src = sources[0]
+        preview = "\n".join("    " + line for line in src["text"].strip().splitlines()[:12])
+        print(f"\nFound existing EVI SOUL in {src['label']} ({src['entity_name']} · {src['home']}):\n{preview}\n")
+        ans = input(f"Do you want to use current EVI SOUL from {src['label']}? [y/N]: ").strip().lower()
+        if ans in {"y", "yes"}:
+            atomic_write_text(soul_path, src["text"], mode=0o600)
+            with KernelDB(home / "runtime" / "kernel.sqlite", initialize=False) as db:
+                db.set_meta("soul_copied", "1")
+            print(f"✓ Copied SOUL.md from {src['label']} (independent copy; changes will not sync back).")
+            return True
+        return False
+    if allow_import_prompt:
+        raw_path = input("Import an existing SOUL.md file? (path or Enter to create a new SOUL): ").strip()
+        if raw_path:
+            copied = read_soul_source(raw_path)
+            atomic_write_text(soul_path, copied, mode=0o600)
+            with KernelDB(home / "runtime" / "kernel.sqlite", initialize=False) as db:
+                db.set_meta("soul_copied", "1")
+            print("✓ Imported SOUL.md (independent local copy).")
+            return True
+    return False
+
+
+def _setup(
+    home: Path | None = None,
+    *,
+    explicit_home: bool = True,
+    explicit_profile: str | None = None,
+    soul_from: str | None = None,
+) -> Path | None:
     from evi_adapters import setup_flow
 
-    custom_saved = False
-    lock = HomeRuntimeLock.acquire(home, owner="setup")
+    chosen_profile: str | None = explicit_profile
+    env_home = os.environ.get("EVI_HOME", "").strip()
+    target_home: Path
     try:
-        if not (home / "kernel.toml").exists():
-            init_evi_home(home)
-        cfg = KernelConfig.load(home)
-        print(f"◆ Welcome to Entity · {home}\n"
-              "Messages and assistant context go to the provider you choose.\n"
-              "  1. Sign in with ChatGPT (eligible plans, no API key)\n"
-              "  2. OpenAI API key\n  3. Anthropic (Claude) API key\n  4. Google Gemini API key\n"
-              "  5. Custom API / Gateway (LiteLLM, OpenRouter, vLLM, self-hosted)\n"
-              "API keys use separate billing. Press Enter to quit without connecting.")
-        choice = input("Choose [1-5]: ").strip()
-        if not choice:
-            return False
+        if not explicit_home and not env_home and chosen_profile is None:
+            print(
+                "◆ Choose node profile:\n"
+                f"  1. Personal ({node_profile_home('personal')} · port 7700 · Yellow #f1ce65)\n"
+                f"  2. Work     ({node_profile_home('work')} · port 7701 · Violet #b19afd)"
+            )
+            pick = input("Choose [1-2, default 1]: ").strip()
+            if pick not in {"", "1", "2"}:
+                raise ValueError("Choose 1 (Personal) or 2 (Work)")
+            chosen_profile = "work" if pick == "2" else "personal"
+            target_home = node_profile_home(chosen_profile)
+        elif chosen_profile is not None:
+            target_home = node_profile_home(chosen_profile)
+        else:
+            target_home = resolve_evi_home(home)
+
+        if chosen_profile is not None and not explicit_home and not env_home:
+            cur_default = get_default_node()
+            other_profile = "personal" if chosen_profile == "work" else "work"
+            other_exists = (node_profile_home(other_profile) / "kernel.toml").is_file()
+            default_yes = (cur_default == chosen_profile) or not other_exists
+            prompt_hint = "[Y/n]" if default_yes else "[y/N]"
+            prompt_msg = f"Remember '{chosen_profile}' as your default node for `evi` commands? {prompt_hint}: "
+            ans = input(prompt_msg).strip().lower()
+            if (default_yes and ans in {"", "y", "yes"}) or (not default_yes and ans in {"y", "yes"}):
+                set_default_node(chosen_profile)
+                print(f"✓ Default node: {chosen_profile}")
+    except EOFError:
+        return None
+
+    custom_saved = False
+    lock = HomeRuntimeLock.acquire(target_home, owner="setup")
+    try:
+        fresh = not (target_home / "kernel.toml").exists()
+        if fresh:
+            init_evi_home(target_home, profile=chosen_profile)
+        cfg = KernelConfig.load(target_home)
+        effective_profile = chosen_profile or cfg.node.profile
+        defaults = NODE_PROFILE_DEFAULTS[effective_profile]
+        default_name = defaults["name"] if (fresh or cfg.node.name == "Workstation Node") else cfg.node.name
+        default_accent = cfg.node.effective_accent() if not fresh else defaults["accent"]
+
+        if chosen_profile is not None:
+            raw_name = input(f"Node display name [{default_name}]: ").strip()
+            node_name = raw_name[:64] if raw_name else default_name
+            if not node_name.isprintable():
+                raise ValueError("Node name must be printable characters")
+            accent = _choose_accent_color(default_accent)
+            node_updates: dict[str, str | bool] = {
+                "profile": effective_profile,
+                "name": node_name,
+                "accent": accent,
+            }
+            if fresh and effective_profile == "work":
+                node_updates["listen"] = defaults["listen"]
+            cfg_path = target_home / "kernel.toml"
+            updated_toml = edit_node_settings(target_home, cfg_path.read_text(encoding="utf-8"), node_updates)
+            atomic_write_text(cfg_path, updated_toml, mode=0o600)
+            cfg = KernelConfig.load(target_home)
+
+        _prompt_soul_transfer(target_home, soul_from, allow_import_prompt=chosen_profile is not None)
+
+        if effective_profile == "work":
+            print(
+                f"\n◆ Welcome to Entity · {cfg.node.name} ({effective_profile} · {target_home})\n"
+                "Messages and assistant context go to the provider you choose.\n"
+                "  1. Custom API / Corporate Gateway (LiteLLM, Bedrock proxy, vLLM, self-hosted)\n"
+                "  2. Sign in with ChatGPT (eligible plans, no API key)\n"
+                "  3. Anthropic (Claude) API key\n"
+                "  4. OpenAI API key\n"
+                "  5. Google Gemini API key\n"
+                "Press Enter to quit without connecting."
+            )
+            work_map = {"1": "5", "2": "1", "3": "3", "4": "2", "5": "4"}
+            raw_choice = input("Choose [1-5]: ").strip()
+            if not raw_choice:
+                return None
+            if raw_choice not in work_map:
+                raise ValueError("Run evi setup and choose a number from 1 to 5")
+            choice = work_map[raw_choice]
+        else:
+            print(
+                f"\n◆ Welcome to Entity · {cfg.node.name} ({effective_profile} · {target_home})\n"
+                "Messages and assistant context go to the provider you choose.\n"
+                "  1. Sign in with ChatGPT (eligible plans, no API key)\n"
+                "  2. OpenAI API key\n  3. Anthropic (Claude) API key\n  4. Google Gemini API key\n"
+                "  5. Custom API / Gateway (LiteLLM, OpenRouter, vLLM, self-hosted)\n"
+                "API keys use separate billing. Press Enter to quit without connecting."
+            )
+            choice = input("Choose [1-5]: ").strip()
+            if not choice:
+                return None
+
         if choice == "1":
             _chatgpt(cfg, "login", "", "", in_setup=True)
         elif choice == "5":
-            if not _setup_custom_api(home):
-                return False
+            if not _setup_custom_api(target_home):
+                return None
             custom_saved = True
         else:
             if choice not in _API_PROVIDERS:
                 raise ValueError("Run evi setup and choose a number from 1 to 5")
             provider, label, key_url, presets = _API_PROVIDERS[choice]
-            config = home / "kernel.toml"
+            config = target_home / "kernel.toml"
             original = config.read_text()
             model = _choose_api_model(label, presets)
-            path = home / "runtime" / (secrets.token_hex(16) + ".key")
-            text = edit_root_settings(home, original, dict(provider=provider, model=model,
+            path = target_home / "runtime" / (secrets.token_hex(16) + ".key")
+            text = edit_root_settings(target_home, original, dict(provider=provider, model=model,
                                       base_url="", chatgpt_account="", api_key_ref="file://" + str(path)))
             print(f"Get a key here: {key_url}")
             key = _read_hidden_api_key()
@@ -1082,49 +1448,64 @@ def _setup(home: Path) -> bool:
                 raise ValueError("Configuration changed during setup; try again")
             atomic_write_text(path, key)
             atomic_write_text(config, text)
-            new_cfg = KernelConfig.load(home)
-            cleanup_orphan_managed_keys(home, (new_cfg.root.api_key_ref, new_cfg.telegram.bot_token_ref))
+            new_cfg = KernelConfig.load(target_home)
+            cleanup_orphan_managed_keys(target_home, (new_cfg.root.api_key_ref, new_cfg.telegram.bot_token_ref))
             print(f"✓ Connected: {label} ({model})")
     except EOFError:
-        return False
+        return None
     finally:
         lock.release()
 
     if custom_saved:
-        proof = setup_flow._context_proof(KernelConfig.load(home))
+        proof = setup_flow._context_proof(KernelConfig.load(target_home))
         if proof:
             try:
                 confirm = input("Endpoint changed. Authorize a fresh context epoch now? [Y/n]: ").strip().lower()
             except EOFError:
                 confirm = "n"
             if confirm in {"", "y", "yes"}:
-                with open_runtime(home, owner="cli:setup") as rt:
+                with open_runtime(target_home, owner="cli:setup") as rt:
                     rt.mmu.authorize(proof)
                 print("✓ Fresh context epoch authorized.")
             else:
-                print(f"Run later: evi context --home {shlex.quote(str(home))} --authorize {proof}")
+                print(f"Run later: evi context --home {shlex.quote(str(target_home))} --authorize {proof}")
 
-    print(f"Next time: evi chat --home {shlex.quote(str(home))}" if home != resolve_evi_home(None)
-          else "Next time: evi")
-    return True
+    if target_home == resolve_evi_home(None):
+        print("Next time: evi   (or: evi up --ui)")
+    elif target_home == node_profile_home("work"):
+        print("Next time: evi --work   (or: evi --work up --ui)")
+    elif target_home == node_profile_home("personal"):
+        print("Next time: evi --personal   (or: evi --personal up --ui)")
+    else:
+        print(f"Next time: evi chat --home {shlex.quote(str(target_home))}")
+    return target_home
 
 
 def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     words = list(sys.argv[1:] if argv is None else argv)
-    if not words and sys.stdin.isatty():
-        home = resolve_evi_home(None)
+    if (not words or words in (["--work"], ["--personal"])) and sys.stdin.isatty():
+        pre_profile = "work" if words == ["--work"] else "personal" if words == ["--personal"] else None
+        home = resolve_evi_home(None, profile=pre_profile)
         root = KernelConfig.load(home).root if (home / "kernel.toml").exists() else None
+        prefix = [f"--{pre_profile}"] if pre_profile else []
         if root and root.chatgpt_session:
             saved = root.chatgpt_session
             connected = saved.exists() and bool(http.registration(saved).get("refresh_token"))
-            words = ["chat" if connected else "setup"]
+            words = prefix + ["chat" if connected else "setup"]
         elif root and root.api_key_ref.startswith("vault://") and vault_path(home).is_file():
-            words = ["chat", "--unlock"]
+            words = prefix + ["chat", "--unlock"]
         else:
             connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False, home=home))
-            words = ["chat" if connected else "setup"]
+            words = prefix + ["chat" if connected else "setup"]
     args = parser.parse_args(words)
+    explicit_home_arg = getattr(args, "home", None)
+    node_profile_arg = getattr(args, "node_profile", None)
+    if explicit_home_arg and node_profile_arg:
+        parser.error("Cannot combine --home with --personal/--work")
+    args._explicit_home = bool(explicit_home_arg)
+    if node_profile_arg and hasattr(args, "home"):
+        args.home = str(node_profile_home(node_profile_arg))
     try:
         return _dispatch(args, parser)
     except Exception as exc:
@@ -1235,14 +1616,22 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from evi_adapters.updater import notify
 
         notify()
+    if args.command == "node":
+        return _cmd_node(args, stdout=sys.stdout)
     if args.command == "setup":
         if not sys.stdin.isatty():
             raise ValueError("Run evi setup in an interactive terminal")
-        if not _setup(resolve_evi_home(args.home)):
+        configured_home = _setup(
+            Path(args.home) if args.home else None,
+            explicit_home=bool(getattr(args, "_explicit_home", bool(args.home))),
+            explicit_profile=getattr(args, "node_profile", None),
+            soul_from=getattr(args, "soul_from", None),
+        )
+        if configured_home is None:
             return 0
         if getattr(args, "no_chat", False):
             return 0
-        args = parser.parse_args(["chat"] + (["--home", args.home] if args.home else []))
+        args = parser.parse_args(["chat", "--home", str(configured_home)])
     if args.command == "chatgpt":
         cfg = KernelConfig.load(args.home)
         lock = None if args.action == "status" else HomeRuntimeLock.acquire(cfg.home, owner="chatgpt")
@@ -1326,7 +1715,15 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "model":
         return _cmd_model(args, stdout=sys.stdout)
     if args.command == "init":
-        return _cmd_init(args.home, stdout=sys.stdout)
+        eff_profile = args.profile or getattr(args, "node_profile", None)
+        return _cmd_init(
+            args.home,
+            stdout=sys.stdout,
+            profile=eff_profile,
+            node_name=args.name,
+            accent=args.accent,
+            soul_source=args.soul_from,
+        )
     if args.command == "chat":
         return run_chat_cli(
             home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
@@ -1613,6 +2010,18 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
         return 0
     if action == "reject":
         stdout.write(json.dumps(skills.reject_staged_skill(cfg, args.ref), ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "share":
+        from evi_adapters import workbench_sdk
+
+        res = workbench_sdk.share_skill(
+            cfg.home,
+            args.ref,
+            args.target_wb,
+            branch_name=args.branch,
+            run_bwrap=not args.no_bwrap,
+        )
+        stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
         return 0
     raise ValueError(f"Unknown skill action: {action}")
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import queue
 import re
@@ -32,12 +33,16 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from evi import __version__, memory, meter, skill_io
 from evi.config import (
+    HEX_COLOR_RE,
+    SUPPORTED_NODE_PROFILES,
     KernelConfig,
     WorkbenchManifest,
     atomic_write_text,
     collect_node_secrets,
     load_skill_manifest,
     resolve_secret_ref,
+    validate_endpoint_url,
+    validate_soul_text,
 )
 from evi.ctl import (
     authorize_skill_invocation,
@@ -47,10 +52,21 @@ from evi.ctl import (
     run_sandboxed_skill,
 )
 from evi.daemon import KernelRuntime
-from evi.db import KernelDB
-from evi.model import StreamEvent, TransportFn
+from evi.db import KernelDB, utc_now_iso
+from evi.model import LLMError, StreamEvent, TransportFn
 from evi.sandbox import SandboxViolationError, SecretScrubber, resolve_workbench_secrets_dir
-from evi_adapters import capabilities, http, pilot_log, reflect, setup_flow, skills, tasks
+from evi_adapters import (
+    capabilities,
+    http,
+    onboarding,
+    pilot_log,
+    reflect,
+    self_guide,
+    setup_flow,
+    skills,
+    tasks,
+    workbench_sdk,
+)
 
 DEFAULT_UI_PORT = 7700
 MAX_JSON_BODY_BYTES = 262_144
@@ -72,11 +88,63 @@ MODEL_CATALOG_TTL_SEC = 60.0
 class _ConcurrencyLimitError(RuntimeError):
     """Raised when too many direct UI skill executions are already running."""
 
+
+class _SetupFailedError(RuntimeError):
+    """Raised when the kernel rejects a queued setup_apply event."""
+
+
+class _ActionError(ValueError):
+    """Scrubbed, user-facing validation or tool-lifecycle error returned as HTTP 400."""
+
+
 _PID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_ENTITY_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,15}$")
+_LOG = logging.getLogger(__name__)
+_LOC_MOD_RE = re.compile(r"^evi(?:_adapters)?\.[a-zA-Z0-9_.]+$")
+_LOC_FN_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _exc_location(exc: BaseException) -> str:
+    """Return innermost evi/evi_adapters module.func:line without leaking frames or values."""
+    location = "unknown"
+    tb = exc.__traceback__
+    while tb is not None:
+        module = str(tb.tb_frame.f_globals.get("__name__", ""))
+        function = tb.tb_frame.f_code.co_name
+        if _LOC_MOD_RE.fullmatch(module) and _LOC_FN_RE.fullmatch(function):
+            location = f"{module}.{function}:{tb.tb_lineno}"
+        tb = tb.tb_next
+    return location
+_CHATGPT_ACCOUNT_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_IDENTITY_DOC_BYTES = 65_536
+_MAX_IMPORT_SOUL_BYTES = 16_384
+SETUP_MODEL_PRESETS: dict[str, list[str]] = {
+    "anthropic": ["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"],
+    "openai_compat": ["gpt-5", "gpt-5-mini", "gpt-4.1"],
+    "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
+}
 _DIFF_ACTION_RE = re.compile(r"^/api/v1/diffs/([^/]+)/(approve|reject)$")
 _DIFF_SHOW_RE = re.compile(r"^/api/v1/diffs/([^/]+)$")
 _WORKER_ACTION_RE = re.compile(r"^/api/v1/workers/([^/]+)/action$")
 _ARTIFACT_GET_RE = re.compile(r"^/api/v1/artifacts/([^/]+)$")
+_WB_ACTION_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/(sync|check|approve-brokers)$")
+_WB_SCAFFOLD_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/skills/scaffold$")
+_STAGED_SHOW_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)$")
+_STAGED_ACTION_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)/(test|approve|reject)$")
+
+
+def _is_provider_connected(cfg: KernelConfig) -> bool:
+    root = cfg.root
+    if root.chatgpt_session is not None:
+        try:
+            return bool(http.registration(root.chatgpt_session).get("refresh_token"))
+        except (ValueError, OSError):
+            return False
+    try:
+        return bool(resolve_secret_ref(root.api_key_ref, required=False, home=cfg.home))
+    except ValueError:
+        return False
 
 
 def _is_loopback_origin(origin: str) -> bool:
@@ -195,6 +263,7 @@ class UIBackend:
         self._skill_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SKILL_RUNS)
         self._model_cache_lock = threading.Lock()
         self._model_cache: tuple[tuple[str, str], float, list[dict[str, str]]] | None = None
+        self.setup_wait_timeout_sec: float = 5.0
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] = {}
         self.rt.register_secret(self.token)
@@ -216,6 +285,7 @@ class UIBackend:
         with self._token_lock:
             self.token = new_token
         self.rt.register_secret(new_token)
+        self.rt.set_client_surface("*", None)
         self.bus.revoke_all()
         return {"rotated": True, "token_path": str(self.token_path)}
 
@@ -224,13 +294,44 @@ class UIBackend:
             return True
         return _is_loopback_origin(origin) or origin in self.allowed_origins
 
+    def _safe_identity_prefs(self, path: Path, prefix: str) -> dict[str, str]:
+        raw = self._safe_read_text(path, limit=_MAX_IDENTITY_DOC_BYTES)
+        for line in raw.splitlines():
+            if line.startswith(prefix):
+                try:
+                    data = json.loads(line.removeprefix(prefix))
+                except ValueError:
+                    return {}
+                if isinstance(data, dict) and all(
+                    isinstance(k, str) and isinstance(v, str) and v.isprintable() for k, v in data.items()
+                ):
+                    return dict(data)
+                return {}
+        return {}
+
     def refresh_state(self) -> dict[str, Any]:
         """Must be called from the KernelRuntime owner thread (startup + service tick)."""
         cfg = self.rt.config
         mmu = self.rt.mmu
+        scrubber = self._scrubber()
+        user_prefs = self._safe_identity_prefs(self.home / "identity" / "USER.md", onboarding.USER)
+        soul_prefs = self._safe_identity_prefs(self.home / "identity" / "SOUL.md", onboarding.SOUL)
+        connected = _is_provider_connected(cfg)
+        onboarding_complete = self.rt.db.get_meta("onboarding_complete") == "1"
+        onboarding_skipped = bool(self.rt.db.get_meta("onboarding_skipped"))
+        soul_copied = self.rt.db.get_meta("soul_copied") == "1"
+        intro_needed = ((not bool(soul_prefs)) or soul_copied) and (not onboarding_skipped)
+        onboarding_needed = (not connected) or (not onboarding_complete and intro_needed)
         snap: dict[str, Any] = {
             "version": __version__,
             "epoch_id": mmu.epoch_id,
+            "node_name": scrubber.scrub(cfg.node.name),
+            "node_profile": cfg.node.profile,
+            "node_accent": cfg.node.effective_accent(),
+            "operator_name": scrubber.scrub(user_prefs.get("nickname", "")),
+            "entity_name": scrubber.scrub(soul_prefs.get("name", "") or "EVI"),
+            "connected": connected,
+            "onboarding_needed": onboarding_needed,
             "provider": cfg.root.provider,
             "model": cfg.root.model,
             "auth": "chatgpt_plan" if cfg.root.provider == "chatgpt" else "api_key",
@@ -258,12 +359,20 @@ class UIBackend:
         """KernelRuntime.event_sink callback (called on the runtime owner thread)."""
         payload = dict(event.data)
         self.bus.publish(event.kind, payload)
-        if event.kind in {"turn_start", "epoch_rotated", "model_switched", "turn_done", "turn_error"}:
-            if event.kind == "model_switched":
+        if event.kind in {
+            "turn_start",
+            "epoch_rotated",
+            "model_switched",
+            "setup_completed",
+            "config_reloaded",
+            "turn_done",
+            "turn_error",
+        }:
+            if event.kind in {"model_switched", "setup_completed", "config_reloaded"}:
                 with self._model_cache_lock:
                     self._model_cache = None
             snap = self.refresh_state()
-            if event.kind in {"epoch_rotated", "model_switched"}:
+            if event.kind in {"epoch_rotated", "model_switched", "setup_completed", "config_reloaded"}:
                 self.bus.publish("snapshot", snap)
 
     def _ro_conn(self) -> sqlite3.Connection:
@@ -404,6 +513,210 @@ class UIBackend:
         if action == "reject":
             return reflect.reject_diff(cfg, diff_id)
         raise ValueError(f"Unsupported diff action: {action!r}")
+
+    def _enqueue_reload_config(self) -> int:
+        scrubber = self._scrubber()
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            return db.enqueue_inbox(priority=0, source="operator", event_type="reload_config", payload="{}")
+
+    def get_workbenches(self) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        items = workbench_sdk.describe_workbenches(cfg)
+        for item in items:
+            item["name"] = scrubber.scrub(str(item.get("name", "")))
+            item["git_remote"] = scrubber.scrub(str(item.get("git_remote", "")))
+        return {"workbenches": items}
+
+    def install_workbench_from_git(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        raw_url = body.get("git_url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            raise _ActionError("git_url is required")
+        raw_id = body.get("id")
+        wb_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        scrubber = self._scrubber()
+        try:
+            res = workbench_sdk.install_workbench(
+                self.home,
+                raw_url.strip(),
+                wb_id=wb_id,
+                approve_brokers=False,
+            )
+        except (ValueError, FileExistsError, RuntimeError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+        self._enqueue_reload_config()
+        return res
+
+    def create_local_workbench(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        raw_id = body.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise _ActionError("Workbench id is required")
+        raw_name = body.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        raw_role = body.get("role")
+        role = raw_role.strip().lower() if isinstance(raw_role, str) and raw_role.strip() else "toolbox"
+        with_sdk = body.get("with_sdk") is not False
+        scrubber = self._scrubber()
+        try:
+            res = workbench_sdk.create_and_mount_workbench(
+                self.home,
+                raw_id.strip(),
+                name=name,
+                role=role,
+                with_sdk=with_sdk,
+            )
+        except (ValueError, FileExistsError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+        self._enqueue_reload_config()
+        return res
+
+    def mount_local_workbench(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise _ActionError("path is required")
+        scrubber = self._scrubber()
+        try:
+            res = workbench_sdk.mount_existing_workbench(
+                self.home,
+                raw_path.strip(),
+                approve_brokers=False,
+            )
+        except (ValueError, FileNotFoundError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+        self._enqueue_reload_config()
+        return res
+
+    def workbench_action(self, wb_id: str, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        clean_wb = unquote(wb_id).strip()
+        scrubber = self._scrubber()
+        try:
+            if action == "sync":
+                return workbench_sdk.sync_workbench(self.home, clean_wb)
+            if action == "check":
+                cfg = self._load_cfg()
+                if clean_wb not in cfg.mounts:
+                    raise FileNotFoundError(f"Unknown workbench: {clean_wb}")
+                return workbench_sdk.check_workbench(cfg.mounts[clean_wb])
+            if action == "approve-brokers":
+                raw_skills = body.get("skills")
+                skill_list: list[str] | None = None
+                if raw_skills is not None:
+                    if not isinstance(raw_skills, list) or not all(isinstance(x, str) for x in raw_skills):
+                        raise _ActionError("skills must be a list of skill slugs")
+                    skill_list = [x.strip() for x in raw_skills if x.strip()]
+                res = workbench_sdk.approve_workbench_brokers(self.home, clean_wb, skill_list)
+                self._enqueue_reload_config()
+                return res
+        except FileNotFoundError:
+            raise
+        except _ActionError:
+            raise
+        except (ValueError, RuntimeError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+        raise ValueError(f"Unsupported workbench action: {action}")
+
+    def scaffold_workbench_skill(self, wb_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        clean_wb = unquote(wb_id).strip()
+        cfg = self._load_cfg()
+        if clean_wb not in cfg.mounts:
+            raise FileNotFoundError(f"Unknown workbench: {clean_wb}")
+        raw_slug = body.get("slug")
+        if not isinstance(raw_slug, str) or not raw_slug.strip():
+            raise _ActionError("slug is required")
+        kind = str(body.get("kind") or "tool").strip().lower()
+        title = str(body.get("title") or "").strip()
+        summary = str(body.get("summary") or "").strip()
+        scrubber = self._scrubber()
+        try:
+            return workbench_sdk.create_skill(
+                cfg.mounts[clean_wb],
+                raw_slug.strip(),
+                kind=kind,
+                title=title,
+                summary=summary,
+            )
+        except (ValueError, FileExistsError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+
+    def distill_staged_skill(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        wb_id = str(body.get("workbench") or "").strip()
+        slug = str(body.get("name") or "").strip()
+        goal = str(body.get("goal") or "").strip()
+        if not wb_id or not slug:
+            raise _ActionError("workbench and name are required")
+        raw_events = body.get("from_events")
+        event_ids: list[int] = []
+        if raw_events is not None:
+            if not isinstance(raw_events, list) or not all(isinstance(x, int) and x > 0 for x in raw_events):
+                raise _ActionError("from_events must be a list of positive integers")
+            event_ids = list(raw_events)
+        raw_tasks = body.get("from_tasks")
+        task_pids: list[str] = []
+        if raw_tasks is not None:
+            if not isinstance(raw_tasks, list) or not all(isinstance(x, str) for x in raw_tasks):
+                raise _ActionError("from_tasks must be a list of task PIDs")
+            task_pids = [x.strip() for x in raw_tasks if x.strip()]
+        if not (goal or event_ids or task_pids):
+            raise _ActionError("Provide goal, from_events, or from_tasks")
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        try:
+            return skills.distill_skill(
+                cfg,
+                workbench=wb_id,
+                name=slug,
+                from_events=event_ids,
+                from_tasks=task_pids,
+                goal=goal,
+                llm=self.rt.llm,
+                scrubber=scrubber,
+                decision_backend=self.rt.decision_backend,
+            )
+        except (ValueError, FileNotFoundError, LLMError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+
+    def show_staged_skill(self, wb_id: str, slug: str) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        ref = f"{unquote(wb_id).strip()}/{unquote(slug).strip()}"
+        return skills.show_staged_skill(cfg, ref, scrubber=self._scrubber())
+
+    def staged_skill_action(self, wb_id: str, slug: str, action: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        ref = f"{unquote(wb_id).strip()}/{unquote(slug).strip()}"
+        scrubber = self._scrubber()
+        try:
+            if action == "test":
+                return skills.test_staged_skill(cfg, ref, scrubber=scrubber)
+            if action == "approve":
+                want_broker = body.get("broker") is True
+                if want_broker and body.get("confirm_broker") is not True:
+                    raise _ActionError("Granting broker access requires explicit confirm_broker=true")
+                res = skills.approve_staged_skill(cfg, ref, broker=want_broker)
+                self._enqueue_reload_config()
+                return res
+            if action == "reject":
+                return skills.reject_staged_skill(cfg, ref)
+        except FileNotFoundError:
+            raise
+        except _ActionError:
+            raise
+        except (ValueError, RuntimeError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+        raise ValueError(f"Unsupported staged skill action: {action}")
+
+    def share_installed_skill(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        ref = str(body.get("ref") or "").strip()
+        target_wb = str(body.get("target_workbench") or "").strip()
+        branch = str(body.get("branch") or "").strip()
+        if not ref or not target_wb:
+            raise _ActionError("ref ('workbench/skill') and target_workbench are required")
+        scrubber = self._scrubber()
+        try:
+            return workbench_sdk.share_skill(self.home, ref, target_wb, branch_name=branch)
+        except FileNotFoundError:
+            raise
+        except (ValueError, RuntimeError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
 
     def get_capabilities(self) -> dict[str, Any]:
         cfg = self._load_cfg()
@@ -568,6 +881,7 @@ class UIBackend:
                         broker_sandbox=cfg.security.broker_sandbox,
                         allowed_cred_files=scoped_creds,
                         egress_allowlist=manifest.egress_allowlist,
+                        skill_dir=skill_dir,
                         target_workbench=target_manifest,
                         evi_home=self.home,
                         hidden_secret_dirs=hidden_secrets,
@@ -648,7 +962,376 @@ class UIBackend:
         return result
 
     def get_setup_state(self) -> dict[str, Any]:
-        return setup_flow.dispatch_setup(self.home, {"op": "setup_state"})
+        base = dict(setup_flow.dispatch_setup(self.home, {"op": "setup_state"}))
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        with closing(self._ro_conn()) as conn:
+            row = conn.execute("SELECT value FROM kernel_meta WHERE key = 'onboarding_complete'").fetchone()
+            onboarding_complete = bool(row is not None and str(row["value"]) == "1")
+            row_copied = conn.execute("SELECT value FROM kernel_meta WHERE key = 'soul_copied'").fetchone()
+            soul_copied = bool(row_copied is not None and str(row_copied["value"]) == "1")
+        user_prefs = self._safe_identity_prefs(self.home / "identity" / "USER.md", onboarding.USER)
+        soul_prefs = self._safe_identity_prefs(self.home / "identity" / "SOUL.md", onboarding.SOUL)
+        connected = bool(base.get("connected"))
+        intro_needed = bool(base.get("intro_needed")) or (soul_copied and not onboarding_complete)
+        soul_sources = [
+            {
+                "id": item["id"],
+                "label": scrubber.scrub(item["label"]),
+                "entity_name": scrubber.scrub(item["entity_name"]),
+                "preview": scrubber.scrub(item["text"])[:4096],
+            }
+            for item in onboarding.discover_soul_sources(self.home)
+        ]
+        base.update({
+            "onboarding_complete": onboarding_complete,
+            "onboarding_needed": (not connected) or (not onboarding_complete and intro_needed),
+            "node_name": scrubber.scrub(cfg.node.name),
+            "node_profile": cfg.node.profile,
+            "node_accent": cfg.node.effective_accent(),
+            "operator_name": scrubber.scrub(user_prefs.get("nickname", "")),
+            "entity_name": scrubber.scrub(soul_prefs.get("name", "") or "EVI"),
+            "user_brief": {k: scrubber.scrub(v) for k, v in user_prefs.items() if k != "nickname"},
+            "brief_options": onboarding.all_brief_options(),
+            "soul_sources": soul_sources,
+            "presets": {k: list(v) for k, v in SETUP_MODEL_PRESETS.items()},
+        })
+        return base
+
+    def start_chatgpt_setup(self) -> dict[str, Any]:
+        return dict(setup_flow._op_chatgpt_start(self.home, {}))
+
+    def poll_chatgpt_setup(self) -> dict[str, Any]:
+        return setup_flow.chatgpt_poll_info()
+
+    def complete_setup(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Validate first-run onboarding fields, queue P0 setup_apply, and wait for daemon confirmation."""
+        raw_op = body.get("operator_name")
+        if not isinstance(raw_op, str):
+            raise ValueError("operator_name must be a string")
+        operator_name = raw_op.strip()
+        if (
+            not operator_name
+            or len(operator_name) > 48
+            or not operator_name.isprintable()
+            or "<" in operator_name
+            or ">" in operator_name
+        ):
+            raise ValueError("operator_name must be 1..48 printable characters without '<' or '>'")
+
+        cfg = self._load_cfg()
+        currently_connected = _is_provider_connected(cfg)
+
+        raw_profile = body.get("node_profile")
+        if raw_profile is None or raw_profile == "":
+            node_profile = cfg.node.profile
+        elif not isinstance(raw_profile, str):
+            raise ValueError("node_profile must be a string")
+        else:
+            node_profile = raw_profile.strip().lower()
+            if node_profile not in SUPPORTED_NODE_PROFILES:
+                raise ValueError("node_profile must be 'personal' or 'work'")
+
+        raw_accent = body.get("node_accent")
+        node_accent: str | None = None
+        if raw_accent is not None and raw_accent != "":
+            if not isinstance(raw_accent, str):
+                raise ValueError("node_accent must be a string")
+            cleaned_accent = raw_accent.strip().lower()
+            if not HEX_COLOR_RE.fullmatch(cleaned_accent):
+                raise ValueError("node_accent must be a #RRGGBB hex color")
+            node_accent = cleaned_accent
+
+        raw_node = body.get("node_name")
+        default_node_name = "Work" if node_profile == "work" else "Personal"
+        if raw_node is None:
+            node_name = default_node_name
+        elif not isinstance(raw_node, str):
+            raise ValueError("node_name must be a string")
+        else:
+            node_name = raw_node.strip() or default_node_name
+        if len(node_name) > 48 or not node_name.isprintable():
+            raise ValueError("node_name must be 1..48 printable characters")
+
+        raw_entity = body.get("entity_name")
+        explicit_entity = raw_entity is not None and isinstance(raw_entity, str) and bool(raw_entity.strip())
+        if raw_entity is None:
+            entity_name = "EVI"
+        elif not isinstance(raw_entity, str):
+            raise ValueError("entity_name must be a string")
+        else:
+            entity_name = raw_entity.strip() or "EVI"
+        if not _ENTITY_NAME_RE.fullmatch(entity_name) or entity_name.endswith("-"):
+            raise ValueError("entity_name must match [A-Za-z][A-Za-z0-9-]{0,15} and not end with '-'")
+
+        raw_brief = body.get("brief")
+        validated_brief: dict[str, str] = {}
+        if raw_brief is not None:
+            if not isinstance(raw_brief, Mapping):
+                raise ValueError("brief must be an object")
+            allowed_opts = onboarding.all_brief_options()[node_profile]
+            for field in ("address", "style"):
+                val = raw_brief.get(field)
+                if val is not None and str(val).strip():
+                    s_val = str(val).strip()
+                    if s_val not in allowed_opts[field]:
+                        raise ValueError(f"Invalid brief.{field}")
+                    validated_brief[field] = s_val
+            role_key = "role" if node_profile == "work" else "occupation"
+            role_val = raw_brief.get(role_key)
+            if role_val is not None and str(role_val).strip():
+                s_role = str(role_val).strip()
+                if s_role not in allowed_opts[role_key]:
+                    raise ValueError(f"Invalid brief.{role_key}")
+                validated_brief[role_key] = s_role
+            raw_goals = raw_brief.get("goals")
+            if raw_goals is not None:
+                if isinstance(raw_goals, str):
+                    goal_items = [p.strip() for p in raw_goals.split(",") if p.strip()]
+                elif isinstance(raw_goals, list):
+                    goal_items = [str(p).strip() for p in raw_goals if str(p).strip()]
+                else:
+                    raise ValueError("brief.goals must be a list or comma-separated string")
+                if any(g not in allowed_opts["goals"] for g in goal_items):
+                    raise ValueError("Invalid brief.goals entry")
+                if goal_items:
+                    validated_brief["goals"] = ", ".join(g for g in allowed_opts["goals"] if g in goal_items)
+
+        raw_soul_mode = body.get("soul_mode")
+        if raw_soul_mode is None or raw_soul_mode == "":
+            soul_mode = "new"
+        elif not isinstance(raw_soul_mode, str):
+            raise ValueError("soul_mode must be a string")
+        else:
+            soul_mode = raw_soul_mode.strip().lower()
+            if soul_mode not in {"new", "copy", "import"}:
+                raise ValueError("soul_mode must be 'new', 'copy', or 'import'")
+
+        raw_provider = body.get("provider")
+        provider = ""
+        if raw_provider is not None and raw_provider != "":
+            if not isinstance(raw_provider, str):
+                raise ValueError("provider must be a string")
+            provider = raw_provider.strip()
+            if provider not in {"chatgpt", "anthropic", "openai_compat", "gemini"}:
+                raise ValueError("Unsupported provider; expected chatgpt, anthropic, openai_compat, or gemini")
+        elif not currently_connected:
+            raise ValueError("provider is required when no model credential is configured")
+
+        # Pre-render USER.md and SOUL.md before writing any key file so validation errors leave zero orphans.
+        user_path = self.home / "identity" / "USER.md"
+        soul_path = self.home / "identity" / "SOUL.md"
+        orig_user_text = self._safe_read_text(user_path, limit=_MAX_IDENTITY_DOC_BYTES)
+        orig_soul_text = self._safe_read_text(soul_path, limit=_MAX_IDENTITY_DOC_BYTES)
+        user_prefs = {**self._safe_identity_prefs(user_path, onboarding.USER), "nickname": operator_name}
+        if validated_brief:
+            for stale_key in ("address", "occupation", "role", "goals", "style"):
+                user_prefs.pop(stale_key, None)
+            user_prefs.update(validated_brief)
+        if node_profile == "work" or validated_brief:
+            user_prefs["profile"] = node_profile
+        user_md = onboarding.render_preferences(orig_user_text, onboarding.USER, user_prefs)
+
+        if soul_mode == "copy":
+            raw_src = body.get("soul_source")
+            if not isinstance(raw_src, str) or raw_src.strip().lower() not in SUPPORTED_NODE_PROFILES:
+                raise ValueError("soul_source must be 'personal' or 'work' when soul_mode='copy'")
+            src_id = raw_src.strip().lower()
+            matches = [item for item in onboarding.discover_soul_sources(self.home) if item["id"] == src_id]
+            if not matches:
+                raise ValueError(f"No eligible SOUL source found for '{src_id}'")
+            copied_text = validate_soul_text(matches[0]["text"])
+            if explicit_entity and entity_name != matches[0]["entity_name"]:
+                copied_prefs: dict[str, str] = {"language": "EN", "name": entity_name}
+                for line in copied_text.splitlines():
+                    if line.startswith(onboarding.SOUL):
+                        with suppress(ValueError):
+                            parsed_p = json.loads(line.removeprefix(onboarding.SOUL))
+                            if isinstance(parsed_p, dict):
+                                copied_prefs = {**parsed_p, "name": entity_name}
+                        break
+                soul_md = onboarding.render_preferences(copied_text, onboarding.SOUL, copied_prefs)
+            else:
+                soul_md = copied_text
+        elif soul_mode == "import":
+            raw_soul_text = body.get("soul_text")
+            if not isinstance(raw_soul_text, str):
+                raise ValueError("soul_text must be a string when soul_mode='import'")
+            if len(raw_soul_text.encode("utf-8")) > _MAX_IMPORT_SOUL_BYTES:
+                raise ValueError("soul_text exceeds 16 KiB limit")
+            imported_text = validate_soul_text(raw_soul_text)
+            has_prefs_line = any(line.startswith(onboarding.SOUL) for line in imported_text.splitlines())
+            if explicit_entity or not has_prefs_line:
+                imp_prefs: dict[str, str] = {"language": "EN", "name": entity_name}
+                for line in imported_text.splitlines():
+                    if line.startswith(onboarding.SOUL):
+                        with suppress(ValueError):
+                            parsed_p = json.loads(line.removeprefix(onboarding.SOUL))
+                            if isinstance(parsed_p, dict):
+                                imp_prefs = {**parsed_p, "name": entity_name}
+                        break
+                soul_md = onboarding.render_preferences(imported_text, onboarding.SOUL, imp_prefs)
+            else:
+                soul_md = imported_text
+        else:
+            existing_soul_prefs = self._safe_identity_prefs(soul_path, onboarding.SOUL)
+            soul_prefs = {"language": "EN", **existing_soul_prefs, "name": entity_name}
+            soul_md = onboarding.render_preferences(orig_soul_text, onboarding.SOUL, soul_prefs)
+        if (
+            len(user_md.encode("utf-8")) > _MAX_IDENTITY_DOC_BYTES
+            or len(soul_md.encode("utf-8")) > _MAX_IDENTITY_DOC_BYTES
+        ):
+            raise ValueError("Identity document exceeds 64 KiB limit")
+
+        apply_payload: dict[str, Any] = {
+            "node_name": node_name,
+            "node_profile": node_profile,
+            "user_md": user_md,
+            "soul_md": soul_md,
+        }
+        if node_accent is not None:
+            apply_payload["node_accent"] = node_accent
+        created_key_path: Path | None = None
+
+        if provider:
+            raw_model = body.get("model")
+            if not isinstance(raw_model, str):
+                raise ValueError("model must be a string")
+            model = raw_model.strip()
+            if not model or len(model) > 200 or not model.isprintable() or any(ch.isspace() for ch in model):
+                raise ValueError("model must be 1..200 printable characters without whitespace")
+
+            raw_base = body.get("base_url")
+            if raw_base is not None and not isinstance(raw_base, str):
+                raise ValueError("base_url must be a string")
+            raw_base_str = (raw_base or "").strip()
+
+            raw_key = body.get("api_key")
+            if raw_key is not None and not isinstance(raw_key, str):
+                raise ValueError("api_key must be a string")
+            api_key = (raw_key or "").strip()
+
+            if provider == "chatgpt":
+                if raw_base_str:
+                    raise ValueError("base_url must be empty for ChatGPT provider")
+                if api_key:
+                    raise ValueError("api_key must be empty for ChatGPT provider")
+                raw_acct = body.get("chatgpt_account")
+                if raw_acct is not None and not isinstance(raw_acct, str):
+                    raise ValueError("chatgpt_account must be a string")
+                account = (raw_acct or "").strip() or setup_flow.chatgpt_session_account()
+                if not account and cfg.root.chatgpt_session is not None:
+                    account = cfg.root.chatgpt_session.stem
+                if not _CHATGPT_ACCOUNT_RE.fullmatch(account):
+                    raise ValueError("Invalid chatgpt_account")
+                chatgpt_dir = (self.home / "runtime" / "chatgpt").resolve()
+                session_path = chatgpt_dir / f"{account}.json"
+                if (
+                    session_path.is_symlink()
+                    or not session_path.is_file()
+                    or not session_path.resolve().is_relative_to(chatgpt_dir)
+                ):
+                    raise ValueError("ChatGPT session file not found")
+                try:
+                    reg = http.registration(session_path)
+                except (ValueError, OSError):
+                    raise ValueError("Invalid ChatGPT session") from None
+                if not reg.get("refresh_token"):
+                    raise ValueError("ChatGPT session missing refresh token")
+                apply_payload.update({
+                    "provider": "chatgpt",
+                    "model": model,
+                    "chatgpt_account": account,
+                    "base_url": "",
+                    "api_key_ref": "",
+                })
+            else:
+                base_url = validate_endpoint_url(
+                    raw_base_str, allow_insecure_http=cfg.root.allow_insecure_http
+                )
+                if api_key:
+                    if len(api_key) > 4096 or not api_key.isprintable():
+                        raise ValueError("Invalid api_key")
+                    created_key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
+                    atomic_write_text(created_key_path, api_key, mode=0o600)
+                    api_key_ref = "file://" + str(created_key_path)
+                else:
+                    same_endpoint = (
+                        provider == cfg.root.provider
+                        and base_url == cfg.root.base_url
+                        and cfg.root.provider != "chatgpt"
+                    )
+                    has_existing = bool(resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home))
+                    if not (same_endpoint and has_existing):
+                        raise ValueError("api_key is required for this provider")
+                    api_key_ref = cfg.root.api_key_ref
+                apply_payload.update({
+                    "provider": provider,
+                    "model": model,
+                    "base_url": base_url,
+                    "api_key_ref": api_key_ref,
+                    "chatgpt_account": "",
+                })
+
+        with self._model_cache_lock:
+            self._model_cache = None
+        scrubber = self._scrubber()
+        raw_payload = json.dumps(apply_payload, ensure_ascii=False)
+        try:
+            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                eid = db.enqueue_inbox(
+                    priority=0, source="operator", event_type="setup_apply", payload=raw_payload
+                )
+        except Exception:
+            if created_key_path is not None:
+                with suppress(OSError):
+                    created_key_path.unlink(missing_ok=True)
+            raise
+
+        deadline = time.monotonic() + self.setup_wait_timeout_sec
+        delivery_body: str | None = None
+        uri = (self.home / "runtime" / "kernel.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0, isolation_level=None)) as conn:
+            while True:
+                row = conn.execute(
+                    "SELECT body FROM deliveries WHERE event_id = ? AND target = 'cli'",
+                    (eid,),
+                ).fetchone()
+                if row is not None:
+                    delivery_body = str(row[0])
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+
+        if delivery_body is None:
+            return 202, {"ok": True, "queued": True, "event_id": eid}
+
+        with suppress(sqlite3.Error), KernelDB(
+            self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub
+        ) as db, db.conn:
+            db.conn.execute(
+                "UPDATE deliveries SET delivered_at = ? WHERE event_id = ?",
+                (utc_now_iso(), eid),
+            )
+
+        if delivery_body.startswith("Error:"):
+            if created_key_path is not None:
+                with suppress(OSError):
+                    created_key_path.unlink(missing_ok=True)
+            msg = scrubber.scrub(delivery_body.removeprefix("Error:").strip()) or "Setup failed"
+            raise _SetupFailedError(msg)
+
+        if provider == "chatgpt":
+            setup_flow.chatgpt_reset()
+        with self._model_cache_lock:
+            self._model_cache = None
+        return 200, {
+            "ok": True,
+            "event_id": eid,
+            "state": self.get_state(),
+            "setup": self.get_setup_state(),
+        }
 
     def get_models(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return active ROOT LLM config, live provider model catalog, and worker profile roster."""
@@ -660,7 +1343,18 @@ class UIBackend:
         catalog_error = ""
 
         if root.provider == "chatgpt":
-            models = [{"id": root.model, "label": root.model}]
+            if refresh and root.chatgpt_session is not None and root.chatgpt_session.is_file():
+                try:
+                    rows = setup_flow._chatgpt_rows(root.chatgpt_session)
+                    models = [
+                        {"id": str(r["id"]), "label": str(r.get("label") or r["id"])}
+                        for r in rows
+                        if r.get("id")
+                    ]
+                except (setup_flow.SetupError, LLMError, ValueError, OSError):
+                    models = []
+            if not models and root.model:
+                models = [{"id": root.model, "label": root.model}]
         else:
             cached: list[dict[str, str]] | None = None
             if not refresh:
@@ -891,12 +1585,25 @@ class UIBackend:
             "queued": True,
         }
 
+    def register_client_surface(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and store a client-declared UI surface map in memory for ROOT self-inspection."""
+        manifest = self_guide.validate_client_surface(body, scrubber=self._scrubber())
+        self.rt.set_client_surface(str(manifest["client_id"]), manifest)
+        return {
+            "registered": True,
+            "client_id": manifest["client_id"],
+            "areas": len(manifest["areas"]),
+        }
+
     # ---- Write / control endpoints (durable inbox_queue IPC) ----
 
-    def enqueue_chat(self, text: str, *, attachments: Sequence[str] = ()) -> dict[str, Any]:
+    def enqueue_chat(
+        self, text: str, *, attachments: Sequence[str] = (), surface: str = "ui"
+    ) -> dict[str, Any]:
         cleaned = text.strip()
         if not cleaned or len(cleaned) > MAX_CHAT_CHARS:
             raise ValueError("Message text must be 1..32768 characters")
+        clean_surface = self_guide.normalize_surface_id(surface, default="ui")
         dedup_ids: list[str] = []
         seen_raw: set[str] = set()
         for raw_id in attachments:
@@ -907,7 +1614,11 @@ class UIBackend:
         if len(dedup_ids) > skill_io.MAX_INBOX_FILES:
             raise ValueError(f"At most {skill_io.MAX_INBOX_FILES} attachments are allowed per message")
         scrubber = self._scrubber()
-        msg_payload: dict[str, Any] = {"channel": "cli", "text": scrubber.scrub(cleaned)}
+        msg_payload: dict[str, Any] = {
+            "channel": "cli",
+            "surface": clean_surface,
+            "text": scrubber.scrub(cleaned),
+        }
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             if dedup_ids:
                 att_meta: list[dict[str, Any]] = []
@@ -981,6 +1692,14 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         # Never log request lines or headers to stderr (prevents accidental credential leakage).
         return
+
+    def _log_internal_error(self, method: str, path: str, exc: BaseException) -> None:
+        # Log route (without query string), exception class, and code location only; never headers/body/message.
+        route = path.split("?", 1)[0][:120]
+        with suppress(Exception):
+            route = self.server.backend._scrubber().scrub(route)
+        safe_route = _CTRL_RE.sub("?", route)
+        _LOG.error("UI HTTP 500 %s %s: %s at %s", method, safe_route, type(exc).__name__, _exc_location(exc))
 
     def _client_key(self) -> str:
         return str(self.client_address[0]) if self.client_address else "local"
@@ -1133,6 +1852,12 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/skills":
                 self._send_json(200, backend.get_skills(), origin=origin)
                 return
+            if (m := _STAGED_SHOW_RE.fullmatch(path)) is not None:
+                self._send_json(200, backend.show_staged_skill(m.group(1), m.group(2)), origin=origin)
+                return
+            if path == "/api/v1/workbenches":
+                self._send_json(200, backend.get_workbenches(), origin=origin)
+                return
             if path == "/api/v1/capabilities":
                 self._send_json(200, backend.get_capabilities(), origin=origin)
                 return
@@ -1157,12 +1882,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/setup":
                 self._send_json(200, backend.get_setup_state(), origin=origin)
                 return
+            if path == "/api/v1/setup/chatgpt/poll":
+                self._send_json(200, backend.poll_chatgpt_setup(), origin=origin)
+                return
             self._send_json(404, {"error": "not_found", "message": "Endpoint not found"}, origin=origin)
         except FileNotFoundError:
             self._send_json(404, {"error": "not_found", "message": "Resource not found"}, origin=origin)
         except (ValueError, SandboxViolationError):
             self._send_json(400, {"error": "invalid_request", "message": "Invalid request"}, origin=origin)
-        except Exception:
+        except Exception as exc:
+            self._log_internal_error("GET", path, exc)
             self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
 
     def _handle_upload_attachment(self, origin: str) -> None:
@@ -1216,7 +1945,8 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(201, res, origin=origin)
         except (ValueError, SandboxViolationError):
             self._send_json(400, {"error": "invalid_request", "message": "Invalid attachment"}, origin=origin)
-        except Exception:
+        except Exception as exc:
+            self._log_internal_error("POST", "/api/v1/attachments", exc)
             self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
 
     def do_POST(self) -> None:
@@ -1238,13 +1968,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 text = body.get("text")
                 if not isinstance(text, str):
                     raise ValueError("text must be a string")
+                surface = self_guide.normalize_surface_id(body.get("surface"), default="ui")
                 raw_atts = body.get("attachments")
                 att_ids: list[str] = []
                 if raw_atts is not None:
                     if not isinstance(raw_atts, list) or not all(isinstance(x, str) for x in raw_atts):
                         raise ValueError("attachments must be a list of file IDs")
                     att_ids = [x.strip() for x in raw_atts if x.strip()]
-                self._send_json(202, backend.enqueue_chat(text, attachments=att_ids), origin=origin)
+                self._send_json(
+                    202, backend.enqueue_chat(text, attachments=att_ids, surface=surface), origin=origin
+                )
+                return
+            if path == "/api/v1/client/surface":
+                self._send_json(200, backend.register_client_surface(body), origin=origin)
                 return
             if path == "/api/v1/chat/cancel":
                 self._send_json(200, backend.cancel_chat(), origin=origin)
@@ -1259,11 +1995,46 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/skills/run":
                 self._send_json(200, backend.run_skill(body), origin=origin)
                 return
+            if path == "/api/v1/skills/distill":
+                self._send_json(200, backend.distill_staged_skill(body), origin=origin)
+                return
+            if path == "/api/v1/skills/share":
+                self._send_json(200, backend.share_installed_skill(body), origin=origin)
+                return
+            if (m := _STAGED_ACTION_RE.fullmatch(path)) is not None:
+                self._send_json(
+                    200,
+                    backend.staged_skill_action(m.group(1), m.group(2), m.group(3), body),
+                    origin=origin,
+                )
+                return
+            if path == "/api/v1/workbenches/install":
+                self._send_json(201, backend.install_workbench_from_git(body), origin=origin)
+                return
+            if path == "/api/v1/workbenches/create":
+                self._send_json(201, backend.create_local_workbench(body), origin=origin)
+                return
+            if path == "/api/v1/workbenches/mount":
+                self._send_json(200, backend.mount_local_workbench(body), origin=origin)
+                return
+            if (m := _WB_ACTION_RE.fullmatch(path)) is not None:
+                self._send_json(200, backend.workbench_action(m.group(1), m.group(2), body), origin=origin)
+                return
+            if (m := _WB_SCAFFOLD_RE.fullmatch(path)) is not None:
+                self._send_json(201, backend.scaffold_workbench_skill(m.group(1), body), origin=origin)
+                return
             if path == "/api/v1/models/probe":
                 self._send_json(200, backend.probe_models(body), origin=origin)
                 return
             if path == "/api/v1/models/select":
                 self._send_json(202, backend.enqueue_model_switch(body), origin=origin)
+                return
+            if path == "/api/v1/setup/chatgpt/start":
+                self._send_json(200, backend.start_chatgpt_setup(), origin=origin)
+                return
+            if path == "/api/v1/setup/complete":
+                status, res = backend.complete_setup(body)
+                self._send_json(status, res, origin=origin)
                 return
             if path == "/api/v1/session/rotate":
                 self._send_json(200, backend.rotate_session_token(), origin=origin)
@@ -1284,13 +2055,24 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(202, backend.enqueue_worker_action(m.group(1), action, answer=answer), origin=origin)
                 return
             self._send_json(404, {"error": "not_found", "message": "Endpoint not found"}, origin=origin)
+        except setup_flow.SetupError as exc:
+            self._send_json(
+                400,
+                {"error": "setup_error", "code": exc.code, "message": f"Setup failed ({exc.code})"},
+                origin=origin,
+            )
+        except _SetupFailedError as exc:
+            self._send_json(400, {"error": "setup_failed", "message": str(exc)}, origin=origin)
+        except _ActionError as exc:
+            self._send_json(400, {"error": "action_failed", "message": str(exc)}, origin=origin)
         except _ConcurrencyLimitError:
             self._send_json(429, {"error": "busy", "message": "Too many concurrent skill executions"}, origin=origin)
         except FileNotFoundError:
             self._send_json(404, {"error": "not_found", "message": "Resource not found"}, origin=origin)
         except (ValueError, SandboxViolationError):
             self._send_json(400, {"error": "invalid_request", "message": "Invalid request"}, origin=origin)
-        except Exception:
+        except Exception as exc:
+            self._log_internal_error("POST", path, exc)
             self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
 
     def _reject_method(self) -> None:
