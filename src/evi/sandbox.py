@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, quote_plus
 
 from evi.config import WorkbenchManifest
@@ -26,9 +29,21 @@ MAX_READ_FILE_BYTES = 262_144
 _CURSOR_KEY = os.urandom(32)
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
+SAFE_NETWORK_ENV_PASSTHROUGH = (
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+)
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(.+)$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 QUOTED_SECRET_RE = re.compile(r"""['"]([^'"\n]{8,})['"]""")
+_JSON_SECRET_KEYS = frozenset({
+    "token", "password", "passwd", "secret", "api_key", "apikey", "access_token",
+    "refresh_token", "id_token", "private_key", "client_secret", "auth_token", "credential", "key",
+})
+_JSON_METADATA_KEYS = frozenset({
+    "type", "header", "provider", "domain", "mode", "label", "id", "account",
+    "auth_ref", "base_url", "ca_bundle", "scope", "token_type", "user_id", "username",
+})
 
 class SandboxViolationError(PermissionError):
     """Raised when a command or path violates EVI security boundaries."""
@@ -50,15 +65,53 @@ def _b64_alignment_slices(raw: bytes) -> list[str]:
             slices.append(sub)
     return slices
 
-def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[str]]:
+def _extract_json_secret_values(obj: Any, *, key_name: str = "") -> list[str]:
+    """Extract only actual credential values from JSON files, never field names or provider constants."""
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            k_str = str(k).strip().lower()
+            found.extend(_extract_json_secret_values(v, key_name=k_str))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_extract_json_secret_values(item, key_name=key_name))
+    elif isinstance(obj, str):
+        val = obj.strip()
+        if not val or key_name in _JSON_METADATA_KEYS:
+            return found
+        if key_name in _JSON_SECRET_KEYS:
+            if len(val) >= MIN_SECRET_LEN:
+                found.append(val)
+        elif len(val) >= 12:
+            found.append(val)
+    return found
+
+
+def load_workbench_credentials(
+    secrets_dir: Path, *, allowed_files: Iterable[str] | None = None
+) -> tuple[dict[str, str], list[str]]:
     env_vars: dict[str, str] = {}
     values: list[str] = []
     if not secrets_dir.is_dir() or secrets_dir.is_symlink():
         return env_vars, values
+    allow_set = {f.strip() for f in allowed_files if f.strip()} if allowed_files is not None else None
     for cred_file in sorted(secrets_dir.rglob("*")):
-        if cred_file.is_symlink() or not cred_file.is_file() or cred_file.stat().st_size > 65_536:
+        if cred_file.is_symlink() or not cred_file.is_file():
+            continue
+        st = cred_file.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 65_536:
+            continue
+        if allow_set is not None and cred_file.name not in allow_set and cred_file.stem not in allow_set:
             continue
         text = cred_file.read_text(encoding="utf-8", errors="ignore")
+        if cred_file.suffix.lower() == ".json":
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                values.extend(_extract_json_secret_values(parsed))
+                continue
         values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
         saw_kv = False
         for line in text.splitlines():
@@ -129,10 +182,15 @@ def resolve_workbench_secrets_dir(workbench_root: Path) -> Path:
     return (manifest.root / manifest.secrets_dir).resolve()
 
 def sensitive_path(path: Path) -> bool:
-    private = {".creds", ".git", ".runtime", "SOUL.md", "mission.token", "continuity.toml", "triggers.toml",
-               "continuity.json", "continuity.id", "aos-target", "evi-target"}
-    return any(p in private or p.startswith(".env") or p.lower().endswith((".cms", ".key", ".pem", ".p12", ".agekey"))
-               for p in path.parts)
+    private = {
+        ".creds", ".git", ".runtime", ".ssh", ".aws", ".kube", ".gnupg",
+        ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa",
+        "SOUL.md", "mission.token", "continuity.toml", "triggers.toml",
+        "continuity.json", "continuity.id", "aos-target", "evi-target",
+        "workstation.toml", "vault.enc", "ui.token",
+    }
+    secret_exts = (".cms", ".key", ".pem", ".p12", ".pfx", ".p8", ".jks", ".kdbx", ".agekey", ".cred")
+    return any(p in private or p.startswith(".env") or p.lower().endswith(secret_exts) for p in path.parts)
 
 def safe_read_target(base_dir: Path, rel_path: str, excluded_dirs: Iterable[Path]) -> Path:
     base_resolved = base_dir.resolve()
@@ -241,9 +299,15 @@ def safe_read_file(
     end = "EOF" if offset == st.st_size else f"truncated; repeat with cursor={token(offset, line, column)}"
     return "\n".join([f"[lines={coverage} version={version} {end}]", *rows])
 
-def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+def build_sanitized_env(
+    scratch_home: Path, *, environ: Mapping[str, str] | None = None, include_network_env: bool = False
+) -> dict[str, str]:
     source = os.environ if environ is None else environ
     clean = {k: source[k] for k in SAFE_ENV_PASSTHROUGH if source.get(k)}
+    if include_network_env:
+        for k in SAFE_NETWORK_ENV_PASSTHROUGH:
+            if source.get(k):
+                clean[k] = source[k]
     for k, v in source.items():
         if k.startswith("LC_") and not any(m in k.upper() for m in SENSITIVE_ENV_TOKENS):
             clean.setdefault(k, v)
@@ -251,6 +315,34 @@ def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None
     clean["PYTHONDONTWRITEBYTECODE"] = "1"
     clean.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     return clean
+
+
+def probe_bwrap_namespaces() -> tuple[bool, str]:
+    """Verify that bubblewrap is installed AND Linux user namespaces work on this host."""
+    binary = shutil.which("bwrap")
+    if not binary:
+        return False, "bwrap not installed"
+    mounts = [
+        arg
+        for path in ("/usr", "/bin", "/lib", "/lib64")
+        if Path(path).exists()
+        for arg in ("--ro-bind", path, path)
+    ]
+    try:
+        proc = subprocess.run(
+            [binary, "--unshare-all", *mounts, "--proc", "/proc", "--dev", "/dev", "--", "/bin/true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"probe error: {type(exc).__name__}"
+    if proc.returncode == 0:
+        return True, "ok"
+    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()[0][:160]
+    return False, detail
 
 def _check_command_excludes_secrets_dirs(cmd: str, forbidden_names: Iterable[str]) -> None:
     names = {n.strip("/") for n in forbidden_names if n.strip("/")} | {".creds"}
@@ -444,3 +536,67 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
             if (work / name).exists():
                 args.extend(["--ro-bind", str(work / name), f"/work/{name}"])
     return [*args, "--", *effective_argv]
+
+
+def broker_bwrap_command(
+    argv: list[str],
+    *,
+    workbench_root: Path,
+    entrypoint: Path,
+    secrets_dir: Path,
+    wb_runtime: Path,
+    scratch_home: Path,
+    env: dict[str, str],
+    allowed_cred_files: Iterable[str] | None = None,
+    extra_ro_paths: Iterable[Path] = (),
+) -> list[str]:
+    """Networked-but-FS-jailed bwrap for brokered skills: no host $HOME, ~/.ssh, or $EVI_HOME."""
+    binary = shutil.which("bwrap")
+    if not binary:
+        raise SandboxViolationError("bwrap unavailable for broker sandbox")
+    wb_root_res = workbench_root.resolve()
+    entry_res = entrypoint.resolve()
+    secrets_res = secrets_dir.resolve()
+    rt_res = wb_runtime.resolve()
+    scratch_res = scratch_home.resolve()
+    args = [
+        binary, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session",
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",  # noqa: S108
+        "--tmpfs", "/scratch", "--dir", "/worker",
+    ]
+    for path in (*_BWRAP_SYSTEM_ROOTS, "/etc/ssl", "/etc/ca-certificates", "/etc/pki",
+                 "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
+        if Path(path).exists():
+            args.extend(["--ro-bind", path, path])
+    # Mount the workbench read-only at its real path so relative script imports work identically,
+    # then overlay the secrets directory with tmpfs and selectively ro-bind only authorized files.
+    args.extend(["--ro-bind", str(wb_root_res), str(wb_root_res)])
+    args.extend(["--bind", str(rt_res), str(rt_res)])
+    args.extend(["--bind", str(scratch_res), str(scratch_res)])
+    if secrets_res.is_dir() and not secrets_res.is_symlink():
+        if allowed_cred_files is None:
+            args.extend(["--ro-bind", str(secrets_res), str(secrets_res)])
+        else:
+            args.extend(["--tmpfs", str(secrets_res)])
+            allow_set = {f.strip() for f in allowed_cred_files if f.strip()}
+            for cand in sorted(secrets_res.iterdir()):
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                if cand.name in allow_set or cand.stem in allow_set:
+                    args.extend(["--ro-bind", str(cand.resolve()), str(cand.resolve())])
+    for extra_p in extra_ro_paths:
+        if extra_p.exists() and not extra_p.is_symlink():
+            res = extra_p.resolve()
+            args.extend(["--ro-bind", str(res), str(res)])
+    # Also bind Python virtualenv/interpreter prefix RO when running inside a venv outside /usr.
+    if argv:
+        runner_res = Path(argv[0]).resolve() if Path(argv[0]).exists() else None
+        if runner_res is not None and not _in_bwrap_system_roots(runner_res):
+            venv_root = runner_res.parent.parent
+            if (venv_root / "pyvenv.cfg").is_file() and venv_root.is_dir():
+                args.extend(["--ro-bind", str(venv_root), str(venv_root)])
+            else:
+                args.extend(["--ro-bind", str(runner_res), str(runner_res)])
+    args.extend(["--chdir", str(entry_res.parent)])
+    env.update(HOME=str(scratch_res), TMPDIR="/scratch", WORKBENCH_RUNTIME=str(rt_res))
+    return [*args, "--", *argv]

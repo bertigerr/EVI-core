@@ -43,8 +43,9 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `turn_done`, `turn_error`, `: ping`) |
 | `GET /api/v1/setup` | — | `200` setup snapshot | Read-only provider/auth readiness and onboarding state |
 | `GET /api/v1/models` | `?refresh=1` (optional) | `200 {active, models, catalog_error, profiles, harnesses}` | Active ROOT LLM config, live provider/LiteLLM model catalog (60s cache), and worker profile/harness roster |
-| `POST /api/v1/models/probe` | `{"provider"?, "base_url"?, "api_key"?}` | `200 {ok, protocol, base_url, models, error?}` | Probe a provider or Custom API gateway (`/models`, or auto-detect when `provider="custom"`) without mutating `kernel.toml` |
-| `POST /api/v1/models/select` | `{"model", "confirm": true, "provider"?, "base_url"?, "api_key"?}` | `202 {event_id, provider, model, base_url, queued}` | Hot-switch the active ROOT model (and optionally provider/base_url/API key stored in `0600` `runtime/*.key`), re-authorize `recipient()`, and cleanly rotate the epoch |
+| `POST /api/v1/models/probe` | `{"provider"?, "base_url"?, "api_key"?}` | `200 {ok, protocol, base_url, models, error?}` | Probe a provider or Custom API gateway (`/models`, or auto-detect when `provider="custom"`) without mutating `kernel.toml` (never sends a stored key to a different `base_url`) |
+| `POST /api/v1/models/select` | `{"model", "confirm": true, "provider"?, "base_url"?, "api_key"?}` | `202 {event_id, provider, model, base_url, queued}` | Hot-switch the active ROOT model (and optionally provider/base_url/API key stored in `0600` `runtime/*.key`, removing orphaned keys), re-authorize `recipient()`, and cleanly rotate the epoch |
+| `POST /api/v1/session/rotate` | `{}` | `200 {rotated: true, token_path}` | Rotate the ephemeral `ui.token` immediately (revokes all previous browser sessions) |
 
 ### Action Cards (Reflection Diffs & Skills)
 
@@ -52,7 +53,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | --- | --- | --- | --- |
 | `GET /api/v1/diffs` | — | `200 {diffs: [...]}` | List pending cold-reflection diffs |
 | `GET /api/v1/diffs/<id>` | — | `200` diff detail | Full unified patch and metadata for one pending diff |
-| `POST /api/v1/diffs/<id>/approve` | `{}` | `200` apply receipt | Base-hash verified atomic diff apply |
+| `POST /api/v1/diffs/<id>/approve` | `{"confirm_soul"?: true}` | `200` apply receipt | Base-hash verified atomic diff apply (`identity/SOUL.md` requires `confirm_soul: true`) |
 | `POST /api/v1/diffs/<id>/reject` | `{}` | `200` reject receipt | Discard pending diff |
 | `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (`broker` flag) and quarantined staged skills |
 | `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, duration_ms, output, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; brokered `.creds/` or offline `bwrap` with scrubbed output) |

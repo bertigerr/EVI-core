@@ -227,6 +227,7 @@ def test_setup_custom_api_gateway_and_model_set_key_ref(
     # 3. Non-interactive `evi model set` supports --api-key-ref + --base-url + --provider
     alt_key = home / "runtime" / "manual.key"
     alt_key.write_text("sk-manual-key", encoding="utf-8")
+    alt_key.chmod(0o600)
     assert (
         cli_main([
             "model", "set", "gpt-5-mini",
@@ -255,6 +256,10 @@ def test_secret_ref_resolution_blocks_raw_literals(
 
     secret_file = tmp_path / "key.txt"
     secret_file.write_text("  from-file-credential \n", encoding="utf-8")
+    secret_file.chmod(0o644)
+    with pytest.raises(ValueError, match="overly permissive"):
+        resolve_secret_ref(f"file://{secret_file}")
+    secret_file.chmod(0o600)
     assert resolve_secret_ref(f"file://{secret_file}") == "from-file-credential"
 
     with pytest.raises(ValueError, match="env://"):

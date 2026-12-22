@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +89,14 @@ def _pilot_log_append_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
 
 
 def _pilot_log_search_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
-    return pilot_log.tool_search(rt.config.home, args)
+    raw = pilot_log.tool_search(rt.config.home, args)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("pilot_log_entries"):
+        rt.db.set_meta(f"recall_egress:{rt.mmu.epoch_id}", "1")
+    return raw
 
 
 def _reflect_diffs_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:

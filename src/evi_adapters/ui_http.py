@@ -28,8 +28,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from evi import __version__, memory
-from evi.config import KernelConfig, WorkbenchManifest, atomic_write_text, resolve_secret_ref
+from evi import __version__, memory, meter
+from evi.config import (
+    KernelConfig,
+    WorkbenchManifest,
+    atomic_write_text,
+    collect_node_secrets,
+    resolve_secret_ref,
+)
 from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
 from evi.daemon import KernelRuntime
 from evi.db import KernelDB
@@ -155,7 +161,9 @@ class UIBackend:
     ) -> None:
         self.rt = rt
         self.home = rt.config.home
+        self._token_lock = threading.Lock()
         self.token = token or secrets.token_urlsafe(32)
+        self.token_path = self.home / "runtime" / "ui.token"
         self.allowed_origins = frozenset(_normalize_origin(o) for o in allowed_origins if o.strip())
         self.model_transport: TransportFn = model_transport or http.stdlib_http_transport
         self.bus = UIEventBus()
@@ -167,6 +175,20 @@ class UIBackend:
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] = {}
         self.refresh_state()
+
+    def verify_token(self, presented: str) -> bool:
+        with self._token_lock:
+            current = self.token
+        return bool(presented) and secrets.compare_digest(presented, current)
+
+    def rotate_session_token(self) -> dict[str, Any]:
+        """Rotate the ephemeral Bearer token in RAM + ui.token (revokes previous browser sessions)."""
+        new_token = secrets.token_urlsafe(32)
+        atomic_write_text(self.token_path, new_token + "\n", mode=0o600)
+        with self._token_lock:
+            self.token = new_token
+        self.rt.register_secret(new_token)
+        return {"rotated": True, "token_path": str(self.token_path)}
 
     def origin_allowed(self, origin: str) -> bool:
         if not origin:
@@ -343,9 +365,12 @@ class UIBackend:
         cfg = self._load_cfg()
         return reflect.show_diff(cfg, diff_id)
 
-    def decide_diff(self, diff_id: str, action: str) -> dict[str, Any]:
+    def decide_diff(self, diff_id: str, action: str, *, confirm_soul: bool = False) -> dict[str, Any]:
         cfg = self._load_cfg()
         if action == "approve":
+            detail = reflect.show_diff(cfg, diff_id)
+            if detail.get("target") == "identity/SOUL.md" and not confirm_soul:
+                raise ValueError("Explicit confirm_soul=true is required to approve identity/SOUL.md edits")
             return reflect.approve_diff(cfg, diff_id)
         if action == "reject":
             return reflect.reject_diff(cfg, diff_id)
@@ -403,7 +428,11 @@ class UIBackend:
         manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
         skill_dir, is_wb_local = resolve_skill_dir(manifest, skill_name)
         entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
-        is_brokered = f"{wb_id}/{skill_name}" in cfg.security.broker_skills
+        skill_ref = f"{wb_id}/{skill_name}"
+        is_brokered = skill_ref in cfg.security.broker_skills
+        policy = cfg.security.policy_for_skill(skill_ref)
+        if policy == "deny":
+            raise SandboxViolationError(f"Skill {skill_ref} is denied by security.skill_policies")
         scrubber = node_scrubber(cfg)
         scratch = self.home / "runtime" / "scratch"
 
@@ -415,10 +444,32 @@ class UIBackend:
         if not self._skill_sem.acquire(blocking=False):
             raise _ConcurrencyLimitError("Too many concurrent skill executions")
         t0 = time.monotonic()
+        op_id: int | None = None
+        run_id: int | None = None
         try:
+            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                run_id = db.start_run(f"ui-skill:{skill_ref}")
+                op_id = db.intent(
+                    run_id,
+                    "ui_skill_run",
+                    json.dumps({"workbench": wb_id, "skill": skill_name, "args": skill_args}, ensure_ascii=False),
+                    f"skill:{skill_ref}",
+                    "ui",
+                )
+                meter.reserve(
+                    db,
+                    op_id,
+                    meter.policy(self.home),
+                    f"skill:{skill_ref}",
+                    local=not is_brokered,
+                    bounded=not is_brokered,
+                )
+                meter.dispatch(db, op_id)
             if is_brokered:
-                refs = (cfg.root.api_key_ref, cfg.telegram.bot_token_ref)
-                base_secrets = [v for r in refs if (v := resolve_secret_ref(r, required=False))]
+                base_secrets = collect_node_secrets(cfg, extra=(self.token,))
+                scoped_creds = cfg.security.creds_for_skill(skill_ref)
+                if scoped_creds is None:
+                    scoped_creds = manifest.creds_for_skill(skill_name)
                 rc, raw_out = run_brokered_skill(
                     workbench=manifest,
                     entrypoint=entrypoint,
@@ -426,6 +477,9 @@ class UIBackend:
                     scratch_home=scratch,
                     base_secrets=base_secrets,
                     timeout_sec=timeout_sec,
+                    broker_sandbox=cfg.security.broker_sandbox,
+                    allowed_cred_files=scoped_creds,
+                    egress_allowlist=manifest.egress_allowlist,
                 )
             else:
                 hidden_secrets = [resolve_workbench_secrets_dir(p) for p in cfg.mounts.values()]
@@ -439,6 +493,25 @@ class UIBackend:
                     hidden_secret_dirs=hidden_secrets,
                     timeout_sec=timeout_sec,
                 )
+            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                if op_id is not None:
+                    if is_brokered and rc != 0:
+                        meter.uncertain(db, op_id)
+                    else:
+                        meter.settle(db, op_id, units=1, unit="skills")
+                        db.outcome(op_id, "failed" if rc != 0 else "confirmed", scrubber.scrub(raw_out))
+                if run_id is not None:
+                    db.finish_run(run_id, "failed" if rc != 0 else "completed", scrubber.scrub(raw_out))
+        except BaseException:
+            if op_id is not None or run_id is not None:
+                with suppress(Exception), KernelDB(
+                    self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub
+                ) as db:
+                    if op_id is not None:
+                        meter.uncertain(db, op_id)
+                    if run_id is not None:
+                        db.finish_run(run_id, "failed", "skill execution error")
+            raise
         finally:
             self._skill_sem.release()
 
@@ -564,10 +637,13 @@ class UIBackend:
         raw_base_url = body.get("base_url", "")
         if not isinstance(raw_base_url, str):
             raise ValueError("base_url must be a string")
+        cfg = self._load_cfg()
         try:
-            base_url = setup_flow._endpoint_url(raw_base_url)
+            base_url = setup_flow._endpoint_url(
+                raw_base_url, allow_insecure_http=cfg.root.allow_insecure_http
+            )
         except setup_flow.SetupError:
-            raise ValueError("Invalid base_url (expected http:// or https:// URL)") from None
+            raise ValueError("Invalid base_url (expected https:// or loopback http:// URL)") from None
         if provider == "custom" and not base_url:
             raise ValueError("base_url is required when provider is 'custom'")
 
@@ -578,8 +654,20 @@ class UIBackend:
         if api_key and (len(api_key) > 4096 or not api_key.isprintable()):
             raise ValueError("Invalid api_key")
         if not api_key:
-            cfg = self._load_cfg()
-            api_key = resolve_secret_ref(cfg.root.api_key_ref, required=False)
+            # Never send a stored API key to a different base_url or provider (prevents credential exfiltration).
+            same_endpoint = (
+                base_url == cfg.root.base_url
+                and (provider == cfg.root.provider or (provider == "custom" and bool(cfg.root.base_url)))
+            )
+            if not same_endpoint:
+                return {
+                    "ok": False,
+                    "error": "api_key_required",
+                    "protocol": provider,
+                    "base_url": base_url,
+                    "models": [],
+                }
+            api_key = resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home)
             if not api_key:
                 return {"ok": False, "error": "unconfigured", "protocol": provider, "base_url": base_url, "models": []}
 
@@ -631,9 +719,11 @@ class UIBackend:
             if not isinstance(body["base_url"], str):
                 raise ValueError("base_url must be a string")
             try:
-                eff_base_url = setup_flow._endpoint_url(body["base_url"])
+                eff_base_url = setup_flow._endpoint_url(
+                    body["base_url"], allow_insecure_http=cfg.root.allow_insecure_http
+                )
             except setup_flow.SetupError:
-                raise ValueError("Invalid base_url (expected http:// or https:// URL)") from None
+                raise ValueError("Invalid base_url (expected https:// or loopback http:// URL)") from None
             switch_payload["base_url"] = eff_base_url
 
         raw_key = body.get("api_key")
@@ -770,7 +860,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         auth = str(self.headers.get("Authorization", "")).strip()
         prefix = "Bearer "
         presented = auth[len(prefix):] if auth.startswith(prefix) else ""
-        if not presented or not secrets.compare_digest(presented, self.server.backend.token):
+        if not self.server.backend.verify_token(presented):
             if not self.server.backend.auth_limiter.allow(client):
                 self._send_json(429, {"error": "rate_limited", "message": "Too many auth failures"}, origin=origin)
                 return False, origin
@@ -918,8 +1008,15 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/models/select":
                 self._send_json(202, backend.enqueue_model_switch(body), origin=origin)
                 return
+            if path == "/api/v1/session/rotate":
+                self._send_json(200, backend.rotate_session_token(), origin=origin)
+                return
             if (m := _DIFF_ACTION_RE.fullmatch(path)) is not None:
-                self._send_json(200, backend.decide_diff(m.group(1), m.group(2)), origin=origin)
+                self._send_json(
+                    200,
+                    backend.decide_diff(m.group(1), m.group(2), confirm_soul=body.get("confirm_soul") is True),
+                    origin=origin,
+                )
                 return
             if (m := _WORKER_ACTION_RE.fullmatch(path)) is not None:
                 action = str(body.get("action") or "").strip().lower()
@@ -1003,6 +1100,7 @@ def serve_ui(
     bound_port = int(server.server_address[1])
     token_path = rt.config.home / "runtime" / "ui.token"
     atomic_write_text(token_path, backend.token + "\n", mode=0o600)
+    rt.register_secret(backend.token)
     prev_sink = rt.event_sink
     rt.event_sink = backend.on_kernel_event
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, name="ui-http", daemon=True)

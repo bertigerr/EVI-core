@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from evi import artifacts, meter
 from evi.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
 from evi.ctl import WorkerSocketBroker
 from evi.db import KernelDB, utc_now_iso
+from evi.egress import EgressAllowlistProxy
 from evi.guard import capture, guarded, stop_group, suspend
 from evi.memory import worker_search
 from evi.model import ChatMessage, LLMRequest, LLMResponse
@@ -95,8 +97,8 @@ class ProcessManager:
             db.conn.commit()
 
     def _check_policy(self, wb: WorkbenchManifest, key: str) -> None:
-        if wb.id != key or wb.egress_allowlist or wb.sandbox == "docker":
-            raise ValueError("Mount id mismatch or unsupported egress/docker policy")
+        if wb.id != key or wb.sandbox == "docker":
+            raise ValueError("Mount id mismatch or unsupported docker policy")
         if wb.sandbox == "local" and key not in self.config.security.trusted_local_workers:
             raise SandboxViolationError("Local worker requires explicit trusted_local_workers permission")
 
@@ -249,6 +251,8 @@ class ProcessManager:
             allowed_skills=self.config.security.broker_skills,
             recall=lambda args: worker_search(self.config, run.wb.id, args, self.scrubber),
             scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
+            broker_sandbox=self.config.security.broker_sandbox,
+            skill_creds=dict(self.config.security.skill_creds),
         )
         run.broker = broker
         try:
@@ -377,55 +381,66 @@ class ProcessManager:
             env["OPENAI_BASE_URL"] = run.profile.base_url
         if run.profile.model:
             env["EVI_WORKER_MODEL"] = run.profile.model
-        argv = (worker_command(argv, run.work_dir, env, socket=sock_path)
-                if run.wb.sandbox == "bwrap" else guarded(argv))
-        proc = subprocess.Popen(
-            argv, cwd=str(run.work_dir), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, start_new_session=True,
-        )
-        run.proc, run.paused = proc, False
-        if run.killed_event.is_set():
-            stop_group(proc)
-        timed_out = threading.Event()
-        def expire() -> None:
-            timed_out.set()
-            stop_group(proc)
-        timer = threading.Timer(rem, expire)
-        timer.daemon = True
-        timer.start()
-        texts, breach, trace_p = [], "", run.task_dir / "trace.jsonl"
-        try:
-            if proc.stdout is not None:
-                with trace_p.open("a", encoding="utf-8") as fh:
-                    os.chmod(trace_p, 0o600)
-                    stream = proc.stdout
-                    total = 0
-                    while raw_ln := stream.readline(262145):
-                        total += len(raw_ln)
-                        if len(raw_ln) > 262144 or total > 4_194_304:
-                            breach = "output_limit"
-                            stop_group(proc)
-                            break
-                        clean_ln = self.scrubber.scrub(t_scrub.scrub(raw_ln.rstrip("\n")))
-                        sid, t_d, c_d, txt = _parse_ndjson_event(clean_ln, sid)
-                        run.units += t_d
-                        if c_d:
-                            run.reported_cost = (run.reported_cost or 0) + meter.micros(c_d)
-                        fh.write(json.dumps({"call": run.attempt, "tokens": t_d, "result": bool(txt)}) + "\n")
-                        if txt:
-                            texts.append(txt)
-                        tot_t, tot_c = self._add_usage(run.pid, t_d, c_d, sid)
-                        if tot_t > run.max_tokens or tot_c > run.profile.max_cost_usd:
-                            breach = "budget_exceeded"
-                            stop_group(proc)
-                            break
-            rc = proc.wait()
-        finally:
-            timer.cancel()
-            run.proc = None
-            if proc.stdout:
-                proc.stdout.close()
-            stop_group(proc)
+        with contextlib.ExitStack() as stack:
+            active_scrub = t_scrub
+            if run.wb.sandbox == "local" and run.wb.egress_allowlist:
+                proxy = stack.enter_context(EgressAllowlistProxy(run.wb.egress_allowlist))
+                env["HTTPS_PROXY"] = proxy.proxy_url
+                env["HTTP_PROXY"] = proxy.proxy_url
+                env["https_proxy"] = proxy.proxy_url
+                env["http_proxy"] = proxy.proxy_url
+                env["NO_PROXY"] = ""
+                env["no_proxy"] = ""
+                active_scrub = SecretScrubber([*self._base_secrets, run.auth_token, proxy.auth_secret])
+            argv = (worker_command(argv, run.work_dir, env, socket=sock_path)
+                    if run.wb.sandbox == "bwrap" else guarded(argv))
+            proc = subprocess.Popen(
+                argv, cwd=str(run.work_dir), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, start_new_session=True,
+            )
+            run.proc, run.paused = proc, False
+            if run.killed_event.is_set():
+                stop_group(proc)
+            timed_out = threading.Event()
+            def expire() -> None:
+                timed_out.set()
+                stop_group(proc)
+            timer = threading.Timer(rem, expire)
+            timer.daemon = True
+            timer.start()
+            texts, breach, trace_p = [], "", run.task_dir / "trace.jsonl"
+            try:
+                if proc.stdout is not None:
+                    with trace_p.open("a", encoding="utf-8") as fh:
+                        os.chmod(trace_p, 0o600)
+                        stream = proc.stdout
+                        total = 0
+                        while raw_ln := stream.readline(262145):
+                            total += len(raw_ln)
+                            if len(raw_ln) > 262144 or total > 4_194_304:
+                                breach = "output_limit"
+                                stop_group(proc)
+                                break
+                            clean_ln = self.scrubber.scrub(active_scrub.scrub(raw_ln.rstrip("\n")))
+                            sid, t_d, c_d, txt = _parse_ndjson_event(clean_ln, sid)
+                            run.units += t_d
+                            if c_d:
+                                run.reported_cost = (run.reported_cost or 0) + meter.micros(c_d)
+                            fh.write(json.dumps({"call": run.attempt, "tokens": t_d, "result": bool(txt)}) + "\n")
+                            if txt:
+                                texts.append(txt)
+                            tot_t, tot_c = self._add_usage(run.pid, t_d, c_d, sid)
+                            if tot_t > run.max_tokens or tot_c > run.profile.max_cost_usd:
+                                breach = "budget_exceeded"
+                                stop_group(proc)
+                                break
+                rc = proc.wait()
+            finally:
+                timer.cancel()
+                run.proc = None
+                if proc.stdout:
+                    proc.stdout.close()
+                stop_group(proc)
         if timed_out.is_set():
             return 124, "\n".join(texts), sid, "deadline_exceeded"
         return rc, "\n".join(texts).strip(), sid, breach

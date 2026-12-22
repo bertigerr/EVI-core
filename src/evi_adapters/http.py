@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import SplitResult, unquote, urlencode, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
-from evi.config import RootConfig, atomic_write_text, resolve_secret_ref
+from evi.config import RootConfig, atomic_write_text, resolve_secret_ref, validate_endpoint_url
 from evi.model import (
     ChatMessage,
     LLMError,
@@ -280,6 +280,8 @@ class HttpLLMClient:
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         request = self._normalize_request(request)
+        if self.config.base_url:
+            validate_endpoint_url(self.config.base_url, allow_insecure_http=self.config.allow_insecure_http)
         if self.config.provider == "chatgpt":
             return _complete_plan(self.config, request, self._transport, self._timeout_sec)
         key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
@@ -302,6 +304,8 @@ class HttpLLMClient:
         if cancel is not None and cancel.is_set():
             raise TurnCancelledError("Turn cancelled by operator")
         request = self._normalize_request(request)
+        if self.config.base_url:
+            validate_endpoint_url(self.config.base_url, allow_insecure_http=self.config.allow_insecure_http)
         if self.config.provider == "chatgpt":
             return _complete_plan_stream(
                 self.config, request, self._transport, self._timeout_sec, on_text=on_text, cancel=cancel

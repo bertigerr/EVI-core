@@ -14,7 +14,6 @@ import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from evi.config import (
     KernelConfig,
@@ -22,10 +21,12 @@ from evi.config import (
     edit_root_settings,
     init_evi_home,
     resolve_secret_ref,
+    validate_endpoint_url,
 )
 from evi.daemon import ContextDenied, HomeRuntimeLock, RuntimeBusyError
 from evi.db import KernelDB
 from evi.model import LLMError
+from evi.secrets import cleanup_orphan_managed_keys
 from evi_adapters import http
 from evi_adapters.bug_report import crash_enabled, inbox_url, set_crash_enabled
 from evi_adapters.onboarding import (
@@ -68,15 +69,11 @@ class SetupError(ValueError):
         self.code = code
 
 
-def _endpoint_url(raw: str) -> str:
-    cleaned = raw.strip().rstrip("/")
-    if not cleaned:
-        return ""
-    parsed = urlsplit(cleaned)
-    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
-            or parsed.password or any(ch.isspace() for ch in cleaned)):
-        raise SetupError("invalid")
-    return cleaned
+def _endpoint_url(raw: str, *, allow_insecure_http: bool = False) -> str:
+    try:
+        return validate_endpoint_url(raw, allow_insecure_http=allow_insecure_http)
+    except ValueError:
+        raise SetupError("invalid") from None
 
 
 def _models_candidates(provider: str, base_url: str) -> list[str]:
@@ -301,6 +298,8 @@ def _op_save(home: Path, payload: dict[str, Any]) -> dict[str, object]:
         if config.read_text(encoding="utf-8") != original:
             raise SetupError("changed")
         atomic_write_text(config, text)
+        new_cfg = KernelConfig.load(home)
+        cleanup_orphan_managed_keys(home, (new_cfg.root.api_key_ref, new_cfg.telegram.bot_token_ref))
     finally:
         lock.release()
     return _op_state(home)

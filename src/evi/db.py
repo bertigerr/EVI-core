@@ -231,13 +231,16 @@ class KernelDB:
         # Status and notification must commit together, even across SIGKILL.
         clean = self.scrub_fn(detail) if self.scrub_fn else detail
         terminal = state in {"DONE", "FAILED"}
+        clear_token = state in {"DONE", "FAILED", "KILLED", "INTERRUPTED"}
         with self.conn:
             row = self.conn.execute(
-                "UPDATE proc_table SET state=?, heartbeat_at=?,blocked_reason=?,result_body=? "
+                "UPDATE proc_table SET state=?, heartbeat_at=?, blocked_reason=?, result_body=?, "
+                "auth_token=CASE WHEN ? THEN '' ELSE auth_token END "
                 "WHERE pid=? AND (state IN ('RUNNING','QUEUED','VERIFYING') OR "
                 "(?='KILLED' AND state IN ('BLOCKED_APPROVAL','BLOCKED_QUESTION'))) "
                 "RETURNING result_path,verifier_cmd,target",
-                (state, utc_now_iso(), None if terminal else clean, clean if terminal else None, pid, state),
+                (state, utc_now_iso(), None if terminal else clean, clean if terminal else None,
+                 int(clear_token), pid, state),
             ).fetchone()
             if row is None:
                 return False

@@ -13,20 +13,23 @@ import socket
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
 from evi.config import WorkbenchManifest
+from evi.egress import EgressAllowlistProxy
 from evi.guard import capture
 from evi.sandbox import (
     MAX_OUTPUT_CHARS,
     SandboxViolationError,
     SecretScrubber,
+    broker_bwrap_command,
     build_sanitized_env,
     copy_workspace,
     ensure_within_directory,
     load_workbench_credentials,
+    probe_bwrap_namespaces,
     resolve_workbench_secrets_dir,
     worker_command,
 )
@@ -84,6 +87,18 @@ def resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
 _resolve_skill_entrypoint = resolve_skill_entrypoint
 
 
+def _extra_tls_ro_paths(env: Mapping[str, str]) -> list[Path]:
+    paths: list[Path] = []
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"):
+        raw = env.get(key, "").strip()
+        if not raw:
+            continue
+        cand = Path(raw).expanduser()
+        if cand.exists() and not cand.is_symlink():
+            paths.append(cand)
+    return paths
+
+
 def run_brokered_skill(
     *,
     workbench: WorkbenchManifest,
@@ -94,25 +109,73 @@ def run_brokered_skill(
     timeout_sec: int = 60,
     cancelled: threading.Event | None = None,
     invoke: Callable[[Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
+    broker_sandbox: str = "auto",
+    allowed_cred_files: Sequence[str] | None = None,
+    egress_allowlist: Sequence[str] = (),
 ) -> tuple[int, str]:
-    """Execute a broker-authorized skill out-of-process with workbench .creds and output scrubbing."""
-    cred_env, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(workbench.root))
-    scrubber = SecretScrubber([*base_secrets, *cred_secrets])
+    """Execute a broker-authorized skill out-of-process with scoped .creds, optional bwrap FS jail, and egress proxy."""
+    secrets_dir = resolve_workbench_secrets_dir(workbench.root)
+    _, all_cred_secrets = load_workbench_credentials(secrets_dir)
+    if allowed_cred_files is not None:
+        cred_env, _ = load_workbench_credentials(secrets_dir, allowed_files=allowed_cred_files)
+    else:
+        cred_env, _ = load_workbench_credentials(secrets_dir)
     wb_runtime = workbench.root / ".runtime"
     if wb_runtime.is_symlink():
         raise SandboxViolationError("invalid workbench runtime")
     for d in (wb_runtime, scratch_home):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    child_env = {**build_sanitized_env(scratch_home), **cred_env, "WORKBENCH_RUNTIME": str(wb_runtime)}
+    child_env = {
+        **build_sanitized_env(scratch_home, include_network_env=True),
+        **cred_env,
+        "WORKBENCH_RUNTIME": str(wb_runtime),
+    }
     runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
     clamped = max(1, min(int(timeout_sec), 120))
     args_list = [str(a) for a in skill_args][:64]
+    cmd_argv = [runner, str(entrypoint), *args_list]
+    extra_secrets: list[str] = [*base_secrets, *all_cred_secrets]
 
-    def execute() -> tuple[int, str]:
-        return capture([runner, str(entrypoint), *args_list], entrypoint.parent, child_env, clamped,
-                       cancelled=cancelled)
+    use_bwrap = False
+    if broker_sandbox == "bwrap":
+        ok, reason = probe_bwrap_namespaces()
+        if not ok:
+            raise SandboxViolationError(f"Broker bwrap sandbox unavailable ({reason}); refusing host fallback.")
+        use_bwrap = True
+    elif broker_sandbox == "auto":
+        use_bwrap, _ = probe_bwrap_namespaces()
+    elif broker_sandbox != "host":
+        raise SandboxViolationError(f"Unsupported broker_sandbox mode: {broker_sandbox!r}")
 
-    rc, combined = invoke(execute) if invoke else execute()
+    with contextlib.ExitStack() as stack:
+        if egress_allowlist:
+            proxy = stack.enter_context(EgressAllowlistProxy(egress_allowlist))
+            extra_secrets.append(proxy.auth_secret)
+            child_env["HTTPS_PROXY"] = proxy.proxy_url
+            child_env["HTTP_PROXY"] = proxy.proxy_url
+            child_env["https_proxy"] = proxy.proxy_url
+            child_env["http_proxy"] = proxy.proxy_url
+            child_env["NO_PROXY"] = ""
+            child_env["no_proxy"] = ""
+        if use_bwrap:
+            cmd_argv = broker_bwrap_command(
+                cmd_argv,
+                workbench_root=workbench.root,
+                entrypoint=entrypoint,
+                secrets_dir=secrets_dir,
+                wb_runtime=wb_runtime,
+                scratch_home=scratch_home,
+                env=child_env,
+                allowed_cred_files=allowed_cred_files,
+                extra_ro_paths=_extra_tls_ro_paths(child_env),
+            )
+        scrubber = SecretScrubber(extra_secrets)
+
+        def execute() -> tuple[int, str]:
+            return capture(cmd_argv, entrypoint.parent, child_env, clamped, cancelled=cancelled)
+
+        rc, combined = invoke(execute) if invoke else execute()
+
     scrubbed = scrubber.scrub(combined)
     if len(scrubbed) > MAX_OUTPUT_CHARS:
         scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"
@@ -179,6 +242,8 @@ class WorkerSocketBroker:
         allowed_skills: tuple[str, ...] = (), recall: Callable[[dict[str, Any]], str] | None = None,
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
         invoke: Callable[[str, str, Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
+        broker_sandbox: str = "auto",
+        skill_creds: Mapping[str, tuple[str, ...]] | None = None,
     ) -> None:
         if not auth_token:
             raise ValueError("WorkerSocketBroker requires a non-empty auth_token")
@@ -190,6 +255,8 @@ class WorkerSocketBroker:
         self.allowed_skills, self.recall = allowed_skills, recall
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
+        self.broker_sandbox = broker_sandbox
+        self.skill_creds = dict(skill_creds) if skill_creds else {}
         self._server_sock: socket.socket | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -297,6 +364,10 @@ class WorkerSocketBroker:
             if inv is not None
             else None
         )
+        ref = f"{self.workbench.id}/{skill_name}"
+        scoped_creds = self.skill_creds.get(ref)
+        if scoped_creds is None:
+            scoped_creds = self.workbench.creds_for_skill(skill_name)
         rc, scrubbed = run_brokered_skill(
             workbench=self.workbench,
             entrypoint=entrypoint,
@@ -306,6 +377,9 @@ class WorkerSocketBroker:
             timeout_sec=self.skill_timeout_sec,
             cancelled=self._stop,
             invoke=invoke_fn,
+            broker_sandbox=self.broker_sandbox,
+            allowed_cred_files=scoped_creds,
+            egress_allowlist=self.workbench.egress_allowlist,
         )
         return {"ok": True, "exit_code": rc, "output": scrubbed}
 

@@ -14,9 +14,9 @@ from typing import TextIO
 from urllib.parse import urlencode, urlsplit
 
 from evi import __version__
-from evi.config import atomic_write_text, resolve_evi_home
+from evi.config import KernelConfig, atomic_write_text, resolve_evi_home
 from evi.sandbox import SecretScrubber
-from evi_adapters.operator import diagnose
+from evi_adapters.operator import diagnose, node_scrubber
 
 ISSUE_URL = "https://github.com/bertigerr/EVI-core/issues/new"
 DEFAULT_INBOX = "https://evi-bug-inbox.bug-inbox.workers.dev/bugs"
@@ -105,7 +105,10 @@ def save_report(home: str | None, description: str, stdout: TextIO, *, logs: boo
     directory = root / "reports"
     info = diagnose(home)
     # Never serialize the full preflight: it includes paths, account and workbench IDs.
-    scrubber = SecretScrubber.from_environment_and_mounts({})
+    try:
+        scrubber = node_scrubber(KernelConfig.load(root))
+    except (OSError, ValueError):
+        scrubber = SecretScrubber.from_environment_and_mounts({})
     description = scrubber.scrub(description.strip())
     draft = f"""## What happened
 {description or '[Describe the problem]'}

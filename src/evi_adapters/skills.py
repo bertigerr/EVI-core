@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import ast
 import difflib
+import hashlib
 import json
 import os
 import re
 import shutil
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,10 @@ from evi_adapters.operator import node_scrubber
 _TASK_PID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _MAX_SKILL_MD_BYTES = 32_000
 _MAX_SCRIPT_BYTES = 64_000
+_BANNED_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
+_BANNED_IMPORTS = frozenset({"ctypes", "_ctypes", "importlib", "pty", "marshal", "pickle", "shelve", "builtins"})
+_NET_IMPORTS = frozenset({"urllib", "http", "socket", "ssl", "imaplib", "smtplib", "ftplib", "poplib", "xmlrpc"})
+_FS_WRITE_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "replace", "rename"})
 
 _DISTILL_SYSTEM_PROMPT = """You are the deterministic skill compiler for EVI.
 Convert a repeated workflow (from scrubbed verbose traces, task traces, or a clear goal) into a compact,
@@ -124,6 +130,46 @@ def _check_no_symlinks_tree(root: Path) -> None:
                 raise SandboxViolationError(f"Symlink rejected inside skill tree: {name}")
 
 
+def audit_script_py(script_py: str) -> dict[str, Any]:
+    """Static AST capability summary for operator review before approving a quarantined skill."""
+    tree = ast.parse(script_py, filename="scripts/run.py")
+    imports: set[str] = set()
+    capabilities: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "open":
+                mode_arg = node.args[1] if len(node.args) >= 2 else next(
+                    (kw.value for kw in node.keywords if kw.arg == "mode"), None
+                )
+                if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str) and any(
+                    ch in mode_arg.value for ch in ("w", "a", "x", "+")
+                ):
+                    capabilities.add("filesystem_write")
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in _FS_WRITE_ATTRS:
+                    capabilities.add("filesystem_write")
+                if node.func.attr in {"getenv", "putenv"}:
+                    capabilities.add("env_access")
+        elif isinstance(node, ast.Attribute) and node.attr == "environ":
+            capabilities.add("env_access")
+    if imports & _NET_IMPORTS:
+        capabilities.add("network")
+    if "subprocess" in imports:
+        capabilities.add("subprocess")
+    if "shutil" in imports:
+        capabilities.add("filesystem_write")
+    return {
+        "imports": sorted(imports),
+        "capabilities": sorted(capabilities),
+        "sha256": hashlib.sha256(script_py.encode("utf-8")).hexdigest(),
+    }
+
+
 def _validate_script_py(script_py: str, scrubber: SecretScrubber) -> str:
     clean = script_py.rstrip() + "\n" if script_py.strip() else ""
     if not clean:
@@ -136,8 +182,24 @@ def _validate_script_py(script_py: str, scrubber: SecretScrubber) -> str:
         tree = ast.parse(clean, filename="scripts/run.py")
     except SyntaxError as exc:
         raise ValueError(f"Compiled scripts/run.py has syntax error: {exc.msg} (line {exc.lineno})") from None
+    stdlib_mods = sys.stdlib_module_names
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in _BANNED_IMPORTS:
+                    raise ValueError(f"Disallowed module import in compiled skill: {top!r}")
+                if top not in stdlib_mods:
+                    raise ValueError(f"Non-stdlib import rejected in compiled skill: {top!r}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            if top in _BANNED_IMPORTS:
+                raise ValueError(f"Disallowed module import in compiled skill: {top!r}")
+            if node.level == 0 and top not in stdlib_mods:
+                raise ValueError(f"Non-stdlib import rejected in compiled skill: {top!r}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BANNED_BUILTINS:
+                raise ValueError(f"Unsafe builtin call rejected in compiled skill: {node.func.id}()")
             if isinstance(node.func, ast.Attribute) and node.func.attr in {"system", "popen"}:
                 raise ValueError(f"Unsafe shell invocation rejected in compiled skill: .{node.func.attr}()")
             for kw in node.keywords:
@@ -374,7 +436,13 @@ def show_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
                     tofile=f"b/{wb_id}/skills/{slug}/{rel}",
                 )
             )
-    return {"ref": f"{wb_id}/{slug}", "files": files_out, "diffs": diffs_out}
+    audit_out: dict[str, Any] = {}
+    if "scripts/run.py" in files_out:
+        try:
+            audit_out = audit_script_py(files_out["scripts/run.py"])
+        except SyntaxError:
+            audit_out = {"error": "syntax_error"}
+    return {"ref": f"{wb_id}/{slug}", "files": files_out, "diffs": diffs_out, "audit": audit_out}
 
 
 def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber | None = None) -> dict[str, Any]:
@@ -436,6 +504,21 @@ def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
                 "output": output,
             }
         )
+    if all_passed and entrypoint.is_file():
+        receipt = {
+            "ref": f"{wb_id}/{slug}",
+            "passed": True,
+            "tested_at": utc_now_iso(),
+            "script_sha256": hashlib.sha256(entrypoint.read_bytes()).hexdigest(),
+            "cases": len(results),
+        }
+        atomic_write_text(
+            staged_dir / "smoke_passed.json",
+            json.dumps(receipt, ensure_ascii=False, indent=2) + "\n",
+            mode=0o600,
+        )
+    else:
+        (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
     return {"ref": f"{wb_id}/{slug}", "passed": all_passed, "cases": results}
 
 
@@ -464,6 +547,25 @@ def approve_staged_skill(
     smoke_text = smoke_path.read_text(encoding="utf-8") if smoke_path.is_file() else ""
     if smoke_text and (active_scrubber.scrub(smoke_text) != smoke_text or REDACTED in smoke_text):
         raise ValueError("Refusing to approve smoke.json containing secrets")
+
+    if broker:
+        receipt_path = staged_dir / "smoke_passed.json"
+        script_sha = hashlib.sha256(script_py.encode("utf-8")).hexdigest()
+        receipt_ok = False
+        if receipt_path.is_file() and not receipt_path.is_symlink():
+            try:
+                rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+                receipt_ok = (
+                    isinstance(rec, dict)
+                    and rec.get("passed") is True
+                    and rec.get("script_sha256") == script_sha
+                )
+            except (OSError, ValueError):
+                receipt_ok = False
+        if not receipt_ok:
+            raise ValueError(
+                f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before approving with --broker"
+            )
 
     dest_dir = _installed_skill_dir(cfg, wb_id, slug)
     if dest_dir.exists():
