@@ -39,7 +39,7 @@ The Python 3.12+ runtime uses only the standard library. SQLite handles storage 
 curl -fsSL https://raw.githubusercontent.com/bertigerr/EVI-core/main/install.sh | sh
 ```
 
-The [installer](install.sh) installs `EVI-core`, `EVI-ui` (Active Space), the single-command `evi-app` launcher, and sets up [uv](https://docs.astral.sh/uv/) + Python 3.12 (and `bubblewrap` when available via `apt-get`). Prefer a specific release or offline single-file bundle? See [install from a wheel](docs/OPERATIONS.md#install-from-a-built-wheel) or run `scripts/build_installer_bundle.py`.
+The [installer](install.sh) installs `EVI-core`, `EVI-ui` (Active Space), `EVI-workstation` (offline `pdf-reader`/`doc-reader` ready in `bwrap`; corporate connectors stay disabled until configured and approved), the single-command `evi-app` launcher, and sets up [uv](https://docs.astral.sh/uv/) + Python 3.12 (and `bubblewrap` when available via `apt-get`). Prefer a specific release or offline single-file bundle? See [install from a wheel](docs/OPERATIONS.md#install-from-a-built-wheel) or run `scripts/build_installer_bundle.py`.
 
 **2. Open a new terminal** and launch EVI:
 

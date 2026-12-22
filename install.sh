@@ -447,6 +447,67 @@ cleanup() {
 }
 trap cleanup INT TERM HUP QUIT EXIT
 
+# On first launch of a standard profile (~/.evi or ~/.evi-work), mount bundled EVI-workstation
+# WITHOUT approving broker skills (offline pdf-reader / doc-reader work immediately in bwrap;
+# personal and work contours get separate workstation directories so .creds/ never mix).
+"$evi_py" - "$resolved_home" "$resolved_profile" \
+    "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}" \
+    "${EVI_WORKSTATION_WORK_DIR:-$HOME/.local/share/evi/workstation-work}" <<'PY' || true
+import os, shutil, sys
+from pathlib import Path
+from evi.config import init_evi_home, mount_workbench, node_profile_home
+
+home = Path(sys.argv[1]).resolve()
+profile = sys.argv[2]
+ws_personal = Path(sys.argv[3]).expanduser().resolve()
+ws_work = Path(sys.argv[4]).expanduser().resolve()
+
+if not (ws_personal / "workbench.toml").is_file():
+    raise SystemExit(0)
+if (home / "kernel.toml").exists():
+    raise SystemExit(0)
+
+std_personal = node_profile_home("personal")
+std_work = node_profile_home("work")
+if home == std_personal:
+    target_ws = ws_personal
+    init_profile = "personal"
+elif home == std_work:
+    target_ws = ws_work
+    init_profile = "work"
+else:
+    raise SystemExit(0)
+
+marker = home / "runtime" / ".workstation-bundled"
+if marker.exists():
+    raise SystemExit(0)
+
+if target_ws != ws_personal and not (target_ws / "workbench.toml").is_file():
+    target_ws.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ws = target_ws.with_name(f"{target_ws.name}.seed.{os.getpid()}")
+    shutil.rmtree(tmp_ws, ignore_errors=True)
+    tmp_ws.mkdir(parents=True, exist_ok=True)
+    for name in ("workbench.toml", "workstation.example.toml", "README.md", "LICENSE"):
+        src = ws_personal / name
+        if src.is_file() and not src.is_symlink():
+            shutil.copy2(src, tmp_ws / name)
+    for sub in ("docs", "skills", "src"):
+        src = ws_personal / sub
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, tmp_ws / sub, symlinks=False)
+    try:
+        tmp_ws.rename(target_ws)
+    except OSError:
+        shutil.rmtree(tmp_ws, ignore_errors=True)
+
+init_evi_home(home, profile=init_profile)
+mount_workbench(home, target_ws)
+marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("1\n")
+PY
+
 # Start EVI-core HTTP+SSE UI API.
 set --
 if [ -n "$profile_flag" ]; then set -- "$@" "$profile_flag"; fi
@@ -574,6 +635,149 @@ install_ui() {
     rm -rf "$ui_old"
 }
 
+copy_workstation_tree() {
+    src_dir=$1
+    dest_dir=$2
+    mkdir -p "$dest_dir"
+    for item in workbench.toml workstation.example.toml README.md LICENSE; do
+        if [ -f "$src_dir/$item" ] && [ ! -L "$src_dir/$item" ]; then
+            cp -p "$src_dir/$item" "$dest_dir/$item"
+        fi
+    done
+    for sub in docs skills src; do
+        if [ -d "$src_dir/$sub" ] && [ ! -L "$src_dir/$sub" ]; then
+            cp -R "$src_dir/$sub" "$dest_dir/$sub"
+        fi
+    done
+}
+
+sync_workstation_dir() {
+    src_dir=$1
+    ws_target=$2
+    mkdir -p "$(dirname "$ws_target")"
+    ws_next="${ws_target}.new.$$"
+    ws_old="${ws_target}.old.$$"
+    rm -rf "$ws_next" "$ws_old"
+    copy_workstation_tree "$src_dir" "$ws_next"
+    # Preserve user-owned workstation.toml, .creds/ (with strict permissions), and custom skills.
+    if [ -d "$ws_target" ] && [ ! -L "$ws_target" ]; then
+        if [ -f "$ws_target/workstation.toml" ] && [ ! -L "$ws_target/workstation.toml" ]; then
+            cp -p "$ws_target/workstation.toml" "$ws_next/workstation.toml"
+        fi
+        if [ -d "$ws_target/.creds" ] && [ ! -L "$ws_target/.creds" ]; then
+            cp -Rp "$ws_target/.creds" "$ws_next/.creds"
+        fi
+        if [ -d "$ws_target/skills" ] && [ ! -L "$ws_target/skills" ]; then
+            for custom_skill in "$ws_target/skills"/*; do
+                [ -e "$custom_skill" ] || continue
+                base_skill=$(basename "$custom_skill")
+                if [ ! -e "$ws_next/skills/$base_skill" ]; then
+                    cp -Rp "$custom_skill" "$ws_next/skills/$base_skill"
+                fi
+            done
+        fi
+        mv "$ws_target" "$ws_old"
+    fi
+    mv "$ws_next" "$ws_target"
+    rm -rf "$ws_old"
+}
+
+install_workstation() {
+    if [ "${EVI_SKIP_WORKSTATION:-0}" = "1" ]; then
+        return 0
+    fi
+    tmp_dir=$1
+    ws_target="${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}"
+    ws_work_target="${EVI_WORKSTATION_WORK_DIR:-$HOME/.local/share/evi/workstation-work}"
+    ws_archive="${EVI_WORKSTATION_ARCHIVE:-}"
+    ws_url="${EVI_WORKSTATION_URL:-https://github.com/bertigerr/EVI-workstation/archive/refs/heads/main.tar.gz}"
+
+    if [ -z "$ws_archive" ]; then
+        ws_archive="$tmp_dir/evi-workstation.tar.gz"
+        echo 'Downloading EVI-workstation...'
+        if ! download_file "$ws_url" "$ws_archive"; then
+            printf 'Warning: could not download EVI-workstation (%s). Continuing without bundled workstation.\n' "$ws_url" >&2
+            return 0
+        fi
+    fi
+
+    ws_stage="$tmp_dir/ws-stage"
+    mkdir -p "$ws_stage"
+    tar -xzf "$ws_archive" -C "$ws_stage"
+    src_dir="$ws_stage"
+    if [ ! -f "$src_dir/workbench.toml" ]; then
+        for d in "$ws_stage"/*; do
+            if [ -d "$d" ] && [ -f "$d/workbench.toml" ]; then
+                src_dir="$d"
+                break
+            fi
+        done
+    fi
+    if [ ! -f "$src_dir/workbench.toml" ]; then
+        printf 'Error: EVI-workstation archive did not contain workbench.toml\n' >&2
+        exit 1
+    fi
+
+    sync_workstation_dir "$src_dir" "$ws_target"
+    # If an isolated work contour workstation copy already exists, refresh its code too.
+    if [ -d "$ws_work_target" ] && [ ! -L "$ws_work_target" ] && [ -f "$ws_work_target/workbench.toml" ]; then
+        sync_workstation_dir "$src_dir" "$ws_work_target"
+    fi
+}
+
+mount_existing_nodes_workstation() {
+    if [ "${EVI_SKIP_WORKSTATION:-0}" = "1" ]; then
+        return 0
+    fi
+    evi_py="$HOME/.local/share/evi/tools/evi-core/bin/python"
+    ws_personal="${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}"
+    ws_work="${EVI_WORKSTATION_WORK_DIR:-$HOME/.local/share/evi/workstation-work}"
+    [ -x "$evi_py" ] && [ -f "$ws_personal/workbench.toml" ] || return 0
+
+    "$evi_py" - "$ws_personal" "$ws_work" <<'PY' || true
+import os, shutil, sys
+from pathlib import Path
+from evi.config import KernelConfig, mount_workbench, node_profile_home
+
+ws_personal = Path(sys.argv[1]).expanduser().resolve()
+ws_work = Path(sys.argv[2]).expanduser().resolve()
+
+for profile, target_ws in (("personal", ws_personal), ("work", ws_work)):
+    home = node_profile_home(profile)
+    cfg_path = home / "kernel.toml"
+    marker = home / "runtime" / ".workstation-bundled"
+    if not cfg_path.is_file() or marker.exists():
+        continue
+    try:
+        cfg = KernelConfig.load(home)
+    except Exception:
+        continue
+    if "workstation" not in cfg.mounts:
+        if target_ws != ws_personal and not (target_ws / "workbench.toml").is_file():
+            target_ws.parent.mkdir(parents=True, exist_ok=True)
+            tmp_ws = target_ws.with_name(f"{target_ws.name}.seed.{os.getpid()}")
+            shutil.rmtree(tmp_ws, ignore_errors=True)
+            tmp_ws.mkdir(parents=True, exist_ok=True)
+            for name in ("workbench.toml", "workstation.example.toml", "README.md", "LICENSE"):
+                src = ws_personal / name
+                if src.is_file() and not src.is_symlink():
+                    shutil.copy2(src, tmp_ws / name)
+            for sub in ("docs", "skills", "src"):
+                src = ws_personal / sub
+                if src.is_dir() and not src.is_symlink():
+                    shutil.copytree(src, tmp_ws / sub, symlinks=False)
+            try:
+                tmp_ws.rename(target_ws)
+            except OSError:
+                shutil.rmtree(tmp_ws, ignore_errors=True)
+        mount_workbench(home, target_ws)
+    marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("1\n")
+PY
+}
+
 install_evi() {
     if [ "$(uname -s)" != Linux ]; then
         echo 'EVI currently supports Linux and Windows via WSL2.' >&2
@@ -613,6 +817,8 @@ install_evi() {
 
     bin=$("$uv_cmd" tool dir --bin)
     install_ui "$tmp_dir"
+    install_workstation "$tmp_dir"
+    mount_existing_nodes_workstation
     if [ -f "${EVI_UI_DIR:-$HOME/.local/share/evi/ui}/serve.py" ]; then
         write_evi_app_launcher "$bin/evi-app"
     fi
@@ -624,6 +830,10 @@ install_evi() {
     esac
 
     printf '\nInstalled %s!\n' "$ver"
+    if [ -f "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}/workbench.toml" ]; then
+        printf 'Bundled workstation: %s (pdf-reader & doc-reader ready; connectors need config + broker approval)\n' \
+            "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}"
+    fi
     if [ -x "$bin/evi-app" ]; then
         printf 'Start/restart Web UI now:  "%s/evi-app"\n' "$bin"
         printf 'Commands:  evi-app  |  evi-app stop  |  evi-app status  |  evi (terminal)\n'

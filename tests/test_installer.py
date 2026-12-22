@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import http.client
+import json
 import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -42,10 +45,12 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
     ui_dir = ROOT.parent / "EVI-ui"
     if not (ui_dir / "serve.py").is_file():
         pytest.skip("Sibling EVI-ui checkout not present")
+    ws_candidate = ROOT.parent / "EVI-workstation"
+    ws_dir: Path | None = ws_candidate if (ws_candidate / "workbench.toml").is_file() else None
 
     # Use /var/tmp so bwrap tests or long temp paths never conflict, and isolate HOME completely.
     bundle = tmp_path / "evi-installer.sh"
-    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, out_path=bundle)
+    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
     assert bundle.is_file()
     # Verify syntax on the generated bundle itself.
     sh = _sh_bin()
@@ -86,6 +91,15 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
     assert (ui_installed / "serve.py").is_file()
     assert (ui_installed / "index.html").is_file()
     assert not (ui_installed / ".git").exists()
+    ws_installed = fake_home / ".local" / "share" / "evi" / "workstation"
+    if ws_dir is not None:
+        assert (ws_installed / "workbench.toml").is_file()
+        assert (ws_installed / "skills" / "pdf-reader" / "scripts" / "run.py").is_file()
+        assert (ws_installed / "skills" / "doc-reader" / "scripts" / "run.py").is_file()
+        assert not (ws_installed / ".git").exists()
+        assert not (ws_installed / ".creds").exists()
+        assert not (ws_installed / "workstation.toml").exists()
+        assert not (ws_installed / "tests").exists()
 
     # Launch both core API and Active Space UI via single command `evi-app`.
     api_port = _free_port()
@@ -136,6 +150,20 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
             time.sleep(0.15)
         assert ui_ok, "EVI-ui Active Space did not respond on loopback"
         assert api_ok, "EVI-core UI API did not respond on loopback"
+        if ws_dir is not None:
+            # Auto-mounted on first launch with zero auto-approved brokers.
+            cfg_data = tomllib.loads((evi_home / "kernel.toml").read_text(encoding="utf-8"))
+            assert Path(cfg_data["mounts"]["workstation"]).resolve() == ws_installed.resolve()
+            assert cfg_data.get("security", {}).get("broker_skills", []) == []
+            tok = (evi_home / "runtime" / "ui.token").read_text(encoding="utf-8").strip()
+            conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=3.0)
+            conn.request("GET", "/api/v1/workbenches", headers={"Authorization": f"Bearer {tok}"})
+            wb_resp = conn.getresponse()
+            wb_payload = json.loads(wb_resp.read().decode("utf-8"))
+            conn.close()
+            assert wb_resp.status == 200
+            wb_ids = [w["id"] for w in wb_payload["workbenches"]]
+            assert "workstation" in wb_ids
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -177,9 +205,11 @@ def test_evi_app_handles_sighup_relaunch_stop_and_paused_session(tmp_path: Path)
     ui_dir = ROOT.parent / "EVI-ui"
     if not (ui_dir / "serve.py").is_file():
         pytest.skip("Sibling EVI-ui checkout not present")
+    ws_candidate = ROOT.parent / "EVI-workstation"
+    ws_dir: Path | None = ws_candidate if (ws_candidate / "workbench.toml").is_file() else None
 
     bundle = tmp_path / "evi-installer.sh"
-    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, out_path=bundle)
+    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
@@ -305,3 +335,119 @@ def test_evi_app_handles_sighup_relaunch_stop_and_paused_session(tmp_path: Path)
         if p4 is not None and p4.poll() is None:
             p4.send_signal(signal.SIGTERM)
             p4.wait(timeout=10)
+
+
+def test_workstation_upgrade_preserves_creds_isolates_work_and_respects_unmount(tmp_path: Path) -> None:
+    """Verify bundled workstation upgrade keeps .creds/workstation.toml, isolates --work, and respects unmount."""
+    if sys.platform != "linux":
+        pytest.skip("Linux/WSL2 installer test")
+    uv = shutil.which("uv")
+    if not uv:
+        pytest.skip("uv not installed")
+    ui_dir = ROOT.parent / "EVI-ui"
+    ws_dir = ROOT.parent / "EVI-workstation"
+    if not (ui_dir / "serve.py").is_file() or not (ws_dir / "workbench.toml").is_file():
+        pytest.skip("Sibling EVI-ui and EVI-workstation checkouts required")
+
+    bundle = tmp_path / "evi-installer.sh"
+    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    uv_cache = subprocess.check_output([uv, "cache", "dir"], text=True).strip()
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(fake_home),
+        "LANG": "C.UTF-8",
+        "EVI_NO_SUDO": "1",
+        "EVI_NO_UPDATE_CHECK": "1",
+        "UV_CACHE_DIR": uv_cache,
+        "UV_OFFLINE": "1",
+        "UV_TOOL_BIN_DIR": str(fake_home / ".local" / "bin"),
+        "XDG_BIN_HOME": str(fake_home / ".local" / "bin"),
+    }
+    sh = _sh_bin()
+    res = subprocess.run([sh, str(bundle), "--no-sudo"], env=env, capture_output=True, text=True, timeout=90)
+    assert res.returncode == 0, res.stderr
+
+    ws_personal = fake_home / ".local" / "share" / "evi" / "workstation"
+    ws_work = fake_home / ".local" / "share" / "evi" / "workstation-work"
+    evi_bin = fake_home / ".local" / "bin" / "evi"
+    evi_app = fake_home / ".local" / "bin" / "evi-app"
+
+    # Offline document skills pass `evi workbench check` directly on the installed workstation.
+    chk = subprocess.run(
+        [str(evi_bin), "workbench", "check", str(ws_personal)],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert chk.returncode == 0, chk.stdout + chk.stderr
+    assert "doc-reader" in chk.stdout and "pdf-reader" in chk.stdout
+
+    # Seed personal user-owned config + credentials with strict permissions + a custom skill.
+    ws_toml = ws_personal / "workstation.toml"
+    ws_toml.write_text("[defaults]\ntimeout_sec = 20\n", encoding="utf-8")
+    ws_toml.chmod(0o600)
+    creds_dir = ws_personal / ".creds"
+    creds_dir.mkdir(mode=0o700)
+    creds_dir.chmod(0o700)
+    cred_file = creds_dir / "personal_jira.json"
+    cred_file.write_text('{"type": "bearer", "token": "synthetic-personal-placeholder"}\n', encoding="utf-8")
+    cred_file.chmod(0o600)
+    custom_skill = ws_personal / "skills" / "custom-user-skill"
+    custom_skill.mkdir(parents=True)
+    (custom_skill / "SKILL.md").write_text("# Custom\n", encoding="utf-8")
+
+    # Pre-create an existing personal node without `workstation` (simulates upgrading from a pre-workstation install).
+    init_res = subprocess.run([str(evi_bin), "init"], env=env, capture_output=True, text=True, timeout=20)
+    assert init_res.returncode == 0, init_res.stdout + init_res.stderr
+    pre_cfg = tomllib.loads((fake_home / ".evi" / "kernel.toml").read_text(encoding="utf-8"))
+    assert "workstation" not in pre_cfg.get("mounts", {})
+
+    # 1. Re-running installer MUST preserve workstation.toml, .creds/* (and modes), custom skills,
+    #    and auto-mount bundled workstation onto the existing node WITHOUT approving any brokers.
+    res2 = subprocess.run([sh, str(bundle), "--no-sudo"], env=env, capture_output=True, text=True, timeout=90)
+    assert res2.returncode == 0, res2.stderr
+    post_cfg = tomllib.loads((fake_home / ".evi" / "kernel.toml").read_text(encoding="utf-8"))
+    assert Path(post_cfg["mounts"]["workstation"]).resolve() == ws_personal.resolve()
+    assert post_cfg.get("security", {}).get("broker_skills", []) == []
+    assert ws_toml.read_text(encoding="utf-8") == "[defaults]\ntimeout_sec = 20\n"
+    assert stat.S_IMODE(ws_toml.stat().st_mode) == 0o600
+    assert cred_file.read_text(encoding="utf-8") == '{"type": "bearer", "token": "synthetic-personal-placeholder"}\n'
+    assert stat.S_IMODE(creds_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cred_file.stat().st_mode) == 0o600
+    assert (custom_skill / "SKILL.md").is_file()
+
+    # 2. Launching --work creates an isolated workstation-work copy WITHOUT personal .creds/ or workstation.toml.
+    api_port = _free_port()
+    ui_port = _free_port()
+    pw = subprocess.Popen(
+        [str(evi_app), "--work", "--no-open", "--api-port", str(api_port), "--ui-port", str(ui_port)],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        _wait_for_ports(api_port, ui_port, pw)
+        work_cfg = tomllib.loads((fake_home / ".evi-work" / "kernel.toml").read_text(encoding="utf-8"))
+        assert Path(work_cfg["mounts"]["workstation"]).resolve() == ws_work.resolve()
+        assert work_cfg.get("security", {}).get("broker_skills", []) == []
+        assert not (ws_work / ".creds").exists()
+        assert not (ws_work / "workstation.toml").exists()
+    finally:
+        pw.send_signal(signal.SIGTERM)
+        try:
+            pw.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pw.kill()
+            pw.wait(timeout=5)
+
+    # 3. If user manually unmounts workstation from ~/.evi-work/kernel.toml, installer update must NOT re-mount it.
+    work_toml_path = fake_home / ".evi-work" / "kernel.toml"
+    stripped = "\n".join(
+        ln
+        for ln in work_toml_path.read_text(encoding="utf-8").splitlines()
+        if not ln.lstrip().startswith('"workstation"')
+    ) + "\n"
+    work_toml_path.write_text(stripped, encoding="utf-8")
+    res3 = subprocess.run([sh, str(bundle), "--no-sudo"], env=env, capture_output=True, text=True, timeout=90)
+    assert res3.returncode == 0, res3.stderr
+    work_cfg_after = tomllib.loads(work_toml_path.read_text(encoding="utf-8"))
+    assert "workstation" not in work_cfg_after.get("mounts", {})
