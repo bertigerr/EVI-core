@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build a self-contained, single-file ASCII POSIX installer bundle (`evi-installer.sh`).
 
-Packages the verified `evi_core` wheel, clean `EVI-ui` static client, `install.sh`,
-and SHA-256 checksums into one portable `.sh` script that installs EVI in one command
-on Linux / WSL2 without requiring GitHub access to private repositories.
+Packages the verified `evi_core` wheel, clean `EVI-ui` static client, clean
+`EVI-workstation` workbench cartridge (offline document skills + corporate connectors),
+`install.sh`, and SHA-256 checksums into one portable `.sh` script that installs EVI
+in one command on Linux / WSL2 without requiring GitHub access to private repositories.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_UI_DIR = ROOT.parent / "EVI-ui"
+DEFAULT_WORKSTATION_DIR = ROOT.parent / "EVI-workstation"
 
 _UI_INCLUDE_EXTENSIONS = frozenset({
     ".html",
@@ -37,6 +39,9 @@ _UI_INCLUDE_EXTENSIONS = frozenset({
 })
 _UI_INCLUDE_NAMES = frozenset({"LICENSE", "README.md", "serve.py", "manifest.webmanifest"})
 _UI_EXCLUDE_DIRS = frozenset({".git", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules", ".venv"})
+_WS_TOP_FILES = frozenset({"workbench.toml", "workstation.example.toml", "README.md", "LICENSE"})
+_WS_INCLUDE_ROOTS = frozenset({"skills", "src", "docs"})
+_WS_INCLUDE_EXTENSIONS = frozenset({".py", ".toml", ".md", ".json"})
 
 _STUB_TEMPLATE = """#!/bin/sh
 # Self-contained EVI MVP installer (version {version}) for Linux / WSL2.
@@ -52,10 +57,11 @@ for arg in "$@"; do
     case "$arg" in
         --no-sudo) export EVI_NO_SUDO=1 ;;
         --skip-ui) export EVI_SKIP_UI=1 ;;
+        --skip-workstation) export EVI_SKIP_WORKSTATION=1 ;;
         -h|--help)
             cat <<'USAGE'
 EVI {version} self-contained installer for Linux / WSL2.
-Usage: sh evi-installer.sh [--no-sudo] [--skip-ui]
+Usage: sh evi-installer.sh [--no-sudo] [--skip-ui] [--skip-workstation]
 USAGE
             exit 0 ;;
     esac
@@ -73,6 +79,9 @@ fi
 
 export EVI_CORE_WHEEL="$bundle_tmp/{wheel_name}"
 export EVI_UI_ARCHIVE="$bundle_tmp/evi-ui.tar.gz"
+if [ -f "$bundle_tmp/evi-workstation.tar.gz" ]; then
+    export EVI_WORKSTATION_ARCHIVE="$bundle_tmp/evi-workstation.tar.gz"
+fi
 sh "$bundle_tmp/install.sh"
 exit 0
 __EVI_PAYLOAD_BELOW__
@@ -114,6 +123,51 @@ def _pack_ui_archive(ui_dir: Path) -> bytes:
     return buf.getvalue()
 
 
+def _pack_workstation_archive(ws_dir: Path) -> bytes:
+    """Create a deterministic, clean-room tar.gz of EVI-workstation runtime files.
+
+    Never packs user secrets (.creds/), local workstation.toml, tests, or git metadata.
+    """
+    if not (ws_dir / "workbench.toml").is_file() or not (ws_dir / "skills").is_dir():
+        raise FileNotFoundError(
+            f"Expected EVI-workstation checkout containing workbench.toml and skills/ at {ws_dir}"
+        )
+
+    files: list[Path] = []
+    for path in sorted(ws_dir.rglob("*")):
+        rel = path.relative_to(ws_dir)
+        if any(part in _UI_EXCLUDE_DIRS or part.startswith(".") for part in rel.parts):
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        if len(rel.parts) == 1:
+            if path.name in _WS_TOP_FILES:
+                files.append(path)
+        elif rel.parts[0] in _WS_INCLUDE_ROOTS and path.suffix.lower() in _WS_INCLUDE_EXTENSIONS:
+            files.append(path)
+
+    buf = io.BytesIO()
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf,
+    ):
+        for file_path in files:
+            rel_name = file_path.relative_to(ws_dir).as_posix()
+            data = file_path.read_bytes()
+            info = tarfile.TarInfo(name=rel_name)
+            info.size = len(data)
+            info.mtime = 0
+            is_skill_entry = (
+                len(file_path.relative_to(ws_dir).parts) == 4
+                and file_path.relative_to(ws_dir).parts[0] == "skills"
+                and file_path.relative_to(ws_dir).parts[2] == "scripts"
+                and file_path.name == "run.py"
+            )
+            info.mode = 0o755 if is_skill_entry else 0o644
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def _build_wheel(core_dir: Path, dest_dir: Path) -> Path:
     uv = shutil.which("uv")
     if not uv:
@@ -133,6 +187,7 @@ def build_bundle(
     *,
     core_dir: Path = ROOT,
     ui_dir: Path = DEFAULT_UI_DIR,
+    workstation_dir: Path | None = DEFAULT_WORKSTATION_DIR,
     out_path: Path,
     wheel_path: Path | None = None,
 ) -> Path:
@@ -140,6 +195,7 @@ def build_bundle(
     version = str(pyproject["project"]["version"])
     install_sh = (core_dir / "install.sh").read_bytes()
     ui_tar = _pack_ui_archive(ui_dir)
+    ws_tar = _pack_workstation_archive(workstation_dir) if workstation_dir is not None else None
 
     with tempfile.TemporaryDirectory() as tmp:
         wheel = wheel_path if wheel_path is not None else _build_wheel(core_dir, Path(tmp))
@@ -148,19 +204,26 @@ def build_bundle(
         wheel_bytes = wheel.read_bytes()
         wheel_name = wheel.name
 
-    checksums = "\n".join([
+    checksum_lines = [
         f"{_sha256_bytes(wheel_bytes)}  {wheel_name}",
         f"{_sha256_bytes(ui_tar)}  evi-ui.tar.gz",
-        f"{_sha256_bytes(install_sh)}  install.sh",
-    ]) + "\n"
+    ]
+    if ws_tar is not None:
+        checksum_lines.append(f"{_sha256_bytes(ws_tar)}  evi-workstation.tar.gz")
+    checksum_lines.append(f"{_sha256_bytes(install_sh)}  install.sh")
+    checksums = "\n".join(checksum_lines) + "\n"
 
     payload_buf = io.BytesIO()
     members: list[tuple[str, bytes, int]] = [
         (wheel_name, wheel_bytes, 0o644),
         ("evi-ui.tar.gz", ui_tar, 0o644),
+    ]
+    if ws_tar is not None:
+        members.append(("evi-workstation.tar.gz", ws_tar, 0o644))
+    members.extend([
         ("install.sh", install_sh, 0o755),
         ("SHA256SUMS", checksums.encode("utf-8"), 0o644),
-    ]
+    ])
     with (
         gzip.GzipFile(filename="", mode="wb", fileobj=payload_buf, mtime=0) as gz,
         tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf,
@@ -184,6 +247,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build self-contained single-file evi-installer.sh")
     parser.add_argument("--core-dir", type=Path, default=ROOT, help="Path to EVI-core repository")
     parser.add_argument("--ui-dir", type=Path, default=DEFAULT_UI_DIR, help="Path to EVI-ui repository")
+    parser.add_argument(
+        "--workstation-dir",
+        type=Path,
+        default=DEFAULT_WORKSTATION_DIR,
+        help="Path to EVI-workstation repository",
+    )
+    parser.add_argument(
+        "--skip-workstation",
+        action="store_true",
+        help="Build bundle without EVI-workstation",
+    )
     parser.add_argument("--wheel", type=Path, default=None, help="Pre-built evi_core wheel (skips uv build)")
     parser.add_argument(
         "--out",
@@ -192,9 +266,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Output path for self-extracting installer script",
     )
     args = parser.parse_args(argv)
+    ws_dir = None if args.skip_workstation else args.workstation_dir.resolve()
     target = build_bundle(
         core_dir=args.core_dir.resolve(),
         ui_dir=args.ui_dir.resolve(),
+        workstation_dir=ws_dir,
         out_path=args.out.resolve(),
         wheel_path=args.wheel.resolve() if args.wheel else None,
     )
