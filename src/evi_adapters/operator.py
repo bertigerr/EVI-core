@@ -236,7 +236,10 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
                     raise ValueError("Telegram owner changed. Use a separate home.")
                 resolve_secret_ref(telegram.bot_token_ref)
             tick = stack.enter_context(console(rt)) if console else None
-            previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            previous_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+            previous_hup = (
+                signal.signal(signal.SIGHUP, lambda *_: stop.set()) if hasattr(signal, "SIGHUP") else None
+            )
             _LOG.info(
                 "EVI service started version=%s epoch=%d telegram=%s verbose=%s",
                 __version__,
@@ -273,7 +276,9 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
                 return 0
             finally:
                 _LOG.info("EVI service stopped")
-                signal.signal(signal.SIGTERM, previous)
+                signal.signal(signal.SIGTERM, previous_term)
+                if previous_hup is not None and hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, previous_hup)
     finally:
         close_service_log_handlers()
     return 0

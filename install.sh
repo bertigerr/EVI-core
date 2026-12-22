@@ -49,6 +49,7 @@ write_evi_app_launcher() {
 # Single-command launcher for EVI: starts `evi up --ui` + EVI-ui Active Space and opens the browser.
 set -eu
 
+action="start"
 profile_flag=""
 home_dir=""
 api_port=""
@@ -59,6 +60,10 @@ verbose_flag=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        start|stop|restart|status) action=$1; shift ;;
+        --stop) action="stop"; shift ;;
+        --restart) action="restart"; shift ;;
+        --status) action="status"; shift ;;
         --personal) profile_flag="--personal"; shift ;;
         --work) profile_flag="--work"; shift ;;
         --home)
@@ -74,10 +79,13 @@ while [ $# -gt 0 ]; do
         --verbose) verbose_flag="--verbose"; shift ;;
         -h|--help)
             cat <<'EOF'
-Usage: evi-app [--personal | --work | --home DIR] [--api-port PORT] [--ui-port PORT] [--no-open] [--verbose]
+Usage: evi-app [start|stop|restart|status] [--personal | --work | --home DIR]
+               [--api-port PORT] [--ui-port PORT] [--no-open] [--verbose]
 
 Starts the local EVI core daemon (`evi up --ui`) and the Active Space web UI together,
-opens the browser automatically (including Windows browser from WSL2), and stops both on Ctrl+C.
+opens the browser automatically (including Windows browser from WSL2), and stops both
+cleanly on Ctrl+C or terminal close (SIGHUP). Re-running `evi-app` safely replaces any
+previous background EVI service or paused (Ctrl+Z) session for the same profile.
 EOF
             exit 0 ;;
         *)
@@ -105,12 +113,12 @@ if [ -z "$evi_py" ] || [ ! -x "$evi_py" ]; then
     echo "Error: Python 3.12+ runtime not found." >&2
     exit 1
 fi
-if [ ! -f "$ui_dir/serve.py" ]; then
+if [ "$action" != "stop" ] && [ "$action" != "status" ] && [ ! -f "$ui_dir/serve.py" ]; then
     echo "Error: EVI-ui not found in $ui_dir. Re-run the installer without EVI_SKIP_UI=1." >&2
     exit 1
 fi
 
-# Resolve default profile ports when not explicitly overridden.
+# Resolve target profile, EVI_HOME, and default loopback ports.
 resolved_profile="personal"
 if [ "$profile_flag" = "--work" ]; then
     resolved_profile="work"
@@ -123,16 +131,321 @@ fi
 if [ -z "$ui_port" ]; then
     if [ "$resolved_profile" = "work" ]; then ui_port=8788; else ui_port=8787; fi
 fi
+resolved_home=$("$evi_py" -c '
+import os, sys
+from pathlib import Path
+from evi.config import get_default_node, node_profile_home, resolve_evi_home
+home_arg, prof_flag = sys.argv[1], sys.argv[2]
+if home_arg:
+    print(Path(home_arg).expanduser().resolve())
+elif prof_flag == "--work":
+    print(node_profile_home("work"))
+elif prof_flag == "--personal":
+    print(node_profile_home("personal"))
+elif os.environ.get("EVI_HOME", "").strip():
+    print(resolve_evi_home(None))
+else:
+    print(node_profile_home(get_default_node()))
+' "$home_dir" "$profile_flag")
+
+# Manage lifecycle of previous EVI processes belonging strictly to resolved_home / target ports.
+manage_existing() {
+    mode=$1
+    "$evi_py" - "$mode" "$resolved_home" "$api_port" "$ui_port" "$$" <<'PY'
+import fcntl, json, os, signal, socket, sys, time
+from pathlib import Path
+
+mode = sys.argv[1]
+home = Path(sys.argv[2])
+api_port = int(sys.argv[3])
+ui_port = int(sys.argv[4])
+self_pid = int(sys.argv[5])
+runtime = home / "runtime"
+my_uid = os.getuid()
+ignore_pids = {self_pid, os.getpid(), os.getppid()}
+
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), 0.15):
+            return True
+    except OSError:
+        return False
+
+def _proc_info(pid: int) -> tuple[str, list[str]] | None:
+    if pid <= 1 or pid in ignore_pids:
+        return None
+    pdir = Path(f"/proc/{pid}")
+    try:
+        if pdir.stat().st_uid != my_uid:
+            return None
+        stat_text = (pdir / "stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_text.rfind(")")
+        state = stat_text[rparen + 2 : rparen + 3] if rparen != -1 else "?"
+        if state == "Z":
+            return None
+        raw_cmd = (pdir / "cmdline").read_bytes()
+        parts = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+        return state, parts
+    except OSError:
+        return None
+
+def _is_evi_cmd(parts: list[str]) -> bool:
+    joined = " ".join(parts)
+    if "evi-app" in joined or "evi_adapters" in joined:
+        return True
+    if parts and "evi-core" in parts[0]:
+        return True
+    if any(Path(p).name in {"evi", "evi-app"} for p in parts[:2]):
+        return True
+    if "serve.py" in joined and ("evi" in joined or "EVI-ui" in joined):
+        return True
+    return False
+
+def _read_lock_owner() -> tuple[bool, int | None, str]:
+    lock_path = runtime / "kernel.lock"
+    if not lock_path.is_file() or lock_path.is_symlink():
+        return False, None, ""
+    held = False
+    try:
+        with lock_path.open("r", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held = True
+    except OSError:
+        return False, None, ""
+    if not held:
+        return False, None, ""
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid") or 0) or None
+        owner = str(data.get("owner") or "")
+        return True, pid, owner
+    except Exception:
+        return True, None, ""
+
+def _read_json_pids(path: Path) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    if not path.is_file() or path.is_symlink():
+        return out
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    if isinstance(data, dict):
+        for key in ("pid", "ui_pid", "core_pid", "launcher_pid"):
+            val = data.get(key)
+            if isinstance(val, int) and val > 1:
+                out.append((val, f"{path.name}:{key}"))
+    return out
+
+def _find_legacy_ui_pids(target_port: int) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return found
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        info = _proc_info(pid)
+        if not info:
+            continue
+        _, parts = info
+        joined = " ".join(parts)
+        if "serve.py" not in joined or ("evi" not in joined and "EVI-ui" not in joined):
+            continue
+        # Match explicit --port <target_port>, or default port 8787 when --port is omitted.
+        port_val = 8787
+        for idx, tok in enumerate(parts):
+            if tok == "--port" and idx + 1 < len(parts) and parts[idx + 1].isdigit():
+                port_val = int(parts[idx + 1])
+            elif tok.startswith("--port=") and tok[7:].isdigit():
+                port_val = int(tok[7:])
+        if port_val == target_port:
+            found.append((pid, f"legacy-ui:{target_port}"))
+    return found
+
+def _collect_targets() -> tuple[list[tuple[int, str, str]], tuple[int, str] | None]:
+    targets: dict[int, tuple[str, str]] = {}
+    active_chat: tuple[int, str] | None = None
+    held, lock_pid, lock_owner = _read_lock_owner()
+    if held and lock_pid:
+        info = _proc_info(lock_pid)
+        if info and _is_evi_cmd(info[1]):
+            state = info[0]
+            if lock_owner == "cli:chat" and state != "T":
+                active_chat = (lock_pid, state)
+            targets[lock_pid] = (lock_owner or "core", state)
+    for pf in (runtime / "ui.pid", runtime / "evi-app.pid"):
+        for pid, role in _read_json_pids(pf):
+            info = _proc_info(pid)
+            if info and _is_evi_cmd(info[1]) and pid not in targets:
+                targets[pid] = (role, info[0])
+    if _port_open(ui_port):
+        for pid, role in _find_legacy_ui_pids(ui_port):
+            info = _proc_info(pid)
+            if info and pid not in targets:
+                targets[pid] = (role, info[0])
+    return [(pid, role, state) for pid, (role, state) in targets.items()], active_chat
+
+targets, active_chat = _collect_targets()
+
+if mode == "status":
+    if not targets:
+        print(f"EVI is stopped for {home} (ports {api_port}/{ui_port}).")
+        raise SystemExit(1)
+    print(f"EVI is running for {home}:")
+    for pid, role, state in targets:
+        extra = " [paused via Ctrl+Z]" if state == "T" else ""
+        print(f"  pid={pid} role={role} state={state}{extra}")
+    raise SystemExit(0)
+
+if mode == "start" and active_chat is not None:
+    chat_pid, _ = active_chat
+    print(
+        f"Error: active EVI terminal chat is using {home} (pid {chat_pid}). "
+        "Exit it with /exit, or run: evi-app restart",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+if targets:
+    for pid, role, state in targets:
+        note = " (paused)" if state == "T" else ""
+        print(f"Stopping previous EVI process (pid {pid}, {role}{note})...", flush=True)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            if state == "T":
+                os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        alive = [pid for pid, _, _ in targets if _proc_info(pid) is not None]
+        if not alive:
+            break
+        time.sleep(0.1)
+    survivors = [pid for pid, _, _ in targets if _proc_info(pid) is not None]
+    for pid in survivors:
+        try:
+            os.kill(pid, signal.SIGCONT)
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if survivors:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if not any(_proc_info(pid) is not None for pid in survivors):
+                break
+            time.sleep(0.05)
+
+# Clean up stale PID files and wait briefly for lock/ports to release.
+for stale in (runtime / "evi-app.pid", runtime / "ui.pid"):
+    if stale.is_file() and not stale.is_symlink():
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+if mode == "stop":
+    if targets:
+        print(f"Stopped EVI for {home}.")
+    else:
+        print(f"EVI is not running for {home}.")
+    raise SystemExit(0)
+
+wait_deadline = time.monotonic() + 2.0
+while time.monotonic() < wait_deadline:
+    held, _, _ = _read_lock_owner()
+    if not held and not _port_open(api_port) and not _port_open(ui_port):
+        break
+    time.sleep(0.1)
+
+held, lock_pid, lock_owner = _read_lock_owner()
+if held:
+    print(
+        f"Error: {home} is still locked (pid={lock_pid}, owner={lock_owner}). "
+        "Run `evi-app stop` and try again.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+if _port_open(api_port):
+    print(
+        f"Error: loopback port 127.0.0.1:{api_port} is in use by another process. "
+        f"Try: evi-app --api-port {api_port + 10}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+if _port_open(ui_port):
+    print(
+        f"Error: loopback port 127.0.0.1:{ui_port} is in use by another process. "
+        f"Try: evi-app --ui-port {ui_port + 10}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PY
+}
+
+if [ "$action" = "status" ]; then
+    manage_existing status
+    exit $?
+fi
+if [ "$action" = "stop" ]; then
+    manage_existing stop
+    exit $?
+fi
+
+manage_existing "$action"
 
 core_pid=""
 ui_pid=""
+pid_file="$resolved_home/runtime/evi-app.pid"
+write_pid_file() {
+    mkdir -p "$resolved_home/runtime"
+    chmod 700 "$resolved_home/runtime" 2>/dev/null || true
+    if [ ! -L "$pid_file" ]; then
+        printf '{"launcher_pid": %s, "core_pid": %s, "ui_pid": %s}\n' \
+            "$$" "${core_pid:-0}" "${ui_pid:-0}" > "$pid_file" 2>/dev/null || true
+        chmod 600 "$pid_file" 2>/dev/null || true
+    fi
+}
+
+stop_child() {
+    p=$1
+    [ -n "$p" ] || return 0
+    kill -TERM "$p" 2>/dev/null || true
+    kill -CONT "$p" 2>/dev/null || true
+}
+
 cleanup() {
-    trap - INT TERM EXIT
-    if [ -n "$ui_pid" ]; then kill "$ui_pid" 2>/dev/null || true; fi
-    if [ -n "$core_pid" ]; then kill "$core_pid" 2>/dev/null || true; fi
+    trap - INT TERM HUP QUIT EXIT
+    stop_child "$ui_pid"
+    stop_child "$core_pid"
+    t=0
+    while [ "$t" -lt 30 ]; do
+        u_alive=0
+        c_alive=0
+        if [ -n "$ui_pid" ] && kill -0 "$ui_pid" 2>/dev/null; then u_alive=1; fi
+        if [ -n "$core_pid" ] && kill -0 "$core_pid" 2>/dev/null; then c_alive=1; fi
+        if [ "$u_alive" -eq 0 ] && [ "$c_alive" -eq 0 ]; then
+            break
+        fi
+        sleep 0.1
+        t=$((t + 1))
+    done
+    if [ -n "$ui_pid" ] && kill -0 "$ui_pid" 2>/dev/null; then
+        kill -KILL "$ui_pid" 2>/dev/null || true
+    fi
+    if [ -n "$core_pid" ] && kill -0 "$core_pid" 2>/dev/null; then
+        kill -KILL "$core_pid" 2>/dev/null || true
+    fi
+    if [ -f "$pid_file" ] && [ ! -L "$pid_file" ] && grep -q "\"launcher_pid\": $$" "$pid_file" 2>/dev/null; then
+        rm -f "$pid_file" 2>/dev/null || true
+    fi
     wait 2>/dev/null || true
 }
-trap cleanup INT TERM EXIT
+trap cleanup INT TERM HUP QUIT EXIT
 
 # Start EVI-core HTTP+SSE UI API.
 set --
@@ -142,8 +455,9 @@ if [ -n "$home_dir" ]; then set -- "$@" --home "$home_dir"; fi
 if [ -n "$verbose_flag" ]; then set -- "$@" "$verbose_flag"; fi
 "$evi_bin" "$@" &
 core_pid=$!
+write_pid_file
 
-# Wait up to 15s for the loopback API port to accept connections.
+# Wait up to 15s for THIS core process to bind api_port and publish ui.token.
 ready=0
 i=0
 while [ "$i" -lt 150 ]; do
@@ -152,7 +466,8 @@ while [ "$i" -lt 150 ]; do
         wait "$core_pid" || exit $?
         exit 1
     fi
-    if "$evi_py" -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2); s.close()" "$api_port" 2>/dev/null; then
+    if [ -s "$resolved_home/runtime/ui.token" ] && \
+       "$evi_py" -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2); s.close()" "$api_port" 2>/dev/null; then
         ready=1
         break
     fi
@@ -179,8 +494,30 @@ if [ -n "$verbose_flag" ]; then set -- "$@" "$verbose_flag"; fi
 
 "$evi_py" "$@" &
 ui_pid=$!
+write_pid_file
 
-echo "EVI Active Space is running: http://127.0.0.1:$ui_port/  (Press Ctrl+C to stop)"
+# Wait briefly so an immediate UI bind error exits cleanly instead of printing "running".
+ui_ready=0
+j=0
+while [ "$j" -lt 50 ]; do
+    if ! kill -0 "$ui_pid" 2>/dev/null; then
+        echo "Error: EVI-ui exited before starting on 127.0.0.1:$ui_port." >&2
+        wait "$ui_pid" || exit $?
+        exit 1
+    fi
+    if "$evi_py" -c "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), 0.2); s.close()" "$ui_port" 2>/dev/null; then
+        ui_ready=1
+        break
+    fi
+    sleep 0.1
+    j=$((j + 1))
+done
+if [ "$ui_ready" -ne 1 ]; then
+    echo "Error: timed out waiting for EVI-ui on 127.0.0.1:$ui_port." >&2
+    exit 1
+fi
+
+echo "EVI Active Space is running: http://127.0.0.1:$ui_port/  (Ctrl+C or 'evi-app stop' to stop)"
 # Keep running until either child exits or a signal arrives.
 while kill -0 "$core_pid" 2>/dev/null && kill -0 "$ui_pid" 2>/dev/null; do
     sleep 0.5
@@ -288,8 +625,8 @@ install_evi() {
 
     printf '\nInstalled %s!\n' "$ver"
     if [ -x "$bin/evi-app" ]; then
-        printf 'Start Web UI now:  "%s/evi-app"\n' "$bin"
-        printf 'Or open a new terminal and run:  evi-app   (Web UI)  or  evi   (terminal)\n'
+        printf 'Start/restart Web UI now:  "%s/evi-app"\n' "$bin"
+        printf 'Commands:  evi-app  |  evi-app stop  |  evi-app status  |  evi (terminal)\n'
     else
         printf 'Open a new terminal and run: evi\nOr start now: "%s/evi"\n' "$bin"
     fi
