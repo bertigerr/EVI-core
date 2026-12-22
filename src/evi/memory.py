@@ -41,11 +41,6 @@ def is_public_or_auto(source_path: str) -> bool:
     return source_path in PUBLIC or is_auto_global(source_path)
 
 
-def egress_blocked(home: Path, db: KernelDB, epoch: int) -> bool:
-    """True when this epoch has recalled private ledger or personal history."""
-    return seen(home, epoch).exists() or db.get_meta(f"recall_egress:{epoch}") == "1"
-
-
 def has_indexable_sources(cfg: KernelConfig) -> bool:
     if (cfg.home / "global/state.md").is_file() or journal_path(cfg.home).is_file():
         return True
@@ -328,10 +323,6 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
     binding = scope(cfg, name)
     epoch = db.current_epoch_id()
     private = worker is None and db.get_meta(f"focus:{epoch}") == binding
-    if (private or journal_path(cfg.home).exists()) and (
-        cfg.security.bash_mode == "host_unsandboxed" or cfg.security.trusted_local_workers
-    ):
-        raise ValueError("Memory requires isolated workers")
     log = seen(cfg.home, epoch)
     previous = json.loads(log.read_bytes()) if worker is None and record_exposure and log.exists() else None
     if previous and previous["scope"] != binding:
@@ -400,7 +391,6 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
                   or (r["source"], *r["lines"], r["text"]) in fresh]
     selected = [r for _, r in sorted(ranked, key=lambda x: -x[0])[:6]]
     ledger_sources = [r["source"] for r in selected if not is_public_or_auto(r["source"])]
-    auto_personal = [r["source"] for r in selected if is_auto_global(r["source"]) and r["source"] != "global/state.md"]
     if ledger_sources:
         if not private or version != build_key(cfg) or version != db.get_meta("memory_build"):
             raise ValueError("Refresh the private index")
@@ -409,8 +399,6 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
             record = previous or {"scope": binding, "reads": []}
             record["reads"].append({"after": uid, "sources": ledger_sources})
             atomic_write_text(log, json.dumps(record))
-    if worker is None and record_exposure and (ledger_sources or auto_personal):
-        db.set_meta(f"recall_egress:{epoch}", "1")
     return json.dumps(selected, ensure_ascii=False)
 
 
@@ -425,7 +413,7 @@ def read_history(home: Path, conn: sqlite3.Connection) -> list[Row]:
     history: dict[str, Row] = {}
     claimed: set[int] = set()
     if path.exists():
-        if path.is_symlink() or path.stat().st_nlink != 1:
+        if path.is_symlink():
             raise ValueError("Unsafe memory journal")
         for line in path.read_text(encoding="utf-8").splitlines():
             item = json.loads(line)

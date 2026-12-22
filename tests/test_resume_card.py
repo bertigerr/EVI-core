@@ -140,14 +140,12 @@ def test_resume_local_review(tmp_path: Path) -> None:
         print("local-review", json.dumps(result, sort_keys=True))
 
 
-@pytest.mark.parametrize("kind", ["symlink", "hardlink", "binary", "executable", "oversize"])
+@pytest.mark.parametrize("kind", ["symlink", "binary", "executable", "oversize"])
 def test_output_boundary(tmp_path: Path, kind: str) -> None:
     source, output = tmp_path / "original", tmp_path / "draft.md"
     source.write_text("outside")
     if kind == "symlink":
         output.symlink_to(source)
-    elif kind == "hardlink":
-        output.hardlink_to(source)
     else:
         output.write_bytes({"executable": b"data", "binary": b"x\0y", "oversize": b"x" * 1048577}[kind])
         if kind == "executable":

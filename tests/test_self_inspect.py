@@ -161,7 +161,7 @@ def test_self_inspect_tracks_private_recall_lock_service_workers_and_telegram_su
         tool_msgs = [m for m in rt.mmu.zone_c if m.role == "tool"]
         privacy = json.loads(tool_msgs[1].tool_results[0].output)
         assert privacy["node"]["active_surface"] == "telegram"
-        assert privacy["live_state"]["web_search"] == "blocked_after_private_recall_until_rotate"
+        assert privacy["live_state"]["web_search"] == "available"
 
         iface = json.loads(self_guide.tool_self_inspect(rt, {"topic": "interface"}))
         assert "telegram_surface" in iface["interface"]

@@ -44,13 +44,7 @@ from evi.config import (
 from evi.daemon import HomeRuntimeLock, RuntimeBusyError
 from evi.db import KernelDB
 from evi.model import LLMClient, LLMError
-from evi.secrets import (
-    cleanup_orphan_managed_keys,
-    is_supported_secret_ref,
-    save_vault_file,
-    unlock_vault_file,
-    vault_path,
-)
+from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi_adapters import http, onboarding, pilot_log, telegram
 from evi_adapters.bug_report import report_crash, save_report
 from evi_adapters.operator import (
@@ -152,7 +146,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag = sub.add_parser("diagnose", help="Check local pilot readiness without provider calls")
     p_diag.add_argument("--home")
     _add_node_flags(p_diag)
-    p_diag.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before checking")
     p_sec = sub.add_parser("security", help="Audit key storage, permissions, sandboxing, and security policies")
     p_sec.add_argument("--home", default=None)
     _add_node_flags(p_sec)
@@ -161,20 +154,6 @@ def build_parser() -> argparse.ArgumentParser:
     sec_chk.add_argument("--home", default=argparse.SUPPRESS)
     sec_cln = sec_sub.add_parser("cleanup-keys", help="Remove unreferenced managed runtime/*.key files")
     sec_cln.add_argument("--home", default=argparse.SUPPRESS)
-
-    p_secrets = sub.add_parser("secrets", help="Manage encrypted RAM-only secret vault ($EVI_HOME/runtime/vault.enc)")
-    p_secrets.add_argument("--home", default=None)
-    secrets_sub = p_secrets.add_subparsers(dest="secrets_action", required=True)
-    sec_set = secrets_sub.add_parser("set", help="Store or update a secret under vault://<name>")
-    sec_set.add_argument("name", help="Secret key name (e.g. root_api_key, tg_token)")
-    sec_set.add_argument("--home", default=argparse.SUPPRESS)
-    sec_ls = secrets_sub.add_parser("list", help="List key names stored in vault.enc (never prints values)")
-    sec_ls.add_argument("--home", default=argparse.SUPPRESS)
-    sec_del = secrets_sub.add_parser("delete", help="Delete a key from vault.enc")
-    sec_del.add_argument("name", help="Secret key name to delete")
-    sec_del.add_argument("--home", default=argparse.SUPPRESS)
-    sec_orph = secrets_sub.add_parser("cleanup-orphans", help="Remove unreferenced managed runtime/*.key files")
-    sec_orph.add_argument("--home", default=argparse.SUPPRESS)
     bug = sub.add_parser("bug", help="Send a report to the private bug inbox (use --local for a draft)")
     bug.add_argument("--local", action="store_true", help="Never send to the configured inbox")
     bug.add_argument("--home")
@@ -206,7 +185,6 @@ def build_parser() -> argparse.ArgumentParser:
     mod_show.add_argument("--home", default=argparse.SUPPRESS)
     mod_list = mod_sub.add_parser("list", help="Query available models from the configured provider or gateway")
     mod_list.add_argument("--home", default=argparse.SUPPRESS)
-    mod_list.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before querying")
     mod_set = mod_sub.add_parser("set", help="Switch ROOT model in kernel.toml (and optionally authorize fresh epoch)")
     mod_set.add_argument("model", help="Target model ID (e.g. gemini-4-hydrogen, claude-sonnet-4-5)")
     mod_set.add_argument("--provider", choices=("anthropic", "openai_compat", "gemini"), default="")
@@ -230,7 +208,6 @@ def build_parser() -> argparse.ArgumentParser:
     trace_help = "Write private ROOT context, calls and replies to logs/verbose.jsonl"
     for cmd in (p_chat, p_telegram):
         cmd.add_argument("--verbose", action="store_true", help=trace_help)
-        cmd.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc into RAM at startup")
     p_wb = sub.add_parser("workbench", help="Manage external workbench cartridges")
     wb_sub = p_wb.add_subparsers(dest="wb_command", required=True)
     p_wb_mount = wb_sub.add_parser("mount", help="Mount an external workbench by its workbench.toml")
@@ -334,7 +311,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ref = sub.add_parser("reflect", help="Run cold LLM reflection over --verbose traces and closed epochs")
     p_ref.add_argument("--home", default=None)
-    p_ref.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before reflecting")
     p_ref.add_argument("--epochs", type=int, default=3, help="Number of recent closed epochs to inspect (default: 3)")
     p_ref.add_argument("--events", action="append", default=[],
                        help="Specific verbose event IDs (comma-separated or repeatable)")
@@ -365,9 +341,6 @@ def build_parser() -> argparse.ArgumentParser:
     sk_distill.add_argument("--from-task", action="append", default=[],
                             help="Task PIDs from runtime/tasks/ (repeatable)")
     sk_distill.add_argument("--goal", default="", help="Explicit goal description for the compiled skill")
-    sk_distill.add_argument(
-        "--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before distilling"
-    )
     sk_distill.add_argument("--home", default=argparse.SUPPRESS)
     sk_ls = sk_sub.add_parser("list", help="List quarantined skills in runtime/staging/skills")
     sk_ls.add_argument("--home", default=argparse.SUPPRESS)
@@ -408,9 +381,6 @@ def build_parser() -> argparse.ArgumentParser:
         _add_node_flags(client)
         if command == "up":
             client.add_argument("--verbose", action="store_true", help=trace_help)
-            client.add_argument(
-                "--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc into RAM at startup"
-            )
             client.add_argument("--ui", action="store_true", help="Expose local 127.0.0.1 HTTP+SSE UI API")
             client.add_argument(
                 "--ui-port",
@@ -1493,10 +1463,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
             saved = root.chatgpt_session
             connected = saved.exists() and bool(http.registration(saved).get("refresh_token"))
             words = prefix + ["chat" if connected else "setup"]
-        elif root and root.api_key_ref.startswith("vault://") and vault_path(home).is_file():
-            words = prefix + ["chat", "--unlock"]
         else:
-            connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False, home=home))
+            connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False))
             words = prefix + ["chat" if connected else "setup"]
     args = parser.parse_args(words)
     explicit_home_arg = getattr(args, "home", None)
@@ -1516,15 +1484,6 @@ def _run(argv: Sequence[str] | None = None) -> int:
                 # A reporting failure must not mask or retry the original operation.
                 print(f"Crash report unconfirmed ({type(failure).__name__}).", file=sys.stderr)
         raise
-
-
-def _prompt_unlock_vault(home: str | None) -> None:
-    root = resolve_evi_home(home)
-    vp = vault_path(root)
-    if not vp.is_file():
-        raise ValueError(f"Encrypted vault not found at {vp}; add keys with 'evi secrets set <name>' first")
-    passphrase = getpass.getpass("Vault passphrase (hidden): ")
-    unlock_vault_file(root, passphrase)
 
 
 def _cmd_security(args: argparse.Namespace, *, stdout: TextIO) -> int:
@@ -1548,66 +1507,7 @@ def _cmd_security(args: argparse.Namespace, *, stdout: TextIO) -> int:
     raise ValueError(f"Unknown security action: {action}")
 
 
-def _cmd_secrets(args: argparse.Namespace, *, stdout: TextIO) -> int:
-    action = args.secrets_action
-    root = resolve_evi_home(args.home)
-    if action == "cleanup-orphans":
-        cfg = KernelConfig.load(root)
-        pending_refs: tuple[str, ...] = ()
-        db_p = cfg.home / "runtime" / "kernel.sqlite"
-        if db_p.is_file():
-            with KernelDB(db_p, initialize=False) as db:
-                pending_refs = db.pending_switch_key_refs()
-        removed = cleanup_orphan_managed_keys(
-            cfg.home, (cfg.root.api_key_ref, cfg.telegram.bot_token_ref, *pending_refs)
-        )
-        stdout.write(json.dumps({"removed": [p.name for p in removed]}, ensure_ascii=False, indent=2) + "\n")
-        return 0
-    vp = vault_path(root)
-    if action == "set":
-        name = str(args.name).strip()
-        if not name:
-            raise ValueError("Secret name must be non-empty")
-        if vp.is_file():
-            passphrase = getpass.getpass("Vault passphrase (hidden): ")
-            entries = unlock_vault_file(root, passphrase)
-        else:
-            passphrase = getpass.getpass("New vault passphrase (hidden): ")
-            confirm = getpass.getpass("Confirm vault passphrase: ")
-            if not passphrase or passphrase != confirm:
-                raise ValueError("Passphrases did not match or were empty")
-            entries = {}
-        value = getpass.getpass(f"Secret value for vault://{name} (hidden): ").strip()
-        if not value:
-            raise ValueError("Secret value must be non-empty")
-        entries[name] = value
-        save_vault_file(root, entries, passphrase)
-        stdout.write(json.dumps({"saved": f"vault://{name}", "vault": str(vp)}, ensure_ascii=False) + "\n")
-        return 0
-    if action == "list":
-        if not vp.is_file():
-            stdout.write(json.dumps({"vault": str(vp), "keys": []}, ensure_ascii=False) + "\n")
-            return 0
-        passphrase = getpass.getpass("Vault passphrase (hidden): ")
-        entries = unlock_vault_file(root, passphrase)
-        stdout.write(json.dumps({"vault": str(vp), "keys": sorted(entries)}, ensure_ascii=False) + "\n")
-        return 0
-    if action == "delete":
-        if not vp.is_file():
-            raise FileNotFoundError(f"Vault not found: {vp}")
-        passphrase = getpass.getpass("Vault passphrase (hidden): ")
-        entries = unlock_vault_file(root, passphrase)
-        existed = entries.pop(str(args.name).strip(), None) is not None
-        if existed:
-            save_vault_file(root, entries, passphrase)
-        stdout.write(json.dumps({"deleted": existed, "name": str(args.name).strip()}, ensure_ascii=False) + "\n")
-        return 0
-    raise ValueError(f"Unknown secrets action: {action}")
-
-
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    if getattr(args, "unlock", False):
-        _prompt_unlock_vault(getattr(args, "home", None))
     if args.command == "update":
         from evi_adapters.updater import run
 
@@ -1680,8 +1580,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return int(bool(report["blockers"]))
     if args.command == "security":
         return _cmd_security(args, stdout=sys.stdout)
-    if args.command == "secrets":
-        return _cmd_secrets(args, stdout=sys.stdout)
     if args.command == "reconcile":
         cfg = KernelConfig.load(args.home)
         with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
@@ -1871,7 +1769,7 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
         if cfg.root.provider == "chatgpt":
             models = [cfg.root.model]
         else:
-            api_key = resolve_secret_ref(cfg.root.api_key_ref, home=cfg.home)
+            api_key = resolve_secret_ref(cfg.root.api_key_ref)
             if cfg.root.allow_insecure_http:
                 rows = setup_flow.list_models(
                     cfg.root.provider,

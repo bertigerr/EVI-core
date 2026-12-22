@@ -53,12 +53,11 @@ def test_auto_reindex_on_rotate_and_cross_epoch_mem_search(
         assert rt.db.get_meta("memory_build") is not None
 
     # Epoch 2: ROOT calls mem_search -> finds closed epoch 1 + PILOT LOG + global/state,
-    # then still executes local fs_read while web_search is blocked until next rotation!
+    # and keeps local fs_read and web_search available without locking the epoch.
     recall_call = ToolCall("mem-1", "mem_search", {"query": "mercury protocol"})
     read_call = ToolCall("rd-1", "fs_read", {"workbench": "proj", "path": "state.md"})
-    web_call = ToolCall("web-1", "web_search", {"workbench": "proj", "query": "mercury"})
     model2 = _ScriptedLLM([
-        LLMResponse("", (recall_call, read_call, web_call), USAGE),
+        LLMResponse("", (recall_call, read_call), USAGE),
         LLMResponse("Found mercury-protocol and read proj/state.md.", (), USAGE),
     ])
     with open_runtime(home, llm=model2) as rt:
@@ -72,9 +71,9 @@ def test_auto_reindex_on_rotate_and_cross_epoch_mem_search(
         assert not tool_results[0].is_error and "mercury-protocol" in tool_results[0].output
         assert "logs/epochs/epoch_0001.jsonl" in tool_results[0].output
         assert not tool_results[1].is_error and "Draft phase." in tool_results[1].output
-        assert tool_results[2].is_error and "Private recall" in tool_results[2].output
-        assert "web_search" not in {t.name for t in rt.active_tools()}
-        assert {"fs_read", "fs_list", "state_update", "pilot_log_search"} <= {t.name for t in rt.active_tools()}
+        assert {"fs_read", "fs_list", "state_update", "pilot_log_search", "web_search"} <= {
+            t.name for t in rt.active_tools()
+        }
 
     # CLI evi memory reindex and search work without triggering recall exposure lock
     out = io.StringIO()

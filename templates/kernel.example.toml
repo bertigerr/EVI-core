@@ -15,7 +15,7 @@ allowed_user_id = 0
 provider = "anthropic"
 base_url = ""
 model = "claude-sonnet-4-5"
-# Supported secret refs: env://VAR | file:///path (0600) | keyring://svc/acc | pass://entry | op://... | systemd-creds://name | vault://key
+# Supported secret refs: env://VAR | file:///path (0600)
 api_key_ref = "env://EVI_ROOT_API_KEY"
 # allow_insecure_http = false  # Only set true for non-loopback cleartext HTTP gateways
 context_window_tokens = 200000
@@ -38,20 +38,13 @@ max_spawn_depth = 1
 # - "host_unsandboxed": explicit trusted opt-in; runs bash with operator filesystem permissions
 bash_mode = "disabled"
 
-# Brokered skill filesystem sandbox: "auto" (networked bwrap when available) | "bwrap" (fail-closed) | "host"
-# broker_sandbox = "auto"
-
 # Opt into trusted host workers or individual broker skills by workbench id.
 # trusted_local_workers = ["demo"]
 # broker_skills = ["demo/read-report"]
 
-# Optional per-skill action policy ("allow" | "read_only" | "draft" | "require_approval" | "deny"):
+# Optional per-skill policy ("allow" | "require_approval" | "deny"):
 # [security.skill_policies]
-# "workstation/mail" = "draft"
-
-# Optional per-skill .creds/ file scoping (least privilege):
-# [security.skill_creds]
-# "workstation/tracker" = ["corp_jira.json"]
+# "workstation/mail" = "require_approval"
 
 # Text-only worker using the configured ROOT provider. No tools or access to files.
 [profiles.text_only]

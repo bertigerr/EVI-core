@@ -282,13 +282,6 @@ def test_outbox_and_attachment_security_rejections(tmp_path: Path, monkeypatch: 
         with pytest.raises(SandboxViolationError, match="secrets"):
             skill_io.collect_outbox(home, db, ob_sec, source="test", scrubber=scrubber)
 
-        # Reject $EVI_HOME path leak inside text artifact.
-        ob_home = tmp_path / "ob_home"
-        ob_home.mkdir()
-        (ob_home / "path.txt").write_text(f"located in {home}\n", encoding="utf-8")
-        with pytest.raises(SandboxViolationError, match="private paths"):
-            skill_io.collect_outbox(home, db, ob_home, source="test", scrubber=scrubber)
-
         # Reject exceeding max_files.
         ob_many = tmp_path / "ob_many"
         ob_many.mkdir()

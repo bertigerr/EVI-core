@@ -1,16 +1,9 @@
-"""Comprehensive tests for key storage, secret refs, broker sandbox, egress proxy, and security policies."""
+"""Comprehensive tests for key storage, secret refs, broker execution, and security policies."""
 from __future__ import annotations
 
 import hashlib
-import http.server
 import io
 import json
-import shutil
-import socket
-import stat
-import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -30,23 +23,16 @@ from evi.config import (
     validate_endpoint_url,
 )
 from evi.ctl import run_brokered_skill
-from evi.egress import EgressAllowlistProxy, host_allowed
 from evi.model import LLMResponse, ToolCall
 from evi.sandbox import (
     REDACTED,
     SecretScrubber,
-    broker_bwrap_command,
     load_workbench_credentials,
     sensitive_path,
 )
 from evi.secrets import (
     cleanup_orphan_managed_keys,
-    clear_ram_vault,
-    decrypt_vault_data,
-    encrypt_vault_data,
     resolve_secret_ref,
-    save_vault_file,
-    unlock_vault_file,
 )
 from evi_adapters import bug_report, cli, reflect, skills
 from evi_adapters import http as evi_http
@@ -85,92 +71,35 @@ def test_json_credential_scrubber_preserves_field_names_and_catches_short_secret
     assert "tok_rc_secret_99" not in scrubbed
     assert scrubbed.count(REDACTED) == 2
 
-    # Per-file scoping loads only allowed files for env injection
-    (creds / "jira.env").write_text("JIRA_TOKEN=jira-secret-111\n", encoding="utf-8")
-    (creds / "mail.env").write_text("MAIL_PASS=mail-secret-222\n", encoding="utf-8")
-    scoped_env, _ = load_workbench_credentials(creds, allowed_files=("jira.env",))
-    assert scoped_env == {"JIRA_TOKEN": "jira-secret-111"}
-
     # Expanded sensitive_path coverage
     for p in (".netrc", ".ssh/id_ed25519", "sub/workstation.toml", "vault.enc", "cert.pfx", "db.kdbx"):
         assert sensitive_path(Path(p)) is True
 
 
-def test_secret_refs_strict_file_checks_external_backends_and_encrypted_ram_vault(
+def test_secret_refs_strict_file_checks_and_supported_schemes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clear_ram_vault()
-    try:
-        # 1. Symlink and world-readable file:// rejected
-        real = tmp_path / "real.key"
-        real.write_text("secret-value-123\n", encoding="utf-8")
-        real.chmod(0o600)
-        link = tmp_path / "link.key"
-        link.symlink_to(real)
-        with pytest.raises(ValueError, match="symlink"):
-            resolve_secret_ref(f"file://{link}")
-        real.chmod(0o644)
-        with pytest.raises(ValueError, match="overly permissive"):
-            resolve_secret_ref(f"file://{real}")
-        real.chmod(0o600)
-        assert resolve_secret_ref(f"file://{real}") == "secret-value-123"
+    # 1. Symlink and world-readable file:// rejected
+    real = tmp_path / "real.key"
+    real.write_text("secret-value-123\n", encoding="utf-8")
+    real.chmod(0o600)
+    link = tmp_path / "link.key"
+    link.symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        resolve_secret_ref(f"file://{link}")
+    real.chmod(0o644)
+    with pytest.raises(ValueError, match="overly permissive"):
+        resolve_secret_ref(f"file://{real}")
+    real.chmod(0o600)
+    assert resolve_secret_ref(f"file://{real}") == "secret-value-123"
 
-        # 2. systemd-creds:// via CREDENTIALS_DIRECTORY
-        cred_dir = tmp_path / "sd-creds"
-        cred_dir.mkdir(mode=0o700)
-        sd_file = cred_dir / "root_key"
-        sd_file.write_text("sd-secret-777\n", encoding="utf-8")
-        sd_file.chmod(0o600)
-        monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
-        assert resolve_secret_ref("systemd-creds://root_key") == "sd-secret-777"
-
-        # 3. keyring://, pass://, op:// invoke explicit argv without shell
-        calls: list[list[str]] = []
-
-        def fake_cli(argv: list[str], *, label: str) -> str:
-            calls.append(argv)
-            return f"val-for-{argv[0]}"
-
-        monkeypatch.setattr("evi.secrets._run_secret_cli", fake_cli)
-        assert resolve_secret_ref("keyring://evi/root_key").startswith("val-for-")
-        assert resolve_secret_ref("pass://evi/prod/api") == "val-for-pass"
-        assert resolve_secret_ref("op://Personal/OpenAI/credential") == "val-for-op"
-        assert any(c[0] == "pass" and "--" in c for c in calls)
-        assert any(c[0] == "op" and c[1] == "read" for c in calls)
-
-        with pytest.raises(ValueError, match="Invalid pass://"):
-            resolve_secret_ref("pass://../escape")
-        with pytest.raises(ValueError, match="Invalid op://"):
-            resolve_secret_ref("op://bad;rm -rf /")
-
-        # 4. Encrypted RAM vault (OpenSSL AES-256 + scrypt Encrypt-then-MAC)
-        if not shutil.which("openssl"):
-            pytest.skip("openssl not installed")
-        home = init_evi_home(tmp_path / "vault-node").home
-        blob = encrypt_vault_data({"root_key": "sk-vault-super-secret-999"}, "correct-horse-battery")
-        assert b"sk-vault-super-secret-999" not in blob
-        assert decrypt_vault_data(blob, "correct-horse-battery") == {"root_key": "sk-vault-super-secret-999"}
-
-        with pytest.raises(ValueError, match="single-line"):
-            encrypt_vault_data({"root_key": "sk-vault-super-secret-999"}, "bad\npass")
-
-        with pytest.raises(ValueError, match="Invalid vault passphrase"):
-            decrypt_vault_data(blob, "wrong-passphrase")
-
-        tampered = json.loads(blob.decode("utf-8"))
-        tampered["ct"] = "AAAA" + tampered["ct"][4:]
-        with pytest.raises(ValueError, match="tampered"):
-            decrypt_vault_data(json.dumps(tampered).encode("utf-8"), "correct-horse-battery")
-
-        # Locked vault fails closed, unlocked vault resolves from RAM only
-        save_vault_file(home, {"root_key": "sk-vault-super-secret-999"}, "pass-123")
-        clear_ram_vault()
-        with pytest.raises(ValueError, match="locked"):
-            resolve_secret_ref("vault://root_key", home=home)
-        unlock_vault_file(home, "pass-123")
-        assert resolve_secret_ref("vault://root_key", home=home) == "sk-vault-super-secret-999"
-    finally:
-        clear_ram_vault()
+    # 2. env:// resolution and rejection of unsupported schemes
+    monkeypatch.setenv("EVI_TEST_API_SECRET", "env-secret-777")
+    assert resolve_secret_ref("env://EVI_TEST_API_SECRET") == "env-secret-777"
+    with pytest.raises(ValueError, match="env://"):
+        resolve_secret_ref("vault://root_key")
+    with pytest.raises(ValueError, match="env://"):
+        resolve_secret_ref("keyring://evi/root_key")
 
 
 def test_orphan_key_cleanup_auth_token_clearing_and_bug_report_scrubbing(
@@ -343,14 +272,9 @@ def test_ui_soul_diff_confirmation_and_skill_run_audit_trail(
     ):
         token = token_path.read_text(encoding="utf-8").strip()
 
-        # SOUL.md approve without confirm_soul=true is blocked
-        st_no, _, _ = _http_json(port, "POST", "/api/v1/diffs/diff-soul-1/approve", token=token, body={})
-        assert st_no == 400
-        assert "Extra rule." not in soul_path.read_text(encoding="utf-8")
-
-        # SOUL.md approve WITH confirm_soul=true succeeds
+        # SOUL.md approve applies atomically on explicit Pilot approve
         st_yes, _, approved = _http_json(
-            port, "POST", "/api/v1/diffs/diff-soul-1/approve", token=token, body={"confirm_soul": True}
+            port, "POST", "/api/v1/diffs/diff-soul-1/approve", token=token, body={}
         )
         assert st_yes == 200 and approved["approved"] is True
         assert "Extra rule." in soul_path.read_text(encoding="utf-8")
@@ -376,7 +300,7 @@ def test_ui_soul_diff_confirmation_and_skill_run_audit_trail(
         }
 
 
-def test_skill_policies_taint_egress_and_untrusted_workstation_framing(
+def test_skill_policies_and_untrusted_workstation_framing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("EVI_ROOT_API_KEY", "sk-policy-test-key-777")
@@ -395,13 +319,9 @@ def test_skill_policies_taint_egress_and_untrusted_workstation_framing(
     mount_workbench(home, wb)
     add_broker_skill(home, "ws/mail")
     cfg_path = home / "kernel.toml"
-    cfg_path.write_text(
-        cfg_path.read_text(encoding="utf-8") + '\n[security.skill_policies]\n"ws/mail" = "draft"\n',
-        encoding="utf-8",
-    )
 
+    # 1. Default allow policy wraps evi.workstation.v1 JSON as untrusted external data
     with open_runtime(home, llm=_ScriptedLLM([])) as rt:
-        # 1. Read action succeeds and wraps evi.workstation.v1 JSON as untrusted external data
         r_read, _ = rt._execute_syscall(
             ToolCall("c1", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["unread"]}),
             reply_channel="cli",
@@ -410,197 +330,39 @@ def test_skill_policies_taint_egress_and_untrusted_workstation_framing(
         assert not r_read.is_error
         assert "<untrusted_external_data" in r_read.output and '"schema": "evi.workstation.v1"' in r_read.output
 
-        # 2. Write action blocked by skill_policies="draft"
-        r_write, _ = rt._execute_syscall(
-            ToolCall("c2", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["send", "--to", "x@y.z"]}),
-            reply_channel="cli",
-            closing_text="",
-        )
-        assert r_write.is_error and "restricted to draft policy" in r_write.output
-
-        # 3. Draft succeeds BEFORE private pilot_log_search
-        r_draft, _ = rt._execute_syscall(
-            ToolCall("c3", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["draft"]}),
-            reply_channel="cli",
-            closing_text="",
-        )
-        assert not r_draft.is_error
-
-        # 4. Reading private PILOT LOG automatically sets recall_egress, blocking web_search AND outbound draft!
+        # Reading private PILOT LOG does not lock web_search or broker skills
         rt._execute_syscall(
             ToolCall("p1", "pilot_log_append", {"kind": "note", "title": "Private", "body": "Personal budget info"}),
             reply_channel="cli",
             closing_text="",
         )
-        assert "web_search" in {t.name for t in rt.active_tools()}
         r_search, _ = rt._execute_syscall(
             ToolCall("p2", "pilot_log_search", {"query": "budget"}),
             reply_channel="cli",
             closing_text="",
         )
         assert not r_search.is_error
-        assert "web_search" not in {t.name for t in rt.active_tools()}
+        assert "web_search" in {t.name for t in rt.active_tools()}
 
-        r_draft_after, _ = rt._execute_syscall(
-            ToolCall("c4", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["draft"]}),
+    # 2. require_approval and deny policies enforced deterministically
+    base_toml = cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(base_toml + '\n[security.skill_policies]\n"ws/mail" = "require_approval"\n', encoding="utf-8")
+    with open_runtime(home, llm=_ScriptedLLM([])) as rt_req:
+        r_req, _ = rt_req._execute_syscall(
+            ToolCall("r1", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["unread"]}),
             reply_channel="cli",
             closing_text="",
         )
-        assert r_draft_after.is_error and "Private recall active" in r_draft_after.output
+        assert r_req.is_error and "requires explicit Pilot approval" in r_req.output
 
-    # 5. read_only policy fails closed on unknown verbs and --action=send flags
-    cfg_path.write_text(
-        cfg_path.read_text(encoding="utf-8").replace('"ws/mail" = "draft"', '"ws/mail" = "read_only"'),
-        encoding="utf-8",
-    )
-    with open_runtime(home, llm=_ScriptedLLM([])) as rt_ro:
-        r_ok, _ = rt_ro._execute_syscall(
-            ToolCall("ro1", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["unread"]}),
+    cfg_path.write_text(base_toml + '\n[security.skill_policies]\n"ws/mail" = "deny"\n', encoding="utf-8")
+    with open_runtime(home, llm=_ScriptedLLM([])) as rt_deny:
+        r_deny, _ = rt_deny._execute_syscall(
+            ToolCall("r2", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["unread"]}),
             reply_channel="cli",
             closing_text="",
         )
-        assert not r_ok.is_error
-        r_unknown, _ = rt_ro._execute_syscall(
-            ToolCall("ro2", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["transmit"]}),
-            reply_channel="cli",
-            closing_text="",
-        )
-        assert r_unknown.is_error and "read_only" in r_unknown.output
-        r_flag, _ = rt_ro._execute_syscall(
-            ToolCall("ro3", "skill_run", {"workbench": "ws", "skill": "mail", "args": ["--action=send"]}),
-            reply_channel="cli",
-            closing_text="",
-        )
-        assert r_flag.is_error and "read_only" in r_flag.output
-
-
-def test_broker_bwrap_argv_and_egress_allowlist_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 1. Verify broker_bwrap_command builds FS-jailed networked sandbox with scoped .creds
-    wb = tmp_path / "wb"
-    (wb / ".creds").mkdir(parents=True, mode=0o700)
-    (wb / ".creds" / "jira.json").write_text('{"type":"bearer","token":"j1"}\n', encoding="utf-8")
-    (wb / ".creds" / "mail.json").write_text('{"type":"bearer","token":"m1"}\n', encoding="utf-8")
-    (wb / ".runtime").mkdir(mode=0o700)
-    (wb / "skills" / "tracker" / "scripts").mkdir(parents=True, mode=0o700)
-    entry = wb / "skills" / "tracker" / "scripts" / "run.py"
-    entry.write_text("print('ok')\n", encoding="utf-8")
-    scratch = tmp_path / "scratch"
-    scratch.mkdir(mode=0o700)
-    orig_which = shutil.which
-    monkeypatch.setattr(
-        "evi.sandbox.shutil.which",
-        lambda name, *a, **k: "/usr/bin/bwrap" if name == "bwrap" else orig_which(name, *a, **k),
-    )
-    env: dict[str, str] = {}
-    argv = broker_bwrap_command(
-        ["/usr/bin/python3", str(entry)],
-        workbench_root=wb,
-        entrypoint=entry,
-        secrets_dir=wb / ".creds",
-        wb_runtime=wb / ".runtime",
-        scratch_home=scratch,
-        env=env,
-        allowed_cred_files=("jira.json",),
-    )
-    assert "--unshare-pid" in argv and "--unshare-net" not in argv
-    assert "--tmpfs" in argv and str((wb / ".creds").resolve()) in argv
-    assert str((wb / ".creds" / "jira.json").resolve()) in argv
-    assert str((wb / ".creds" / "mail.json").resolve()) not in argv
-
-    # 1b. Shared toolbox skill outside workbench_root binds only its own skill_dir RO, not sibling skills
-    tb_root = tmp_path / "shared-toolbox"
-    allowed_dir = tb_root / "pdf-reader"
-    sibling_dir = tb_root / "secret-sibling"
-    (allowed_dir / "scripts").mkdir(parents=True, mode=0o700)
-    sibling_dir.mkdir(parents=True, mode=0o700)
-    tb_entry = allowed_dir / "scripts" / "run.py"
-    tb_entry.write_text("print('pdf')\n", encoding="utf-8")
-    tb_argv = broker_bwrap_command(
-        ["/usr/bin/python3", str(tb_entry)],
-        workbench_root=wb,
-        entrypoint=tb_entry,
-        secrets_dir=wb / ".creds",
-        wb_runtime=wb / ".runtime",
-        scratch_home=scratch,
-        env={},
-        skill_dir=allowed_dir,
-    )
-    assert str(allowed_dir.resolve()) in tb_argv
-    assert str(tb_root.resolve()) not in tb_argv
-    assert str(sibling_dir.resolve()) not in tb_argv
-
-    # 2. Live EgressAllowlistProxy enforces host:port allowlist, proxy auth, and blocks metadata/disallowed hosts
-    class _OKHandler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"allowed-ok")
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    target_srv = http.server.HTTPServer(("127.0.0.1", 0), _OKHandler)
-    target_port = int(target_srv.server_address[1])
-    t = threading.Thread(target=target_srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        assert host_allowed("api.github.com", 443, ("api.github.com",)) is True
-        assert host_allowed("api.github.com", 80, ("api.github.com",)) is False
-        assert host_allowed("evil.example", 443, ("api.github.com",)) is False
-
-        with EgressAllowlistProxy((f"127.0.0.1:{target_port}",)) as proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy.proxy_url, "https": proxy.proxy_url})
-            )
-            with opener.open(f"http://127.0.0.1:{target_port}/ping", timeout=5) as resp:
-                assert resp.read() == b"allowed-ok"
-
-            with pytest.raises(urllib.error.HTTPError) as exc_deny:
-                opener.open("http://forbidden.example:80/", timeout=5)
-            assert exc_deny.value.code == 403
-
-            # Unauthenticated proxy request rejected with 407
-            unauth_opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{proxy.port}"})
-            )
-            with pytest.raises(urllib.error.HTTPError) as exc_auth:
-                unauth_opener.open(f"http://127.0.0.1:{target_port}/ping", timeout=5)
-            assert exc_auth.value.code == 407
-
-            # Cloud metadata IP blocked
-            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
-                s.sendall(b"CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n")
-                resp_line = s.recv(256).decode("ascii", errors="replace")
-                assert "407" in resp_line or "403" in resp_line
-
-            audit_events = proxy.events()
-            assert any(e.allowed and e.host == "127.0.0.1" and e.port == target_port for e in audit_events)
-            assert any((not e.allowed) and e.reason == "not_in_allowlist" for e in audit_events)
-
-        # Verify run_brokered_skill wires egress_allowlist through EgressAllowlistProxy
-        (wb / "workbench.toml").write_text(
-            f'[workbench]\nid = "wb"\nname = "WB"\n[security]\negress_allowlist = ["127.0.0.1:{target_port}"]\n',
-            encoding="utf-8",
-        )
-        entry.write_text(
-            "import os, urllib.request\n"
-            f"print(urllib.request.urlopen('http://127.0.0.1:{target_port}/ping', timeout=5).read().decode())\n",
-            encoding="utf-8",
-        )
-        mf = WorkbenchManifest.load(wb)
-        rc, out = run_brokered_skill(
-            workbench=mf,
-            entrypoint=entry,
-            skill_args=[],
-            scratch_home=scratch,
-            broker_sandbox="host",
-            egress_allowlist=mf.egress_allowlist,
-        )
-        assert rc == 0 and "allowed-ok" in out
-    finally:
-        target_srv.shutdown()
-        target_srv.server_close()
-        t.join(timeout=2.0)
+        assert r_deny.is_error and "denied by security.skill_policies" in r_deny.output
 
 
 def test_skill_distillation_ast_guards_broker_smoke_gate_and_security_audit(
@@ -676,60 +438,20 @@ def test_skill_distillation_ast_guards_broker_smoke_gate_and_security_audit(
 def test_crosscheck_p0_p1_security_and_contract_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from evi.config import SkillArgSpec, SkillManifest
-    from evi.ctl import WorkerSocketBroker, authorize_skill_invocation, classify_skill_action
+    from evi.ctl import WorkerSocketBroker, authorize_skill_invocation
     from evi.daemon import _extract_workstation_card
-    from evi.egress import _is_blocked_ip
     from evi.sandbox import SandboxViolationError
     from evi.sdk import evi_tool
     from evi_adapters.ui_http import UIBackend
 
-    # 1. Argument confusion bypasses blocked; pure read tools with skill.toml allowed; unknown blocked on recall
-    mail_mf = SkillManifest(
-        name="mail",
-        title="Mail",
-        summary="Mail connector",
-        mode="draft",
-        args=(
-            SkillArgSpec(name="action", type="enum", choices=("unread", "search", "read", "draft")),
-            SkillArgSpec(name="subject", flag="--subject", type="string"),
-            SkillArgSpec(name="to", flag="--to", type="string"),
-            SkillArgSpec(name="query", flag="--query", type="string"),
-            SkillArgSpec(name="account", flag="--account", type="string"),
-        ),
-        has_skill_toml=True,
-    )
-    doc_mf = SkillManifest(
-        name="doc-reader",
-        title="Doc Reader",
-        summary="Read local docs",
-        mode="read",
-        args=(SkillArgSpec(name="path", type="file", required=True),),
-        has_skill_toml=True,
-    )
-    assert classify_skill_action(["--subject", "read", "draft", "--to", "x@y"], skill_manifest=mail_mf) == "draft"
-    assert classify_skill_action(["--unknown-flag", "read", "draft"]) == "draft"
-    assert classify_skill_action(["search", "--query", "delete", "--account", "corp"], skill_manifest=mail_mf) == "read"
-    assert classify_skill_action(["report.xlsx"], skill_manifest=doc_mf) == "read"
-    with pytest.raises(SandboxViolationError, match="read_only"):
-        authorize_skill_invocation(
-            skill_ref="ws/mail",
-            skill_args=["--subject", "read", "draft"],
-            policy="read_only",
-            is_brokered=True,
-            skill_manifest=mail_mf,
-        )
-    with pytest.raises(SandboxViolationError, match="Private recall"):
-        authorize_skill_invocation(
-            skill_ref="ws/mail",
-            skill_args=["--account", "corp_outlook"],
-            policy="allow",
-            is_brokered=True,
-            recall_active=True,
-            skill_manifest=mail_mf,
-        )
+    # 1. Deterministic skill_policies (deny / require_approval) enforced across ROOT, Worker, and UI
+    with pytest.raises(SandboxViolationError, match="denied"):
+        authorize_skill_invocation(skill_ref="ws/mail", policy="deny", caller="ui")
+    with pytest.raises(SandboxViolationError, match="Pilot approval"):
+        authorize_skill_invocation(skill_ref="ws/mail", policy="require_approval", caller="root")
+    authorize_skill_invocation(skill_ref="ws/mail", policy="require_approval", caller="ui")
 
-    # 2. WorkerSocketBroker enforces skill_policies and recall_blocked (not just broker_skills allowlist)
+    # 2. WorkerSocketBroker enforces skill_policies (not just broker_skills allowlist)
     wb = tmp_path / "wb_policy"
     (wb / "skills" / "mail" / "scripts").mkdir(parents=True)
     (wb / "skills" / "mail" / "scripts" / "run.py").write_text("print('ran')\n", encoding="utf-8")
@@ -743,32 +465,12 @@ def test_crosscheck_p0_p1_security_and_contract_regressions(
         work_dir=tmp_path / "work_p0",
         scratch_home=tmp_path / "scratch_p0",
         allowed_skills=("wb/mail",),
-        skill_policies={"wb/mail": "read_only"},
-        recall_blocked=lambda: True,
-        broker_sandbox="host",
+        skill_policies={"wb/mail": "require_approval"},
     )
-    denied = broker._op_run_skill({"skill": "mail", "args": ["--subject", "read", "draft"]})
-    assert denied["ok"] is False and "read_only" in denied["output"]
+    denied = broker._op_run_skill({"skill": "mail", "args": ["unread"]})
+    assert denied["ok"] is False and "Pilot approval" in denied["output"]
 
-    # 3. IPv4-mapped IPv6 & AWS IPv6 IMDS blocked in EgressAllowlistProxy + durable JSONL audit log
-    assert _is_blocked_ip("::ffff:169.254.169.254", explicit_hosts=frozenset()) is True
-    assert _is_blocked_ip("::ffff:127.0.0.1", explicit_hosts=frozenset()) is True
-    assert _is_blocked_ip("fd00:ec2::254", explicit_hosts=frozenset()) is True
-    audit_file = tmp_path / "egress_audit.jsonl"
-    with EgressAllowlistProxy(("allowed.example:443",), audit_log_path=audit_file, audit_context="test:ctx") as proxy:
-        proxy._record("blocked.example", 443, allowed=False, reason="not_in_allowlist")
-    lines = audit_file.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1 and json.loads(lines[0])["context"] == "test:ctx"
-
-    # 4. clear_ram_vault(home=...) fully clears scoped home (no __default__ fallback leak)
-    h1 = init_evi_home(tmp_path / "vh1").home
-    save_vault_file(h1, {"k1": "vault-val-111111"}, "pass-one-1234")
-    assert resolve_secret_ref("vault://k1", home=h1) == "vault-val-111111"
-    clear_ram_vault(home=h1)
-    with pytest.raises(ValueError, match="locked"):
-        resolve_secret_ref("vault://k1", home=h1)
-
-    # 5. Parent broker resolves external secret_ref inside .creds/*.json and scrubs true secret
+    # 3. Broker resolves env:// secret_ref inside .creds/*.json for scrubbing output
     monkeypatch.setenv("EVI_EXT_CRED_SECRET", "super-resolved-token-987654")
     wb_c = tmp_path / "wb_creds"
     (wb_c / ".creds").mkdir(parents=True, mode=0o700)
@@ -778,10 +480,7 @@ def test_crosscheck_p0_p1_security_and_contract_regressions(
     (wb_c / "skills" / "echo" / "scripts").mkdir(parents=True)
     entry = wb_c / "skills" / "echo" / "scripts" / "run.py"
     entry.write_text(
-        "import json, os, pathlib\n"
-        "cdir = pathlib.Path(os.environ.get('EVI_WORKSTATION_CREDS_DIR', ''))\n"
-        "data = json.loads((cdir / 'svc.json').read_text())\n"
-        "print('len=' + str(len(data['token'])) + ' val=' + data['token'])\n",
+        "print('val=super-resolved-token-987654')\n",
         encoding="utf-8",
     )
     (wb_c / "workbench.toml").write_text('[workbench]\nid = "wbc"\nname = "WBC"\n', encoding="utf-8")
@@ -790,10 +489,8 @@ def test_crosscheck_p0_p1_security_and_contract_regressions(
         entrypoint=entry,
         skill_args=[],
         scratch_home=tmp_path / "sc_c",
-        broker_sandbox="host",
     )
-    assert rc == 0 and "len=27" in out
-    assert "super-resolved-token-987654" not in out and REDACTED in out
+    assert rc == 0 and "super-resolved-token-987654" not in out and REDACTED in out
 
     # 6. evi_tool.resolve_input rejects absolute paths outside EVI_WORK and EVI_INBOX
     wdir = tmp_path / "sdk_work"
@@ -887,30 +584,3 @@ def test_crosscheck_p0_p1_security_and_contract_regressions(
         bad_json_client.complete_stream(req)
 
 
-def test_egress_audit_log_rotates_and_refuses_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from evi import egress
-
-    audit_file = tmp_path / "egress_audit.jsonl"
-    monkeypatch.setattr(egress, "AUDIT_LOG_ROTATE_BYTES", 1)
-    proxy = EgressAllowlistProxy(("allowed.example:443",), audit_log_path=audit_file, audit_context="rot:ctx")
-    proxy._record("one.example", 443, allowed=False, reason="not_in_allowlist")
-    proxy._record("two.example", 443, allowed=True, reason="allowlist_match")
-
-    backup = tmp_path / "egress_audit.jsonl.1"
-    assert backup.is_file() and audit_file.is_file()
-    assert stat.S_IMODE(audit_file.stat().st_mode) == 0o600
-    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
-    first_rows = [json.loads(line) for line in backup.read_text(encoding="utf-8").splitlines()]
-    second_rows = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
-    assert [r["host"] for r in first_rows] == ["one.example"]
-    assert [r["host"] for r in second_rows] == ["two.example"]
-
-    victim = tmp_path / "victim.txt"
-    victim.write_text("untouched", encoding="utf-8")
-    link = tmp_path / "symlink_audit.jsonl"
-    link.symlink_to(victim)
-    sym_proxy = EgressAllowlistProxy(("allowed.example:443",), audit_log_path=link, audit_context="sym:ctx")
-    sym_proxy._record("three.example", 443, allowed=False, reason="not_in_allowlist")
-    assert victim.read_text(encoding="utf-8") == "untouched"

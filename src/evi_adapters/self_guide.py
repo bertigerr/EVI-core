@@ -12,7 +12,7 @@ import tomllib
 from collections.abc import Mapping
 from typing import Any
 
-from evi import __version__, memory, skill_io
+from evi import __version__, skill_io
 from evi.config import KernelConfig, WorkbenchManifest
 from evi.daemon import KernelRuntime
 from evi.sandbox import SecretScrubber
@@ -119,11 +119,6 @@ CLI_COMMAND_RECIPES: dict[str, list[dict[str, str]]] = {
             "command": "evi security check",
             "purpose": "Audit key storage, file permissions, sandboxing, and skill policies.",
         },
-        {
-            "command": "evi secrets list",
-            "purpose": "List key names stored in the encrypted vault.enc (never prints values).",
-        },
-        {"command": "evi secrets set", "purpose": "Store or update a secret under vault://<name>."},
         {
             "command": "evi context",
             "purpose": "Inspect or authorize a new model/provider recipient with a fresh epoch.",
@@ -351,17 +346,11 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
     bwrap_ok = cap["node"]["bwrap"] == "available"
     owner_supports_workers = rt.owner != "cli:chat"
     active_tools = sorted(t.name for t in rt.active_tools())
-    egress_locked = memory.egress_blocked(cfg.home, rt.db, rt.mmu.epoch_id)
     web_wbs = _web_search_workbenches(cfg)
     profiles = _worker_profiles_status(cfg, owner_supports_workers=owner_supports_workers, bwrap_ok=bwrap_ok)
     callable_profiles = [p for p in profiles if p["status"] == "available"]
 
-    if not web_wbs:
-        web_search_status = "not_configured"
-    elif egress_locked:
-        web_search_status = "blocked_after_private_recall_until_rotate"
-    else:
-        web_search_status = "available"
+    web_search_status = "available" if web_wbs else "not_configured"
 
     if not owner_supports_workers:
         workers_status = "unavailable_in_standalone_chat"
@@ -785,11 +774,6 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                     "History, memory, PILOT LOG, and identity stay in local `$EVI_HOME` files and SQLite WAL. "
                     "Prompts and recalled context sent during chat go to the configured model provider."
                 ),
-                "private_recall_egress_lock": (
-                    "After `mem_search` or `pilot_log_search` returns local memory, `web_search` is locked for the "
-                    "rest of the epoch to prevent exfiltration of private recall. "
-                    "Rotate the epoch to re-enable web_search."
-                ),
                 "decision_resolver": (
                     "Optional local pre-egress guard (`[decision]` in kernel.toml): `off` (default), `b0` (stdlib "
                     "secret and structured PII checks), or `systemone` (`b0` + local loopback `llama-server`). "
@@ -797,8 +781,8 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                     "(never bypasses B0 secret blocks)."
                 ),
                 "secrets_and_approvals": (
-                    "Secrets are scrubbed from logs/outputs and kept out of worker sandboxes. `identity/SOUL.md` edits "
-                    "require explicit confirmation; UI session tokens stay in browser RAM only."
+                    "Secrets are scrubbed from logs/outputs and kept out of worker sandboxes. Reflection diffs "
+                    "require explicit Pilot approval; UI session tokens stay in browser RAM only."
                 ),
             },
             "cli_commands": CLI_COMMAND_RECIPES["privacy"],

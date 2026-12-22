@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -27,7 +26,6 @@ MIN_SECRET_LEN = 6
 MIN_B64_SLICE_LEN = 8
 MAX_OUTPUT_CHARS = 16_000
 MAX_READ_FILE_BYTES = 262_144
-_CURSOR_KEY = os.urandom(32)
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
 SAFE_NETWORK_ENV_PASSTHROUGH = (
@@ -88,13 +86,13 @@ def _extract_json_secret_values(obj: Any, *, key_name: str = "") -> list[str]:
     return found
 
 
-def _resolve_json_secret_refs(obj: Any, *, evi_home: Path | None) -> tuple[Any, bool]:
-    """Recursively resolve supported external secret_ref strings inside a JSON cred structure."""
+def _resolve_json_secret_refs(obj: Any) -> tuple[Any, bool]:
+    """Recursively resolve supported secret_ref strings (`env://`, `file://`) inside a JSON cred structure."""
     if isinstance(obj, dict):
         changed = False
         out_dict: dict[Any, Any] = {}
         for k, v in obj.items():
-            nv, c = _resolve_json_secret_refs(v, evi_home=evi_home)
+            nv, c = _resolve_json_secret_refs(v)
             out_dict[k] = nv
             changed = changed or c
         return out_dict, changed
@@ -102,46 +100,28 @@ def _resolve_json_secret_refs(obj: Any, *, evi_home: Path | None) -> tuple[Any, 
         changed = False
         out_list: list[Any] = []
         for item in obj:
-            ni, c = _resolve_json_secret_refs(item, evi_home=evi_home)
+            ni, c = _resolve_json_secret_refs(item)
             out_list.append(ni)
             changed = changed or c
         return out_list, changed
     if isinstance(obj, str):
         stripped = obj.strip()
         if stripped and is_supported_secret_ref(stripped):
-            resolved = resolve_secret_ref(stripped, required=False, home=evi_home)
-            return resolved, True
+            return resolve_secret_ref(stripped, required=False), True
     return obj, False
 
 
-def resolve_workbench_credentials_overlay(
-    secrets_dir: Path,
-    *,
-    allowed_files: Iterable[str] | None = None,
-    evi_home: Path | None = None,
-    overlay_dir: Path | None = None,
-) -> tuple[dict[str, str], list[str], dict[Path, Path]]:
-    """Load workbench creds, resolving external secret_ref schemes in .creds/*.json on the parent broker.
-
-    When `overlay_dir` is provided, writes resolved (or scoped) 0400 `.json` copies there and returns a
-    mapping `{original_resolved_path: overlay_file_path}` so brokered bwrap/host runs never need host
-    secret-manager access while `SecretScrubber` masks the true resolved secret values.
-    """
+def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Load workbench `.creds/` env assignments and secret values for broker injection and scrubbing."""
     env_vars: dict[str, str] = {}
     values: list[str] = []
-    overlays: dict[Path, Path] = {}
     if not secrets_dir.is_dir() or secrets_dir.is_symlink():
-        return env_vars, values, overlays
-    allow_set = {f.strip() for f in allowed_files if f.strip()} if allowed_files is not None else None
-    staged_json: list[tuple[Path, Path, Any]] = []
-    had_any_ref = False
+        return env_vars, values
     for cred_file in sorted(secrets_dir.rglob("*")):
         if cred_file.is_symlink() or not cred_file.is_file():
             continue
         st = cred_file.stat()
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 65_536:
-            continue
-        if allow_set is not None and cred_file.name not in allow_set and cred_file.stem not in allow_set:
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65_536:
             continue
         text = cred_file.read_text(encoding="utf-8", errors="ignore")
         if cred_file.suffix.lower() == ".json":
@@ -150,13 +130,10 @@ def resolve_workbench_credentials_overlay(
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                resolved_obj, had_refs = _resolve_json_secret_refs(parsed, evi_home=evi_home)
+                resolved_obj, had_refs = _resolve_json_secret_refs(parsed)
                 values.extend(_extract_json_secret_values(parsed))
                 if had_refs:
-                    had_any_ref = True
                     values.extend(_extract_json_secret_values(resolved_obj))
-                if overlay_dir is not None:
-                    staged_json.append((cred_file, cred_file.relative_to(secrets_dir), resolved_obj))
                 continue
         values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
         saw_kv = False
@@ -168,7 +145,7 @@ def resolve_workbench_credentials_overlay(
             if m:
                 key, val = cleaned.partition("=")[0].strip(), m.group(1).strip().strip("'\"")
                 if is_supported_secret_ref(val):
-                    val = resolve_secret_ref(val, required=False, home=evi_home)
+                    val = resolve_secret_ref(val, required=False)
                 if ENV_KEY_RE.match(key):
                     env_vars[key], saw_kv = val, True
             else:
@@ -178,33 +155,10 @@ def resolve_workbench_credentials_overlay(
         if not saw_kv and text.strip() and (stem := re.sub(r"[^A-Za-z0-9_]", "_", cred_file.stem).upper().strip("_")):
             raw_val = text.strip()
             if is_supported_secret_ref(raw_val):
-                raw_val = resolve_secret_ref(raw_val, required=False, home=evi_home)
+                raw_val = resolve_secret_ref(raw_val, required=False)
                 if len(raw_val) >= MIN_SECRET_LEN:
                     values.append(raw_val)
             env_vars[f"EVI_CRED_{stem}"] = raw_val
-    if overlay_dir is not None and staged_json and (had_any_ref or allow_set is not None):
-        overlay_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(overlay_dir, 0o700)
-        for cred_file, rel, resolved_obj in staged_json:
-            dst = overlay_dir / rel
-            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            payload = json.dumps(resolved_obj, ensure_ascii=False)
-            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, payload.encode("utf-8"))
-            finally:
-                os.close(fd)
-            os.chmod(dst, 0o400)
-            overlays[cred_file.resolve()] = dst.resolve()
-    return env_vars, values, overlays
-
-
-def load_workbench_credentials(
-    secrets_dir: Path, *, allowed_files: Iterable[str] | None = None, evi_home: Path | None = None
-) -> tuple[dict[str, str], list[str]]:
-    env_vars, values, _ = resolve_workbench_credentials_overlay(
-        secrets_dir, allowed_files=allowed_files, evi_home=evi_home, overlay_dir=None
-    )
     return env_vars, values
 
 class SecretScrubber:
@@ -322,20 +276,21 @@ def safe_read_file(
         st = target.stat()
     except FileNotFoundError as exc:
         raise ValueError(f"File not found: {rel_path!r}") from exc
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    if not stat.S_ISREG(st.st_mode):
         raise SandboxViolationError(f"Not a regular file: {rel_path!r}")
     version = hashlib.sha256(f"{target}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}".encode()).hexdigest()
+    ver_tag = version[:16]
 
     def token(offset: int, line: int, column: int) -> str:
-        value = f"{offset}:{line}:{column}"
-        return value + ":" + hmac.digest(_CURSOR_KEY, (version + value).encode(), "sha256").hex()
+        return f"{offset}:{line}:{column}:{ver_tag}"
 
     offset, line, column = 0, 1, 0
     if cursor:
-        if not re.fullmatch(r"(?:[0-9]{1,20}:){3}[a-f0-9]{64}", cursor):
+        if not re.fullmatch(r"(?:[0-9]{1,20}:){3}[a-f0-9]{16}", cursor):
             raise ValueError("Invalid cursor")
-        offset, line, column = map(int, cursor.split(":")[:3])
-        if whole or not hmac.compare_digest(token(offset, line, column), cursor):
+        parts = cursor.split(":")
+        offset, line, column = int(parts[0]), int(parts[1]), int(parts[2])
+        if whole or parts[3] != ver_tag:
             raise ValueError("Stale cursor or changed source; restart without cursor")
     fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -447,7 +402,7 @@ def _copy_git_ro_metadata(git_src: Path, git_dst: Path) -> None:
                 or path.is_symlink()
                 or name.startswith(".env")
                 or name.lower().endswith((".key", ".pem", ".p12", ".agekey", ".cms"))
-                or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))
+                or not (path.is_dir() or path.is_file())
             ):
                 skipped.add(name)
         return skipped
@@ -467,7 +422,7 @@ def copy_workspace(source: Path, work: Path, hidden: set[Path], *, include_git_r
         for name in names:
             path = Path(parent) / name
             if (sensitive_path(Path(name)) or path.is_symlink() or path in hidden
-                    or not (path.is_dir() or (path.is_file() and path.stat().st_nlink == 1))):
+                    or not (path.is_dir() or path.is_file())):
                 skipped.add(name)
         return skipped
     shutil.copytree(source, work, ignore=ignore)
@@ -679,127 +634,3 @@ def worker_command(
     return [*args, "--", *effective_argv]
 
 
-def broker_bwrap_command(
-    argv: list[str],
-    *,
-    workbench_root: Path,
-    entrypoint: Path,
-    secrets_dir: Path,
-    wb_runtime: Path,
-    scratch_home: Path,
-    env: dict[str, str],
-    allowed_cred_files: Iterable[str] | None = None,
-    resolved_cred_overlays: Mapping[Path, Path] | None = None,
-    extra_ro_paths: Iterable[Path] = (),
-    skill_dir: Path | None = None,
-    sdk_dir: Path | None = None,
-    target_work: Path | None = None,
-    inbox_files: Sequence[tuple[Path, str]] = (),
-    outbox_dir: Path | None = None,
-) -> list[str]:
-    """Networked-but-FS-jailed bwrap for brokered skills: no host $HOME, ~/.ssh, or $EVI_HOME."""
-    binary = shutil.which("bwrap")
-    if not binary:
-        raise SandboxViolationError("bwrap unavailable for broker sandbox")
-    wb_root_res = workbench_root.resolve()
-    entry_res = entrypoint.resolve()
-    secrets_res = secrets_dir.resolve()
-    rt_res = wb_runtime.resolve()
-    scratch_res = scratch_home.resolve()
-    args = [
-        binary, "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--new-session",
-        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",  # noqa: S108
-        "--tmpfs", "/scratch", "--dir", "/worker",
-    ]
-    for path in (*_BWRAP_SYSTEM_ROOTS, "/etc/ssl", "/etc/ca-certificates", "/etc/pki",
-                 "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"):
-        if Path(path).exists():
-            args.extend(["--ro-bind", path, path])
-    # Mount the workbench read-only at its real path so relative script imports work identically,
-    # then overlay the secrets directory with tmpfs and selectively ro-bind only authorized files.
-    args.extend(["--ro-bind", str(wb_root_res), str(wb_root_res)])
-    # Shared toolbox skills live outside workbench_root; bind only the authorized skill directory RO.
-    skill_bind_root = skill_dir.resolve() if skill_dir is not None else entry_res.parent
-    if skill_dir is not None and (skill_dir.is_symlink() or not skill_bind_root.is_dir()):
-        raise SandboxViolationError("Invalid skill directory for broker bind")
-    ensure_within_directory(entry_res, skill_bind_root)
-    if not skill_bind_root.is_relative_to(wb_root_res):
-        args.extend(["--ro-bind", str(skill_bind_root), str(skill_bind_root)])
-    args.extend(["--bind", str(rt_res), str(rt_res)])
-    args.extend(["--bind", str(scratch_res), str(scratch_res)])
-    if secrets_res.is_dir() and not secrets_res.is_symlink():
-        overlay_map = dict(resolved_cred_overlays) if resolved_cred_overlays else {}
-        if allowed_cred_files is None and not overlay_map:
-            args.extend(["--ro-bind", str(secrets_res), str(secrets_res)])
-        else:
-            args.extend(["--tmpfs", str(secrets_res)])
-            allow_set = (
-                {f.strip() for f in allowed_cred_files if f.strip()}
-                if allowed_cred_files is not None
-                else None
-            )
-            for cand in sorted(secrets_res.iterdir()):
-                if cand.is_symlink() or not cand.is_file():
-                    continue
-                if allow_set is not None and cand.name not in allow_set and cand.stem not in allow_set:
-                    continue
-                cand_res = cand.resolve()
-                bind_src = overlay_map.get(cand_res, cand_res)
-                args.extend(["--ro-bind", str(bind_src), str(cand_res)])
-    for extra_p in extra_ro_paths:
-        if extra_p.exists() and not extra_p.is_symlink():
-            res = extra_p.resolve()
-            args.extend(["--ro-bind", str(res), str(res)])
-    if sdk_dir is not None:
-        sdk_res = sdk_dir.resolve()
-        if sdk_dir.is_symlink() or not sdk_res.is_dir():
-            raise SandboxViolationError("Invalid SDK directory for broker bind")
-        args.extend(["--ro-bind", str(sdk_res), "/opt/evi-sdk"])
-        existing_pp = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = f"{existing_pp}:/opt/evi-sdk" if existing_pp else "/opt/evi-sdk"
-    if target_work is not None:
-        tw_res = target_work.resolve()
-        if target_work.is_symlink() or not tw_res.is_dir():
-            raise SandboxViolationError("Invalid target workbench copy for broker bind")
-        args.extend(["--ro-bind", str(tw_res), "/work"])
-        env["EVI_WORK"] = "/work"
-    if inbox_files:
-        args.extend(["--tmpfs", "/inbox"])
-        for src_path, inbox_name in inbox_files:
-            src_res = src_path.resolve()
-            if src_path.is_symlink() or not src_res.is_file():
-                raise SandboxViolationError(f"Invalid inbox file: {inbox_name!r}")
-            args.extend(["--ro-bind", str(src_res), f"/inbox/{inbox_name}"])
-        env["EVI_INBOX"] = "/inbox"
-    if outbox_dir is not None:
-        out_res = outbox_dir.resolve()
-        if outbox_dir.is_symlink() or not out_res.is_dir():
-            raise SandboxViolationError("Invalid outbox directory for broker bind")
-        args.extend(["--bind", str(out_res), "/outbox"])
-        env["EVI_OUTBOX"] = "/outbox"
-    # Also bind Python virtualenv and non-system interpreter prefix RO so brokered scripts execute in bwrap.
-    if argv:
-        runner_raw = Path(argv[0])
-        if runner_raw.exists():
-            venv_root = runner_raw.parent.parent
-            if (venv_root / "pyvenv.cfg").is_file() and venv_root.is_dir() and not _in_bwrap_system_roots(venv_root):
-                venv_res = venv_root.resolve()
-                args.extend(["--ro-bind", str(venv_res), str(venv_res)])
-                if str(venv_root) != str(venv_res):
-                    args.extend(["--ro-bind", str(venv_res), str(venv_root)])
-            runner_res = runner_raw.resolve()
-            if not _in_bwrap_system_roots(runner_res):
-                interp_prefix = runner_res.parent.parent
-                if (interp_prefix / "lib").is_dir() and interp_prefix.is_dir():
-                    args.extend(["--ro-bind", str(interp_prefix), str(interp_prefix)])
-                else:
-                    args.extend(["--ro-bind", str(runner_res), str(runner_res)])
-    args.extend(["--chdir", str(entry_res.parent)])
-    env.update(
-        HOME=str(scratch_res),
-        TMPDIR="/scratch",
-        WORKBENCH_RUNTIME=str(rt_res),
-        PYTHONNOUSERSITE="1",
-        PYTHONDONTWRITEBYTECODE="1",
-    )
-    return [*args, "--", *argv]

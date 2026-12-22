@@ -257,7 +257,7 @@ class HttpLLMClient:
     def check_configured(self) -> None:
         if self.config.chatgpt_session:
             check_session(self.config.chatgpt_session)
-        elif not resolve_secret_ref(self.config.api_key_ref, required=False, home=self.config.home):
+        elif not resolve_secret_ref(self.config.api_key_ref, required=False):
             raise ValueError("Set the ROOT API key or run evi chatgpt login before starting chat")
 
     def with_timeout(self, seconds: float) -> HttpLLMClient:
@@ -291,7 +291,7 @@ class HttpLLMClient:
         key = (
             self._key
             if self._key is not None
-            else resolve_secret_ref(self.config.api_key_ref, home=self.config.home)
+            else resolve_secret_ref(self.config.api_key_ref)
         )
         if self.config.provider == "anthropic":
             return self._parse_anthropic(self._post_json(*self._build_anthropic(request, key)))
@@ -328,7 +328,7 @@ class HttpLLMClient:
         key = (
             self._key
             if self._key is not None
-            else resolve_secret_ref(self.config.api_key_ref, home=self.config.home)
+            else resolve_secret_ref(self.config.api_key_ref)
         )
         if self.config.provider == "anthropic":
             url, headers, payload = self._build_anthropic(request, key)

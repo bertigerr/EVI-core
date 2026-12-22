@@ -46,7 +46,7 @@ When EVI runs an offline workbench skill inside `bwrap --unshare-all`:
 | `/outbox` (`EVI_OUTBOX`) | Read-write | Bounded output folder for emitted files. Collected, validated (no symlinks/exec/secrets), SHA-256 hashed, and stored under `$EVI_HOME/runtime/artifacts/`. |
 | `/opt/evi-sdk` (`EVI_SDK_DIR`) | Read-only | Contains ONLY `evi_tool.py` (automatically importable via `import evi_tool`, even under `python3 -I`). |
 
-For brokered skills (`[security].broker_skills`), EVI runs inside a networked filesystem jail (`broker_sandbox = "auto" | "bwrap"`), mounts only authorized `.creds/` files (`skill_creds`), enforces `egress_allowlist` via a local authenticated proxy, exposes `/opt/evi-sdk` on `PYTHONPATH`, and scrubs all secrets from output.
+For brokered skills (`[security].broker_skills`), EVI runs out-of-process with a sanitized environment and temporary `HOME`, exposes `/opt/evi-sdk` on `PYTHONPATH`, enforces `[security.skill_policies]` (`allow` | `require_approval` | `deny`), and scrubs all secrets from output.
 
 ## `evi_tool` Micro-SDK Reference
 

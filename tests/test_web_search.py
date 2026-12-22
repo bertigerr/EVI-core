@@ -33,8 +33,6 @@ def test_search_grants_and_dispatch(tmp_path: Path) -> None:
         assert "web_search" not in {t.name for t in rt.active_tools()}
         assert "not allowed" in run("example")
         grant = base + '[toolbox]\nallow = ["web-search"]\n'
-        manifest.write_text(grant + '[security]\negress_allowlist = ["example.org"]\n')
-        assert "not allowed" in run("example")
         manifest.write_text(grant)
         assert "web_search" in {t.name for t in rt.active_tools()}
         assert "not allowed" in run("example", "other")

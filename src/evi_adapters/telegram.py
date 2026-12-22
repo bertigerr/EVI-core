@@ -127,7 +127,7 @@ class TelegramPoller:
         cred = (
             self._explicit_cred
             if self._explicit_cred is not None
-            else resolve_secret_ref(self.config.bot_token_ref, home=self.config.home)
+            else resolve_secret_ref(self.config.bot_token_ref)
         )
         url = f"{self._api_base}/bot{cred}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

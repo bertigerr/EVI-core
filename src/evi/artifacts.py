@@ -37,8 +37,8 @@ def read(path: Path) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o111:
-            raise ValueError("Expected a single, non-executable regular file")
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o111:
+            raise ValueError("Expected a non-executable regular file")
         data = stream.read(1_048_577)
         if not data or len(data) > 1_048_576 or len(data) != info.st_size or b"\0" in data:
             raise ValueError("Empty, changed, binary or oversized output")

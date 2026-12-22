@@ -34,7 +34,6 @@ from evi.daemon import KernelRuntime, RuntimeBusyError
 from evi.db import KernelDB, utc_now_iso
 from evi.model import LLMError
 from evi.sandbox import SecretScrubber, probe_bwrap_namespaces, resolve_workbench_secrets_dir
-from evi.secrets import vault_path
 from evi.watch import add_watch, cancel_watch
 from evi_adapters.runtime import open_runtime
 from evi_adapters.telegram import TelegramError, TelegramPoller
@@ -129,7 +128,7 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
         if poller:
             if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
                 raise ValueError("Telegram owner changed. Use a separate home.")
-            resolve_secret_ref(telegram.bot_token_ref, home=rt.config.home)
+            resolve_secret_ref(telegram.bot_token_ref)
         tick = stack.enter_context(console(rt)) if console else None
         previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
         print(f"EVI up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
@@ -183,8 +182,8 @@ def _check_private_mode(path: Path, *, expected_dir: bool) -> str | None:
     st = path.lstat()
     if expected_dir and not stat.S_ISDIR(st.st_mode):
         return f"Expected directory: {path}"
-    if not expected_dir and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
-        return f"Expected regular single-link file: {path}"
+    if not expected_dir and not stat.S_ISREG(st.st_mode):
+        return f"Expected regular file: {path}"
     if os.name == "posix":
         if st.st_uid != os.getuid():
             return f"Wrong owner UID on private path: {path}"
@@ -204,7 +203,6 @@ def security_audit(home: str | None) -> dict[str, Any]:
     bwrap_ok, bwrap_detail = probe_bwrap_namespaces()
     posture: dict[str, Any] = {
         "home": str(root),
-        "vault_present": vault_path(root).is_file(),
         "orphan_key_files": [],
         "workstation_accounts": {},
     }
@@ -214,7 +212,6 @@ def security_audit(home: str | None) -> dict[str, Any]:
         (root / "runtime", True),
         (root / "kernel.toml", False),
         (root / "runtime/kernel.sqlite", False),
-        (root / "runtime/vault.enc", False),
         (root / "runtime/ui.token", False),
     ):
         if issue := _check_private_mode(target, expected_dir=is_dir):
@@ -269,17 +266,15 @@ def security_audit(home: str | None) -> dict[str, Any]:
         if orphans:
             posture["orphan_key_files"] = orphans
             warnings.append(
-                f"{len(orphans)} unreferenced managed key file(s) in runtime/; run 'evi secrets cleanup-orphans'"
+                f"{len(orphans)} unreferenced managed key file(s) in runtime/; run 'evi security cleanup-keys'"
             )
 
     # Policy relaxations
     posture.update({
         "bash_mode": cfg.security.bash_mode,
-        "broker_sandbox": cfg.security.broker_sandbox,
         "trusted_local_workers": list(cfg.security.trusted_local_workers),
         "broker_skills": list(cfg.security.broker_skills),
         "skill_policies": dict(cfg.security.skill_policies),
-        "skill_creds": {k: list(v) for k, v in cfg.security.skill_creds},
         "allow_insecure_http": cfg.root.allow_insecure_http,
         "api_key_scheme": cfg.root.api_key_ref.partition("://")[0] if "://" in cfg.root.api_key_ref else "chatgpt",
     })
@@ -288,10 +283,6 @@ def security_audit(home: str | None) -> dict[str, Any]:
     if cfg.security.trusted_local_workers:
         names = ", ".join(cfg.security.trusted_local_workers)
         warnings.append(f"Trusted local (unsandboxed) workers enabled for: {names}")
-    if cfg.security.broker_sandbox == "host":
-        warnings.append("security.broker_sandbox='host' disables filesystem jailing for brokered skills")
-    elif cfg.security.broker_sandbox == "bwrap" and not bwrap_ok:
-        high.append(f"security.broker_sandbox='bwrap' requires working user namespaces ({bwrap_detail})")
     if cfg.security.bash_mode == "bwrap" and not bwrap_ok:
         high.append(f"security.bash_mode='bwrap' requires working user namespaces ({bwrap_detail})")
     if cfg.root.allow_insecure_http:
@@ -307,15 +298,13 @@ def security_audit(home: str | None) -> dict[str, Any]:
             "if this is a local proxy forwarding to cloud (e.g. LiteLLM), set decision.recipient_tier explicitly"
         )
 
-    # Mounted workbenches: .creds permissions, egress allowlists, workstation.toml account modes
-    egress_map: dict[str, list[str]] = {}
+    # Mounted workbenches: .creds permissions and workstation.toml account modes
     for wb_id, wb_root in sorted(cfg.mounts.items()):
         try:
-            mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+            WorkbenchManifest.load_optional(wb_id, wb_root)
         except (OSError, ValueError) as exc:
             high.append(f"Workbench {wb_id}: {exc}")
             continue
-        egress_map[wb_id] = list(mf.egress_allowlist)
         s_dir = resolve_workbench_secrets_dir(wb_root)
         if s_dir.exists() or s_dir.is_symlink():
             if issue := _check_private_mode(s_dir, expected_dir=True):
@@ -341,10 +330,6 @@ def security_audit(home: str | None) -> dict[str, Any]:
                         warnings.append(f"Workbench {wb_id} has read_write accounts: {', '.join(sorted(rw))}")
             except (OSError, tomllib.TOMLDecodeError):
                 warnings.append(f"Workbench {wb_id}: could not parse workstation.toml")
-    posture["egress_allowlists"] = egress_map
-    if cfg.security.broker_skills and not bwrap_ok:
-        warnings.append(f"bwrap user namespaces unavailable ({bwrap_detail}); brokered skills fall back in 'auto' mode")
-
     return {
         "ok": not high,
         "high": high,
@@ -371,12 +356,10 @@ def diagnose(home: str | None) -> dict[str, Any]:
         cfg = KernelConfig.load(root)
         policy = meter.policy(root)
         report.update(provider=cfg.root.provider, model=cfg.root.model, owner=_owner_status(runtime),
-                      api_key_present=bool(resolve_secret_ref(cfg.root.api_key_ref, required=False, home=root)),
+                      api_key_present=bool(resolve_secret_ref(cfg.root.api_key_ref, required=False)),
                       bwrap_installed=bool(shutil.which("bwrap")), mounts=sorted(cfg.mounts))
         if cfg.security.bash_mode == "bwrap" and not bwrap_ok:
             blockers.append(f"security.bash_mode='bwrap' requires working bwrap namespaces ({bwrap_detail})")
-        if cfg.security.broker_sandbox == "bwrap" and not bwrap_ok:
-            blockers.append(f"security.broker_sandbox='bwrap' requires working bwrap namespaces ({bwrap_detail})")
         if cfg.root.chatgpt_session:
             from evi_adapters.http import USAGE, check_session
 
@@ -386,15 +369,9 @@ def diagnose(home: str | None) -> dict[str, Any]:
             except (ValueError, OSError):
                 blockers.append("ChatGPT plan not connected; run evi chatgpt login")
         elif not report["api_key_present"]:
-            if cfg.root.api_key_ref.startswith("vault://") and vault_path(root).is_file():
-                report["vault_locked"] = True
-                blockers.append(
-                    "Encrypted runtime/vault.enc is locked; run 'evi diagnose --unlock' or start with '--unlock'"
-                )
-            else:
-                blockers.append("Set root.api_key_ref in the service environment or run evi chatgpt login")
+            blockers.append("Set root.api_key_ref in the service environment or run evi chatgpt login")
         if cfg.telegram.enabled and (cfg.telegram.allowed_user_id <= 0 or not resolve_secret_ref(
-                cfg.telegram.bot_token_ref, required=False, home=root)):
+                cfg.telegram.bot_token_ref, required=False)):
             blockers.append("Check Telegram owner and token")
         if policy.get("strict") and policy.get("price") != "free" and (
                 policy.get("price") != "fixed" or not policy.get("per_call_micros") or not policy.get("daily_micros")):

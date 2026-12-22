@@ -134,8 +134,8 @@ def _read_verified_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise SandboxViolationError(f"Expected a single regular file: {path.name}")
+        if not stat.S_ISREG(info.st_mode):
+            raise SandboxViolationError(f"Expected a regular file: {path.name}")
         if info.st_size <= 0 or info.st_size > max_bytes:
             raise ValueError(f"File {path.name!r} exceeds size bounds (1..{max_bytes} bytes)")
         chunks: list[bytes] = []
@@ -331,13 +331,12 @@ def collect_outbox(
 
     staged: list[tuple[str, bytes, str, str]] = []
     total_bytes = 0
-    home_str = str(home.resolve())
     for cand in entries:
         linfo = cand.lstat()
         if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
             raise SandboxViolationError(f"Outbox rejects symlinks and directories: {cand.name!r}")
-        if linfo.st_nlink != 1 or (linfo.st_mode & 0o111):
-            raise SandboxViolationError(f"Outbox rejects hardlinked or executable files: {cand.name!r}")
+        if linfo.st_mode & 0o111:
+            raise SandboxViolationError(f"Outbox rejects executable files: {cand.name!r}")
         safe_name = sanitize_filename(cand.name)
         ext = Path(safe_name).suffix.lower()
         if ext not in ALLOWED_OUTBOX_EXTENSIONS:
@@ -353,9 +352,9 @@ def collect_outbox(
                 text = data.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise SandboxViolationError(f"Outbox text artifact is not valid UTF-8: {safe_name!r}") from exc
-            if scrubber.scrub(text) != text or REDACTED in text or home_str in text:
+            if scrubber.scrub(text) != text or REDACTED in text:
                 raise SandboxViolationError(
-                    f"Outbox artifact rejected: contains secrets or private paths ({safe_name})"
+                    f"Outbox artifact rejected: contains secrets ({safe_name})"
                 )
         digest_hex = hashlib.sha256(data).hexdigest()
         mime = detect_mime(safe_name)

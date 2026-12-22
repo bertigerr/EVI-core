@@ -298,7 +298,7 @@ class KernelDB:
         if not path:
             return
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if path.resolve() != path or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        if path.resolve() != path or (path.exists() and not path.is_file()):
             raise ValueError("Unsafe UI mirror")
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             fixed = Path(tmp) / "mirror"

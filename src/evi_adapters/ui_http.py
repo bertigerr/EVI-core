@@ -75,7 +75,6 @@ MAX_SSE_SUBSCRIBERS = 16
 SSE_QUEUE_SIZE = 256
 SSE_KEEPALIVE_SEC = 15.0
 RATE_LIMIT_WINDOW_SEC = 60.0
-MAX_REQUESTS_PER_WINDOW = 180
 MAX_AUTH_FAILURES_PER_WINDOW = 20
 MAX_CONCURRENT_SKILL_RUNS = 4
 DEFAULT_SKILL_TIMEOUT_SEC = 30
@@ -142,7 +141,7 @@ def _is_provider_connected(cfg: KernelConfig) -> bool:
         except (ValueError, OSError):
             return False
     try:
-        return bool(resolve_secret_ref(root.api_key_ref, required=False, home=cfg.home))
+        return bool(resolve_secret_ref(root.api_key_ref, required=False))
     except ValueError:
         return False
 
@@ -258,7 +257,6 @@ class UIBackend:
         self.allowed_origins = frozenset(_normalize_origin(o) for o in allowed_origins if o.strip())
         self.model_transport: TransportFn = model_transport or http.stdlib_http_transport
         self.bus = UIEventBus()
-        self.req_limiter = _RateLimiter(limit=MAX_REQUESTS_PER_WINDOW)
         self.auth_limiter = _RateLimiter(limit=MAX_AUTH_FAILURES_PER_WINDOW)
         self._skill_sem = threading.BoundedSemaphore(MAX_CONCURRENT_SKILL_RUNS)
         self._model_cache_lock = threading.Lock()
@@ -503,12 +501,9 @@ class UIBackend:
         cfg = self._load_cfg()
         return reflect.show_diff(cfg, diff_id)
 
-    def decide_diff(self, diff_id: str, action: str, *, confirm_soul: bool = False) -> dict[str, Any]:
+    def decide_diff(self, diff_id: str, action: str) -> dict[str, Any]:
         cfg = self._load_cfg()
         if action == "approve":
-            detail = reflect.show_diff(cfg, diff_id)
-            if detail.get("target") == "identity/SOUL.md" and not confirm_soul:
-                raise ValueError("Explicit confirm_soul=true is required to approve identity/SOUL.md edits")
             return reflect.approve_diff(cfg, diff_id)
         if action == "reject":
             return reflect.reject_diff(cfg, diff_id)
@@ -808,11 +803,7 @@ class UIBackend:
         is_brokered = skill_ref in cfg.security.broker_skills
         authorize_skill_invocation(
             skill_ref=skill_ref,
-            skill_args=skill_args,
             policy=cfg.security.policy_for_skill(skill_ref),
-            is_brokered=is_brokered,
-            recall_active=False,
-            skill_manifest=skill_mf,
             caller="ui",
         )
         scrubber = self._scrubber()
@@ -868,9 +859,6 @@ class UIBackend:
                 outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if is_brokered:
                     base_secrets = collect_node_secrets(cfg, extra=(self.token,))
-                    scoped_creds = cfg.security.creds_for_skill(skill_ref)
-                    if scoped_creds is None:
-                        scoped_creds = manifest.creds_for_skill(skill_name)
                     rc, raw_out = run_brokered_skill(
                         workbench=manifest,
                         entrypoint=entrypoint,
@@ -878,10 +866,6 @@ class UIBackend:
                         scratch_home=scratch,
                         base_secrets=base_secrets,
                         timeout_sec=timeout_sec,
-                        broker_sandbox=cfg.security.broker_sandbox,
-                        allowed_cred_files=scoped_creds,
-                        egress_allowlist=manifest.egress_allowlist,
-                        skill_dir=skill_dir,
                         target_workbench=target_manifest,
                         evi_home=self.home,
                         hidden_secret_dirs=hidden_secrets,
@@ -1261,7 +1245,7 @@ class UIBackend:
                         and base_url == cfg.root.base_url
                         and cfg.root.provider != "chatgpt"
                     )
-                    has_existing = bool(resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home))
+                    has_existing = bool(resolve_secret_ref(cfg.root.api_key_ref, required=False))
                     if not (same_endpoint and has_existing):
                         raise ValueError("api_key is required for this provider")
                     api_key_ref = cfg.root.api_key_ref
@@ -1369,7 +1353,7 @@ class UIBackend:
                 models = cached
             else:
                 try:
-                    api_key = resolve_secret_ref(root.api_key_ref, required=False, home=self.home)
+                    api_key = resolve_secret_ref(root.api_key_ref, required=False)
                     if not api_key:
                         catalog_error = "unconfigured"
                     else:
@@ -1473,7 +1457,7 @@ class UIBackend:
                     "base_url": base_url,
                     "models": [],
                 }
-            api_key = resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home)
+            api_key = resolve_secret_ref(cfg.root.api_key_ref, required=False)
             if not api_key:
                 return {"ok": False, "error": "unconfigured", "protocol": provider, "base_url": base_url, "models": []}
 
@@ -1562,7 +1546,7 @@ class UIBackend:
             )
             if endpoint_changed:
                 raise ValueError("api_key is required when switching to a different provider or base_url")
-            if not resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home):
+            if not resolve_secret_ref(cfg.root.api_key_ref, required=False):
                 raise ValueError("api_key is required when no credential is configured")
 
         with self._model_cache_lock:
@@ -1750,9 +1734,6 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             )
             return False, origin
         client = self._client_key()
-        if not self.server.backend.req_limiter.allow(client):
-            self._send_json(429, {"error": "rate_limited", "message": "Too many requests"}, origin=origin)
-            return False, origin
         auth = str(self.headers.get("Authorization", "")).strip()
         prefix = "Bearer "
         presented = auth[len(prefix):] if auth.startswith(prefix) else ""
@@ -2043,11 +2024,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, backend.grant_egress_once(body), origin=origin)
                 return
             if (m := _DIFF_ACTION_RE.fullmatch(path)) is not None:
-                self._send_json(
-                    200,
-                    backend.decide_diff(m.group(1), m.group(2), confirm_soul=body.get("confirm_soul") is True),
-                    origin=origin,
-                )
+                self._send_json(200, backend.decide_diff(m.group(1), m.group(2)), origin=origin)
                 return
             if (m := _WORKER_ACTION_RE.fullmatch(path)) is not None:
                 action = str(body.get("action") or "").strip().lower()

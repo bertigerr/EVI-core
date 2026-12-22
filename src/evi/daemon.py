@@ -37,7 +37,6 @@ from evi.config import (
 )
 from evi.ctl import (
     authorize_skill_invocation,
-    classify_skill_action,
     resolve_skill_dir,
     resolve_skill_entrypoint,
     run_brokered_skill,
@@ -76,7 +75,6 @@ from evi.sandbox import (
 from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi.watch import check_watches
 
-_classify_skill_action = classify_skill_action
 _CHATGPT_ACCOUNT_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_IDENTITY_DOC_BYTES = 65_536
 
@@ -110,8 +108,8 @@ def _validate_chatgpt_session_account(home: Path, account: str) -> Path:
     if not resolved.is_relative_to(chatgpt_dir):
         raise ValueError("Invalid ChatGPT session path")
     st = session_path.lstat()
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise ValueError("ChatGPT session must be a regular single-link file")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("ChatGPT session must be a regular file")
     return resolved
 
 
@@ -244,7 +242,7 @@ class HomeRuntimeLock:
     def acquire(cls, home: Path, *, owner: str = "kernel") -> HomeRuntimeLock:
         (home / "runtime").mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = home / "runtime" / "kernel.lock"
-        if lock_path.resolve() != lock_path or (lock_path.exists() and lock_path.stat().st_nlink != 1):
+        if lock_path.resolve() != lock_path or lock_path.is_symlink():
             raise ValueError("Invalid owner lock")
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -380,9 +378,6 @@ class KernelRuntime:
             self.db.scrub_fn = self.scrubber.scrub
             self.owner, self.verbose = owner, verbose
             self.db.model = config.root.provider + "/" + config.root.model
-            private = (config.home / "runtime/continuity.id").exists() or (config.home / "memory").exists()
-            if private and (config.security.bash_mode == "host_unsandboxed" or config.security.trusted_local_workers):
-                raise ValueError("Continuity requires isolated workers and no host shell")
             self.db.repair_mirror()
             self.db.recover()
             self.run_id = 0
@@ -714,7 +709,6 @@ class KernelRuntime:
             tools.append(MEM_TOOL)
         if self._has_callable_skills():
             tools.append(SKILL_RUN_TOOL)
-        egress_locked = memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id)
         if self.config.security.bash_mode == "bwrap":
             tools.append(BWRAP_BASH_TOOL)
         elif self.config.security.bash_mode == "host_unsandboxed":
@@ -723,8 +717,6 @@ class KernelRuntime:
             tools.append(PROC_SPAWN_TOOL)
         ext_specs: list[ToolSpec] = []
         for ext in self.extensions.tools:
-            if ext.egress and egress_locked:
-                continue
             if (spec := ext.spec_fn(self)) is not None:
                 ext_specs.append(spec)
         return (
@@ -1550,18 +1542,11 @@ class KernelRuntime:
                         recipient = ext.recipient if (authorized and ext is not None) else "local"
                         op = self.db.intent(self.run_id, name, args, recipient, "syscall")
                         if not authorized:
-                            if ext is not None and ext.egress and memory.egress_blocked(
-                                self.config.home, self.db, self.mmu.epoch_id
-                            ):
-                                err_msg = f"Error: Private recall: {ext.name} is blocked until session_rotate"
-                                err_kind = "ValueError"
-                            else:
-                                err_msg = (
-                                    f"Error: Tool {self.scrubber.scrub(tc.name)!r} "
-                                    "is not authorized in the current context"
-                                )
-                                err_kind = "UnauthorizedTool"
-                            tr, rot = ToolResult(tc.call_id, tc.name, err_msg, True, err_kind), None
+                            err_msg = (
+                                f"Error: Tool {self.scrubber.scrub(tc.name)!r} "
+                                "is not authorized in the current context"
+                            )
+                            tr, rot = ToolResult(tc.call_id, tc.name, err_msg, True, "UnauthorizedTool"), None
                             self.db.outcome(op, "failed", tr.output)
                         else:
                             skill_brokered = False
@@ -1572,30 +1557,14 @@ class KernelRuntime:
                                     sk_arg = str(tc.arguments.get("skill", "")).strip()
                                     if not wb_arg or not sk_arg:
                                         raise ValueError("skill_run requires 'workbench' and 'skill'")
-                                    raw_sk_args = tc.arguments.get("args", [])
-                                    if raw_sk_args is None:
-                                        pre_args: list[str] = []
-                                    elif isinstance(raw_sk_args, list):
-                                        pre_args = [str(item) for item in raw_sk_args][:64]
-                                    elif isinstance(raw_sk_args, str):
-                                        pre_args = shlex.split(raw_sk_args)[:64] if raw_sk_args.strip() else []
-                                    else:
-                                        raise ValueError("skill_run 'args' must be a list of strings")
                                     wb_root_pre = self._resolve_mounted_workbench(wb_arg)
                                     mf_pre = WorkbenchManifest.load_optional(wb_arg, wb_root_pre)
-                                    sk_dir_pre, _ = resolve_skill_dir(mf_pre, sk_arg)
-                                    sk_mf_pre = load_skill_manifest(sk_dir_pre, sk_arg)
+                                    resolve_skill_dir(mf_pre, sk_arg)
                                     skill_ref_pre = f"{wb_arg}/{sk_arg}"
                                     skill_brokered = skill_ref_pre in self.config.security.broker_skills
                                     authorize_skill_invocation(
                                         skill_ref=skill_ref_pre,
-                                        skill_args=pre_args,
                                         policy=self.config.security.policy_for_skill(skill_ref_pre),
-                                        is_brokered=skill_brokered,
-                                        recall_active=memory.egress_blocked(
-                                            self.config.home, self.db, self.mmu.epoch_id
-                                        ),
-                                        skill_manifest=sk_mf_pre,
                                         caller="root",
                                     )
                                 except (SandboxViolationError, FileNotFoundError, ValueError, KeyError) as exc:
@@ -1789,8 +1758,6 @@ class KernelRuntime:
                 )
                 return ToolResult(tc.call_id, tc.name, out, False), None
             if (ext := self._ext_tools.get(tc.name)) is not None:
-                if ext.egress and memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id):
-                    raise ValueError(f"Private recall: {ext.name} is blocked until session_rotate")
                 if ext.egress:
                     ext_payload = json.dumps(a, sort_keys=True, ensure_ascii=False)
                     ext_dec = self.egress_gate.evaluate(
@@ -1903,11 +1870,7 @@ class KernelRuntime:
 
         authorize_skill_invocation(
             skill_ref=skill_ref,
-            skill_args=skill_args,
             policy=self.config.security.policy_for_skill(skill_ref),
-            is_brokered=is_brokered,
-            recall_active=memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id),
-            skill_manifest=skill_mf,
             caller="root",
         )
 
@@ -1920,19 +1883,12 @@ class KernelRuntime:
             outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             if is_brokered:
                 base_secrets = collect_node_secrets(self.config, extra=self._registered_secrets)
-                scoped_creds = self.config.security.creds_for_skill(skill_ref)
-                if scoped_creds is None:
-                    scoped_creds = manifest.creds_for_skill(skill_name)
                 rc, output = run_brokered_skill(
                     workbench=manifest,
                     entrypoint=entrypoint,
                     skill_args=skill_args,
                     scratch_home=scratch,
                     base_secrets=base_secrets,
-                    broker_sandbox=self.config.security.broker_sandbox,
-                    allowed_cred_files=scoped_creds,
-                    egress_allowlist=manifest.egress_allowlist,
-                    skill_dir=skill_dir,
                     target_workbench=target_manifest,
                     evi_home=self.config.home,
                     hidden_secret_dirs=hidden_secrets,

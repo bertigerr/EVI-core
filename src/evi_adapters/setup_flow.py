@@ -260,7 +260,7 @@ def _op_state(home: Path) -> dict[str, object]:
         except (ValueError, OSError):
             connected = False
     else:
-        connected = bool(resolve_secret_ref(root.api_key_ref, required=False, home=home))
+        connected = bool(resolve_secret_ref(root.api_key_ref, required=False))
     out: dict[str, object] = {
         "connected": connected,
         "provider": root.provider,

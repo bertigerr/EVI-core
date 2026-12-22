@@ -58,7 +58,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | --- | --- | --- | --- |
 | `GET /api/v1/diffs` | — | `200 {diffs: [...]}` | List pending cold-reflection diffs |
 | `GET /api/v1/diffs/<id>` | — | `200` diff detail | Full unified patch and metadata for one pending diff |
-| `POST /api/v1/diffs/<id>/approve` | `{"confirm_soul"?: true}` | `200` apply receipt | Base-hash verified atomic diff apply (`identity/SOUL.md` requires `confirm_soul: true`) |
+| `POST /api/v1/diffs/<id>/approve` | `{}` | `200` apply receipt | Base-hash verified atomic diff apply |
 | `POST /api/v1/diffs/<id>/reject` | `{}` | `200` reject receipt | Discard pending diff |
 | `GET /api/v1/capabilities` | — | `200 {node, bwrap_detail, workbenches, skills}` | Live capability discovery across node surfaces, mounted workbenches (`role`: `project`\|`toolbox`), and installed skills (`skill.toml` schema, policy, status, IO) |
 | `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (enriched with `workbench_role`, `policy`, `status`, `title`, `summary`, `kind`, `mode`, `card_schema`, `targets_workbench`, `io`, `args`) and quarantined staged skills |

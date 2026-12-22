@@ -27,7 +27,6 @@ from evi.secrets import (
 from evi.secrets import (
     read_chatgpt_session_secrets,
     read_ui_token_secret,
-    unlocked_vault_secrets,
 )
 from evi.secrets import (
     resolve_secret_ref as resolve_secret_ref,
@@ -35,8 +34,7 @@ from evi.secrets import (
 
 SUPPORTED_ROOT_PROVIDERS = frozenset({"anthropic", "openai_compat", "gemini", "chatgpt"})
 SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
-SUPPORTED_BROKER_SANDBOXES = frozenset({"auto", "bwrap", "host"})
-SUPPORTED_SKILL_POLICIES = frozenset({"allow", "read_only", "draft", "require_approval", "deny"})
+SUPPORTED_SKILL_POLICIES = frozenset({"allow", "require_approval", "deny"})
 SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
 SUPPORTED_DECISION_MODES = frozenset({"off", "b0", "systemone"})
 SUPPORTED_RECIPIENT_TIERS = frozenset({"auto", "local", "trusted_zdr", "public_cloud"})
@@ -65,8 +63,6 @@ _ARG_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 _ARG_FLAG_RE = re.compile(r"^--?[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 _MAX_SKILL_TOML_BYTES = 32_768
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
-_EGRESS_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(?::[0-9]{1,5})?$")
-_CRED_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_TG_ENV_REF = "env://EVI_TG_TOKEN"
 KNOWN_WORKER_BINARIES: tuple[tuple[str, str], ...] = (
@@ -149,21 +145,13 @@ class SecurityConfig:
     bash_mode: str = "disabled"
     trusted_local_workers: tuple[str, ...] = ()
     broker_skills: tuple[str, ...] = ()
-    broker_sandbox: str = "auto"
     skill_policies: tuple[tuple[str, str], ...] = ()
-    skill_creds: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def policy_for_skill(self, ref: str) -> str:
         for key, policy in self.skill_policies:
             if key == ref:
                 return policy
         return "allow"
-
-    def creds_for_skill(self, ref: str) -> tuple[str, ...] | None:
-        for key, files in self.skill_creds:
-            if key == ref:
-                return files
-        return None
 
 @dataclass(frozen=True, slots=True)
 class HarnessConfig:
@@ -192,16 +180,8 @@ class WorkbenchManifest:
     verifier_cmd: str = ""
     sandbox: str = "bwrap"
     secrets_dir: str = ".creds"
-    egress_allowlist: tuple[str, ...] = ()
     expose_git_ro: bool = False
-    skill_creds: tuple[tuple[str, tuple[str, ...]], ...] = ()
     role: str = "project"
-
-    def creds_for_skill(self, skill_name: str) -> tuple[str, ...] | None:
-        for key, files in self.skill_creds:
-            if key == skill_name:
-                return files
-        return None
 
     @classmethod
     def load(cls, workbench_root: Path | str) -> WorkbenchManifest:
@@ -244,8 +224,6 @@ class WorkbenchManifest:
         expose_git_ro = sec_tb.get("expose_git_ro", False)
         if type(expose_git_ro) is not bool:
             raise ValueError("Expected a boolean security.expose_git_ro")
-        egress = _parse_egress_allowlist(sec_tb.get("egress_allowlist"))
-        skill_creds = _parse_skill_creds(sec_tb.get("skill_creds"), require_slash=False)
         role = str(wb_tb.get("role", "project")).strip().lower() or "project"
         if role not in SUPPORTED_WB_ROLES:
             raise ValueError(f"Unsupported workbench.role={role!r}; expected {sorted(SUPPORTED_WB_ROLES)}")
@@ -255,8 +233,8 @@ class WorkbenchManifest:
             toolbox_allow=_str_tuple(tb_tb.get("allow")),
             declared_broker_skills=_str_tuple(tb_tb.get("broker_skills")),
             verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
-            sandbox=sandbox, secrets_dir=secrets_rel, egress_allowlist=egress,
-            expose_git_ro=expose_git_ro, skill_creds=skill_creds, role=role,
+            sandbox=sandbox, secrets_dir=secrets_rel,
+            expose_git_ro=expose_git_ro, role=role,
         )
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +265,7 @@ class KernelConfig:
         root = self.root
         # OAuth access tokens rotate. Pin the verified subject + issued client (workspace) instead.
         identity = root.chatgpt_session.stem if root.chatgpt_session else resolve_secret_ref(
-            root.api_key_ref, required=False, home=self.home)
+            root.api_key_ref, required=False)
         binding = ("recipient-v2", root.provider, root.model, root.base_url, identity)
         return hashlib.sha256(repr(binding).encode()).hexdigest()
 
@@ -308,12 +286,7 @@ class KernelConfig:
         )
         if (bash_mode := str(sec_tb.get("bash_mode", "disabled"))) not in SUPPORTED_BASH_MODES:
             raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
-        if (broker_sandbox := str(sec_tb.get("broker_sandbox", "auto"))) not in SUPPORTED_BROKER_SANDBOXES:
-            raise ValueError(
-                f"Unsupported security.broker_sandbox={broker_sandbox!r}; expected {sorted(SUPPORTED_BROKER_SANDBOXES)}"
-            )
         skill_policies = _parse_skill_policies(sec_tb.get("skill_policies"))
-        skill_creds = _parse_skill_creds(sec_tb.get("skill_creds"), require_slash=True)
         if (provider := str(root_tb.get("provider", "anthropic"))) not in SUPPORTED_ROOT_PROVIDERS:
             raise ValueError(f"Unsupported root.provider={provider!r}; expected {sorted(SUPPORTED_ROOT_PROVIDERS)}")
         allow_insecure_http = root_tb.get("allow_insecure_http", False)
@@ -416,7 +389,7 @@ class KernelConfig:
                                         int(sup_tb.get("max_spawn_depth", 1))),
             harnesses=harnesses, profiles=profiles, mounts=mounts, security=SecurityConfig(
                 bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), _str_tuple(sec_tb.get("broker_skills")),
-                broker_sandbox, skill_policies, skill_creds,
+                skill_policies,
             ),
             decision=_parse_decision_config(raw.get("decision")),
         )
@@ -434,26 +407,6 @@ def _as_table(val: Any) -> Mapping[str, Any]:
 def _str_tuple(raw: Any) -> tuple[str, ...]:
     return tuple(str(x).strip() for x in raw if str(x).strip()) if isinstance(raw, list) else ()
 
-def _parse_egress_allowlist(raw: Any) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, list):
-        raise ValueError("security.egress_allowlist must be a list of hostnames")
-    out: list[str] = []
-    for item in raw:
-        entry = str(item).strip().lower()
-        if not entry:
-            continue
-        if not _EGRESS_ENTRY_RE.fullmatch(entry):
-            raise ValueError(f"Invalid egress_allowlist entry: {item!r}")
-        if ":" in entry:
-            _, _, port_s = entry.rpartition(":")
-            if not (1 <= int(port_s) <= 65535):
-                raise ValueError(f"Invalid egress_allowlist port: {item!r}")
-        if entry not in out:
-            out.append(entry)
-    return tuple(out)
-
 def _parse_skill_policies(raw: Any) -> tuple[tuple[str, str], ...]:
     if raw is None:
         return ()
@@ -469,32 +422,6 @@ def _parse_skill_policies(raw: Any) -> tuple[tuple[str, str], ...]:
         if pol not in SUPPORTED_SKILL_POLICIES:
             raise ValueError(f"Unsupported skill policy {pol!r} for {key!r}")
         out.append((key, pol))
-    return tuple(out)
-
-def _parse_skill_creds(raw: Any, *, require_slash: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    if raw is None:
-        return ()
-    if not isinstance(raw, Mapping):
-        raise ValueError("security.skill_creds must be a table mapping skill names to credential filenames")
-    out: list[tuple[str, tuple[str, ...]]] = []
-    for k, v in sorted(raw.items()):
-        key = str(k).strip()
-        if require_slash:
-            wb, sep, skill = key.partition("/")
-            if not sep or not WB_ID_RE.fullmatch(wb) or not skill or "/" in skill:
-                raise ValueError(f"Invalid skill_creds key: {k!r}")
-        elif not key or "/" in key or ".." in key:
-            raise ValueError(f"Invalid workbench skill_creds key: {k!r}")
-        if not isinstance(v, list):
-            raise ValueError(f"skill_creds[{key!r}] must be a list of credential filenames")
-        files: list[str] = []
-        for item in v:
-            fname = str(item).strip()
-            if not _CRED_FILE_RE.fullmatch(fname) or ".." in fname:
-                raise ValueError(f"Invalid credential filename {item!r} in skill_creds[{key!r}]")
-            if fname not in files:
-                files.append(fname)
-        out.append((key, tuple(files)))
     return tuple(out)
 
 def validate_loopback_endpoint(raw: str) -> str:
@@ -597,18 +524,17 @@ def validate_endpoint_url(raw: str, *, allow_insecure_http: bool = False) -> str
     return cleaned
 
 def collect_node_secrets(cfg: KernelConfig, *, extra: Iterable[str] = ()) -> list[str]:
-    """Collect all active node secrets (API key, Telegram token, ChatGPT OAuth, UI token, RAM vault)."""
+    """Collect all active node secrets (API key, Telegram token, ChatGPT OAuth, UI token)."""
     collected: list[str] = []
     for ref in (cfg.root.api_key_ref, cfg.telegram.bot_token_ref):
         try:
-            if val := resolve_secret_ref(ref, required=False, home=cfg.home):
+            if val := resolve_secret_ref(ref, required=False):
                 collected.append(val)
         except ValueError:
             continue
     collected.extend(read_chatgpt_session_secrets(cfg.root.chatgpt_session))
     if ui_tok := read_ui_token_secret(cfg.home):
         collected.append(ui_tok)
-    collected.extend(unlocked_vault_secrets(home=cfg.home))
     collected.extend(s.strip() for s in extra if isinstance(s, str) and s.strip())
     return collected
 

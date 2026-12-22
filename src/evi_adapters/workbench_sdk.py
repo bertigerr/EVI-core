@@ -115,7 +115,6 @@ def init_workbench(
         "[security]\n"
         'sandbox = "bwrap"\n'
         'secrets_dir = ".creds"\n'
-        "egress_allowlist = []\n"
     )
     agents_md = (
         f"# {resolved_name}\n\n"

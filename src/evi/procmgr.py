@@ -29,9 +29,8 @@ from evi.config import (
 )
 from evi.ctl import WorkerSocketBroker, resolve_skill_dir
 from evi.db import KernelDB, utc_now_iso
-from evi.egress import EgressAllowlistProxy
 from evi.guard import capture, guarded, stop_group, suspend
-from evi.memory import egress_blocked, worker_search
+from evi.memory import worker_search
 from evi.model import ChatMessage, LLMRequest, LLMResponse
 from evi.sandbox import (
     SandboxViolationError,
@@ -257,20 +256,12 @@ class ProcessManager:
                 meter.sync_worker(db, run.pid)
                 return code, response
 
-        def _is_recall_blocked() -> bool:
-            with self._open_db() as db:
-                cur_epoch = int(db.get_meta("current_epoch_id") or "1")
-                return egress_blocked(self.config.home, db, cur_epoch)
-
         broker = WorkerSocketBroker(invoke=skill,
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
             allowed_skills=self.config.security.broker_skills,
             recall=lambda args: worker_search(self.config, run.wb.id, args, self.scrubber),
             scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
-            broker_sandbox=self.config.security.broker_sandbox,
-            skill_creds=dict(self.config.security.skill_creds),
             skill_policies=dict(self.config.security.skill_policies),
-            recall_blocked=_is_recall_blocked,
             evi_home=self.config.home,
         )
         run.broker = broker
@@ -400,23 +391,8 @@ class ProcessManager:
             env["OPENAI_BASE_URL"] = run.profile.base_url
         if run.profile.model:
             env["EVI_WORKER_MODEL"] = run.profile.model
-        with contextlib.ExitStack() as stack:
+        with contextlib.ExitStack():
             active_scrub = t_scrub
-            if run.wb.sandbox == "local" and run.wb.egress_allowlist:
-                proxy = stack.enter_context(
-                    EgressAllowlistProxy(
-                        run.wb.egress_allowlist,
-                        audit_log_path=self.config.home / "logs" / "egress_audit.jsonl",
-                        audit_context=f"worker:{run.pid}",
-                    )
-                )
-                env["HTTPS_PROXY"] = proxy.proxy_url
-                env["HTTP_PROXY"] = proxy.proxy_url
-                env["https_proxy"] = proxy.proxy_url
-                env["http_proxy"] = proxy.proxy_url
-                env["NO_PROXY"] = ""
-                env["no_proxy"] = ""
-                active_scrub = SecretScrubber([*self._base_secrets, run.auth_token, proxy.auth_secret])
             argv = (worker_command(argv, run.work_dir, env, socket=sock_path)
                     if run.wb.sandbox == "bwrap" else guarded(argv))
             proc = subprocess.Popen(

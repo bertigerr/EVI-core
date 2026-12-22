@@ -47,12 +47,11 @@ def test_local_memory_auto_indexes_closed_epochs_and_pilot_log(ready: Path) -> N
         assert "web_search" not in active_names
 
 
-def test_recall_in_zone_c_only_blocks_web_search_and_keeps_local_tools(ready: Path, tmp_path: Path) -> None:
+def test_recall_in_zone_c_preserves_kv_cache_and_active_tools(ready: Path, tmp_path: Path) -> None:
     (tmp_path / "red/workbench.toml").write_text('[workbench]\nid="red"\n[toolbox]\nallow=["web-search"]\n')
     call = ToolCall("recall", "mem_search", {"query": "telescope"})
-    egress = ToolCall("search", "web_search", {"workbench": "red", "query": "telescope"})
     local_read = ToolCall("read", "fs_read", {"workbench": "red", "path": "AGENTS.md"})
-    model = _ScriptedLLM([LLMResponse("", (call, egress, local_read), USAGE), LLMResponse("telescope", (), USAGE)])
+    model = _ScriptedLLM([LLMResponse("", (call, local_read), USAGE), LLMResponse("telescope", (), USAGE)])
     with open_runtime(ready, llm=model) as rt:
         assert "web_search" in {t.name for t in rt.active_tools()}
         frozen = rt.mmu.zone_a, rt.mmu.zone_b
@@ -60,14 +59,11 @@ def test_recall_in_zone_c_only_blocks_web_search_and_keeps_local_tools(ready: Pa
         assert frozen == (rt.mmu.zone_a, rt.mmu.zone_b)
         results = model.requests[1].messages[-1].tool_results
         assert "telescope" in results[0].output and not results[0].is_error
-        assert results[1].is_error and "web_search" in results[1].output
-        assert not results[2].is_error and "red navigation" in results[2].output
-        assert "web_search" not in {t.name for t in rt.active_tools()}
+        assert not results[1].is_error and "red navigation" in results[1].output
+        assert "web_search" in {t.name for t in rt.active_tools()}
         assert "fs_read" in {t.name for t in rt.active_tools()}
     rotate = ToolCall("rotate", "session_rotate", {"new_global_state_md": "# State\n- clean\n"})
     with open_runtime(ready, llm=_ScriptedLLM([LLMResponse("rotated", (rotate,), USAGE)])) as rt:
-        result, _ = rt._execute_syscall(egress, reply_channel="cli", closing_text="")
-        assert result.is_error and "web_search" in result.output
         read_res, _ = rt._execute_syscall(local_read, reply_channel="cli", closing_text="")
         assert not read_res.is_error and "red navigation" in read_res.output
         turn_rot = rt.handle_user_message("rotate")
