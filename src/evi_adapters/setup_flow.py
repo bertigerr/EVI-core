@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from evi.config import (
     KernelConfig,
@@ -48,6 +49,9 @@ from evi_adapters.runtime import open_runtime
 Transport = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
 
 API_PROVIDERS: tuple[str, ...] = ("anthropic", "openai_compat", "gemini")
+# Prefer openai_compat when auto-detecting multi-protocol gateways (e.g. LiteLLM):
+# /v1/chat/completions serves the full /v1/models catalog, whereas /v1/messages only serves Claude models.
+_DETECT_ORDER: tuple[str, ...] = ("openai_compat", "anthropic", "gemini")
 DEFAULT_BASE_URL = {
     "anthropic": "https://api.anthropic.com",
     "openai_compat": "https://api.openai.com/v1",
@@ -128,19 +132,20 @@ def _model_rows(provider: str, payload: object) -> list[dict[str, str]]:
     return rows
 
 
-def list_models(
+def list_models_with_base(
     provider: str,
     base_url: str,
     api_key: str,
     *,
     transport: Transport,
     allow_insecure_http: bool = False,
-) -> list[dict[str, str]]:
-    """Ask the provider which models this credential may use."""
+) -> tuple[list[dict[str, str]], str]:
+    """List provider models and return the resolved base_url matching runtime request URLs."""
     if provider not in API_PROVIDERS or not api_key or not api_key.isprintable():
         raise SetupError("invalid")
+    clean_base = _endpoint_url(base_url, allow_insecure_http=allow_insecure_http)
     failure = "network"
-    for url in _models_candidates(provider, base_url, allow_insecure_http=allow_insecure_http):
+    for url in _models_candidates(provider, clean_base, allow_insecure_http=allow_insecure_http):
         try:
             status, raw = transport("GET", url, _headers(provider, api_key), b"", 20.0)
         except (LLMError, ValueError, OSError):
@@ -164,8 +169,32 @@ def list_models(
         if not rows:
             failure = "empty"
             continue
-        return rows
+        resolved = clean_base
+        if clean_base and provider == "openai_compat" and url.endswith("/models"):
+            # Preserve /v1 when models lived at <base>/v1/models so _build_openai_compat
+            # hits <base>/v1/chat/completions rather than <base>/chat/completions.
+            resolved = url.removesuffix("/models")
+        return rows, resolved
     raise SetupError(failure)
+
+
+def list_models(
+    provider: str,
+    base_url: str,
+    api_key: str,
+    *,
+    transport: Transport,
+    allow_insecure_http: bool = False,
+) -> list[dict[str, str]]:
+    """Ask the provider which models this credential may use."""
+    rows, _ = list_models_with_base(
+        provider,
+        base_url,
+        api_key,
+        transport=transport,
+        allow_insecure_http=allow_insecure_http,
+    )
+    return rows
 
 
 def _completion_probe_url(provider: str, base_url: str) -> str:
@@ -176,7 +205,7 @@ def _completion_probe_url(provider: str, base_url: str) -> str:
         return f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
     if base.endswith("/chat/completions"):
         return base
-    return f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+    return f"{base}/v1/chat/completions" if not urlsplit(base).path.strip("/") else f"{base}/chat/completions"
 
 
 def _protocol_available(provider: str, base_url: str, api_key: str, *,
@@ -193,21 +222,21 @@ def _protocol_available(provider: str, base_url: str, api_key: str, *,
     return status not in {404, 405}
 
 
-def detect_models(
+def detect_models_with_base(
     base_url: str,
     api_key: str,
     *,
     transport: Transport,
     allow_insecure_http: bool = False,
-) -> tuple[str, list[dict[str, str]]]:
-    """Try each supported wire protocol until the endpoint answers with a model list."""
+) -> tuple[str, list[dict[str, str]], str]:
+    """Try each supported wire protocol until both /models and its completion route answer."""
     endpoint = _endpoint_url(base_url, allow_insecure_http=allow_insecure_http)
     if not endpoint:
         raise SetupError("invalid")
     last = SetupError("invalid")
-    for provider in API_PROVIDERS:
+    for provider in _DETECT_ORDER:
         try:
-            rows = list_models(
+            rows, resolved = list_models_with_base(
                 provider,
                 endpoint,
                 api_key,
@@ -217,10 +246,27 @@ def detect_models(
         except SetupError as exc:
             last = exc
             continue
-        if _protocol_available(provider, endpoint, api_key, transport=transport):
-            return provider, rows
+        if _protocol_available(provider, resolved, api_key, transport=transport):
+            return provider, rows, resolved
         last = SetupError("not_found")
     raise last
+
+
+def detect_models(
+    base_url: str,
+    api_key: str,
+    *,
+    transport: Transport,
+    allow_insecure_http: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
+    """Try each supported wire protocol until the endpoint answers with a model list."""
+    provider, rows, _ = detect_models_with_base(
+        base_url,
+        api_key,
+        transport=transport,
+        allow_insecure_http=allow_insecure_http,
+    )
+    return provider, rows
 
 
 def _context_proof(cfg: KernelConfig) -> str:
@@ -283,11 +329,11 @@ def _op_models(payload: dict[str, Any], *, transport: Transport) -> dict[str, ob
     if not api_key or len(api_key) > 4096 or not api_key.isprintable():
         raise SetupError("invalid")
     if provider == "custom":
-        protocol, rows = detect_models(base_url, api_key, transport=transport)
+        protocol, rows, resolved_base = detect_models_with_base(base_url, api_key, transport=transport)
     else:
-        rows = list_models(provider, base_url, api_key, transport=transport)
+        rows, resolved_base = list_models_with_base(provider, base_url, api_key, transport=transport)
         protocol = provider
-    return {"protocol": protocol, "models": rows}
+    return {"protocol": protocol, "models": rows, "base_url": resolved_base}
 
 
 def _op_save(home: Path, payload: dict[str, Any]) -> dict[str, object]:

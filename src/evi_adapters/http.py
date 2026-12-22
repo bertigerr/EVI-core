@@ -8,12 +8,14 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -107,30 +109,54 @@ def stdlib_http_stream(
     on_line: Callable[[bytes], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> tuple[int, str, bytes]:
-    """Stream an HTTP response line-by-line with cooperative cancel polling and 16 MiB ceiling."""
+    """Stream an HTTP response line-by-line with cooperative cancel and 16 MiB ceiling."""
     if cancel is not None and cancel.is_set():
         raise TurnCancelledError("Turn cancelled by operator")
     parsed = urlsplit(url)
-    deadline = time.monotonic() + max(0.1, timeout_sec)
-    connect_sec = min(30.0, max(0.1, timeout_sec))
-    slice_sec = min(1.0, max(0.05, timeout_sec))
+    total_timeout = max(0.1, timeout_sec)
+    deadline = time.monotonic() + total_timeout
+    connect_sec = min(30.0, total_timeout)
     conn, req_target, extra_headers = _open_http_connection(parsed, url, connect_sec)
     req_headers = {**extra_headers, **headers}
+    done = threading.Event()
+    timed_out = threading.Event()
+    active_sock: list[Any] = [None]
+    resp: http.client.HTTPResponse | None = None
+
+    def _shutdown_sock() -> bool:
+        sock = active_sock[0] or getattr(conn, "sock", None)
+        if sock is None:
+            return False
+        if hasattr(sock, "shutdown"):
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        return True
+
+    def _watch() -> None:
+        while not done.wait(0.05):
+            if cancel is not None and cancel.is_set():
+                if _shutdown_sock():
+                    return
+            elif time.monotonic() >= deadline:
+                timed_out.set()
+                if _shutdown_sock():
+                    return
+
+    watcher = threading.Thread(target=_watch, name="evi-http-stream-watch", daemon=True)
+    watcher.start()
     try:
         conn.request(method, req_target, body=body, headers=req_headers)
-        if conn.sock is not None:
-            conn.sock.settimeout(slice_sec)
-        while True:
-            if cancel is not None and cancel.is_set():
-                raise TurnCancelledError("Turn cancelled by operator")
-            try:
-                resp = conn.getresponse()
-                break
-            except TimeoutError:
-                if cancel is not None and cancel.is_set():
-                    raise TurnCancelledError("Turn cancelled by operator") from None
-                if time.monotonic() >= deadline:
-                    raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError") from None
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            active_sock[0] = sock
+            # Never install a short polling slice timeout on the socket: CPython's
+            # SocketIO.readinto() sets _timeout_occurred on the first TimeoutError and
+            # poisons resp.fp permanently with OSError("cannot read from timed out object").
+            # Cooperative cancel and overall deadline are enforced via _watch() + shutdown().
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+        if cancel is not None and cancel.is_set():
+            raise TurnCancelledError("Turn cancelled by operator")
+        resp = conn.getresponse()
         content_type = str(resp.getheader("content-type", "")).lower()
         chunks: list[bytes] = []
         total = 0
@@ -138,32 +164,22 @@ def stdlib_http_stream(
             while True:
                 if cancel is not None and cancel.is_set():
                     raise TurnCancelledError("Turn cancelled by operator")
-                try:
-                    part = resp.read(65536)
-                except TimeoutError:
-                    if cancel is not None and cancel.is_set():
-                        raise TurnCancelledError("Turn cancelled by operator") from None
-                    if time.monotonic() >= deadline:
-                        raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError") from None
-                    continue
+                part = resp.read(65536)
                 if not part:
                     break
                 total += len(part)
                 if total > 16_777_216:
                     raise LLMError("Oversized API response")
                 chunks.append(part)
+            if cancel is not None and cancel.is_set():
+                raise TurnCancelledError("Turn cancelled by operator")
+            if timed_out.is_set():
+                raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError")
             return resp.status, content_type, b"".join(chunks)
         while True:
             if cancel is not None and cancel.is_set():
                 raise TurnCancelledError("Turn cancelled by operator")
-            try:
-                line = resp.readline(262_144)
-            except TimeoutError:
-                if cancel is not None and cancel.is_set():
-                    raise TurnCancelledError("Turn cancelled by operator") from None
-                if time.monotonic() >= deadline:
-                    raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError") from None
-                continue
+            line = resp.readline(262_144)
             if not line:
                 break
             total += len(line)
@@ -172,12 +188,25 @@ def stdlib_http_stream(
             chunks.append(line)
             if on_line is not None:
                 on_line(line)
+        if cancel is not None and cancel.is_set():
+            raise TurnCancelledError("Turn cancelled by operator")
+        if timed_out.is_set():
+            raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError")
         return resp.status, content_type, b"".join(chunks)
     except TurnCancelledError:
         raise
     except (OSError, http.client.HTTPException) as exc:
+        if cancel is not None and cancel.is_set():
+            raise TurnCancelledError("Turn cancelled by operator") from None
+        if timed_out.is_set() or isinstance(exc, TimeoutError):
+            raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError") from None
         raise LLMError(f"LLM transport error contacting {parsed.hostname}: {type(exc).__name__}") from None
     finally:
+        done.set()
+        watcher.join(timeout=1.0)
+        if resp is not None and hasattr(resp, "close"):
+            with suppress(OSError, http.client.HTTPException):
+                resp.close()
         conn.close()
 
 
@@ -221,20 +250,35 @@ def _parse_sse_json(raw_data: bytes, provider: str) -> Mapping[str, Any]:
 
 def _raise_http_error(provider: str, status: int, raw: bytes) -> None:
     text = raw.decode("utf-8", errors="replace")
-    if status in (400, 413, 422):
+    short_reason = ""
+    if status in (400, 404, 413, 422):
         try:
             detail = json.loads(text)
         except ValueError:
             detail = None
-        error = detail.get("error") if isinstance(detail, dict) else None
-        if isinstance(error, dict) and (
-            error.get("code") == "context_length_exceeded"
-            or error.get("type") == "context_length_exceeded"
-            or str(error.get("message", "")).lower().startswith(
-                ("prompt is too long:", "the input token count exceeds the maximum")
-            )
-        ):
-            raise LLMError("context_length_exceeded")
+        if isinstance(detail, dict):
+            error = detail.get("error")
+            if isinstance(error, dict):
+                if (
+                    status in (400, 413, 422)
+                    and (
+                        error.get("code") == "context_length_exceeded"
+                        or error.get("type") == "context_length_exceeded"
+                        or str(error.get("message", "")).lower().startswith(
+                            ("prompt is too long:", "the input token count exceeds the maximum")
+                        )
+                    )
+                ):
+                    raise LLMError("context_length_exceeded")
+                candidate = error.get("message") or error.get("type") or error.get("code")
+            elif isinstance(error, str):
+                candidate = error
+            else:
+                candidate = detail.get("detail") or detail.get("message")
+            if isinstance(candidate, str) and candidate.strip():
+                short_reason = " ".join(candidate.split())[:180]
+    if short_reason:
+        raise LLMError(f"LLM HTTP {status} from {provider}: {short_reason}")
     raise LLMError(f"LLM HTTP {status} from {provider}")
 
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -506,8 +550,10 @@ class HttpLLMClient:
         uncached = int(usage_raw.get("input_tokens") or 0)
         c_write = _counter(usage_raw.get("cache_creation_input_tokens"))
         c_read = _counter(usage_raw.get("cache_read_input_tokens"))
+        thinking_tok = _counter(_as_map(usage_raw.get("output_tokens_details")).get("thinking_tokens"))
         usage = UsageStats.compute(
             reported=bool(usage_raw),
+            reasoning_tokens=thinking_tok,
             input_tokens=uncached + (c_write or 0) + (c_read or 0),
             cached_tokens=c_read,
             cache_write_tokens=c_write,
@@ -597,6 +643,7 @@ class HttpLLMClient:
             reasoning_tokens=_counter(_as_map(usage_raw.get("completion_tokens_details")).get("reasoning_tokens")),
             input_tokens=prompt_tok,
             cached_tokens=cached,
+            cache_write_tokens=_extract_openai_cache_write(usage_raw),
             output_tokens=int(usage_raw.get("completion_tokens", 0) or usage_raw.get("output_tokens", 0) or 0),
             context_window_tokens=self.config.context_window_tokens,
         )
@@ -773,8 +820,10 @@ class HttpLLMClient:
         uncached = int(u.get("input_tokens") or 0)
         c_write = _counter(u.get("cache_creation_input_tokens"))
         c_read = _counter(u.get("cache_read_input_tokens"))
+        thinking_tok = _counter(_as_map(u.get("output_tokens_details")).get("thinking_tokens"))
         usage = UsageStats.compute(
             reported=bool(u),
+            reasoning_tokens=thinking_tok,
             input_tokens=uncached + (c_write or 0) + (c_read or 0), cached_tokens=c_read, cache_write_tokens=c_write,
             output_tokens=int(u.get("output_tokens", 0) or 0), context_window_tokens=self.config.context_window_tokens
         )
@@ -851,6 +900,7 @@ class HttpLLMClient:
             reported=bool(u),
             reasoning_tokens=_counter(_as_map(u.get("completion_tokens_details")).get("reasoning_tokens")),
             input_tokens=prompt_tok, cached_tokens=cached,
+            cache_write_tokens=_extract_openai_cache_write(u),
             output_tokens=int(u.get("completion_tokens", 0) or u.get("output_tokens", 0) or 0),
             context_window_tokens=self.config.context_window_tokens)
         return LLMResponse(text, tuple(calls), usage, str(first.get("finish_reason", "")), thought)
@@ -1311,6 +1361,8 @@ _PRESERVE_POSITIVE_USAGE_KEYS = frozenset({
     "prompt_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    "cache_write_tokens",
+    "cache_creation_tokens",
     "cached_tokens",
     "prompt_cache_hit_tokens",
     "cachedContentTokenCount",
@@ -1348,8 +1400,23 @@ def _extract_openai_cached(usage_raw: Mapping[str, Any]) -> int | None:
     for candidate in (
         _as_map(usage_raw.get("prompt_tokens_details")).get("cached_tokens"),
         _as_map(usage_raw.get("input_tokens_details")).get("cached_tokens"),
+        usage_raw.get("cached_tokens"),
         usage_raw.get("prompt_cache_hit_tokens"),
         usage_raw.get("cache_read_input_tokens"),
+    ):
+        val = _counter(candidate)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_openai_cache_write(usage_raw: Mapping[str, Any]) -> int | None:
+    details = _as_map(usage_raw.get("prompt_tokens_details"))
+    for candidate in (
+        details.get("cache_write_tokens"),
+        details.get("cache_creation_tokens"),
+        usage_raw.get("cache_creation_input_tokens"),
+        usage_raw.get("cache_creation_tokens"),
     ):
         val = _counter(candidate)
         if val is not None:

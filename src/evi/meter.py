@@ -179,12 +179,12 @@ def estimate_token_micros(
     uncached_in = max(0, safe_in - safe_cached)
     safe_out = max(0, int(output_tokens))
     safe_reas = max(0, int(reasoning_tokens or 0))
-    if provider in {"openai_compat", "chatgpt"}:
-        # OpenAI completion_tokens already includes reasoning_tokens as a subset.
+    if provider in {"openai_compat", "chatgpt", "anthropic"}:
+        # OpenAI completion_tokens and Anthropic output_tokens already include reasoning/thinking tokens as a subset.
         billable_reas = min(safe_reas, safe_out)
         billable_out = max(0, safe_out - billable_reas)
     else:
-        # Gemini thoughtsTokenCount and Anthropic thinking tokens are billed alongside output tokens.
+        # Gemini thoughtsTokenCount is billed alongside candidatesTokenCount.
         billable_out = safe_out
         billable_reas = safe_reas
     numerator = (

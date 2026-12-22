@@ -1489,14 +1489,14 @@ class UIBackend:
 
         try:
             if provider == "custom":
-                protocol, rows = setup_flow.detect_models(
+                protocol, rows, resolved_base = setup_flow.detect_models_with_base(
                     base_url,
                     api_key,
                     transport=self.model_transport,
                     allow_insecure_http=cfg.root.allow_insecure_http,
                 )
             else:
-                rows = setup_flow.list_models(
+                rows, resolved_base = setup_flow.list_models_with_base(
                     provider,
                     base_url,
                     api_key,
@@ -1510,7 +1510,7 @@ class UIBackend:
             return {"ok": False, "error": "network", "protocol": provider, "base_url": base_url, "models": []}
 
         models = [{"id": str(r["id"]), "label": str(r.get("label") or r["id"])} for r in rows if r.get("id")]
-        return {"ok": True, "protocol": protocol, "base_url": base_url, "models": models}
+        return {"ok": True, "protocol": protocol, "base_url": resolved_base, "models": models}
 
     def enqueue_model_switch(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Queue a P0 operator model/gateway switch (requires confirm=True; writes new key to 0600 file)."""

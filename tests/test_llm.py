@@ -497,7 +497,7 @@ def test_http_proxy_tunnel_and_stream_connect_timeout(monkeypatch: pytest.Monkey
     finally:
         direct_conn.close()
 
-    # 2. stdlib_http_stream separates connect timeout (>1s) from post-connect cancel-poll slice (<=1s)
+    # 2. stdlib_http_stream uses full remaining timeout (never a 1s polling slice that poisons SocketIO)
     recorded: dict[str, object] = {}
 
     class _FakeSock:
@@ -538,5 +538,177 @@ def test_http_proxy_tunnel_and_stream_connect_timeout(monkeypatch: pytest.Monkey
     )
     assert status == 200 and ctype == "text/event-stream" and raw == b"data: [DONE]\n\n"
     assert recorded["connect_timeout"] == 30.0
-    assert recorded["sock_timeout"] == 1.0
+    assert isinstance(recorded["sock_timeout"], float) and recorded["sock_timeout"] > 50.0
     assert recorded["closed"] is True
+
+
+def test_stdlib_http_stream_slow_chunked_sse_cancel_and_timeout() -> None:
+    """Real chunked SSE socket: >1s TTFT and inter-chunk gaps must succeed; cancel and timeout must abort promptly."""
+    import http.server
+    import threading
+    import time
+
+    from evi.model import TurnCancelledError
+    from evi_adapters import http as http_mod
+
+    class _ChunkedSSEHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("content-length", "0"))
+            _ = self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            if self.path == "/hang":
+                # Also verify cancel works when server closes/detaches conn.sock on getresponse().
+                self.send_header("Connection", "close")
+            self.end_headers()
+
+            def send_chunk(data: bytes) -> None:
+                self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                self.wfile.flush()
+
+            if self.path in {"/slow", "/close"}:
+                # Exceed old 1.0s slice timeout both before first chunk and between chunks.
+                time.sleep(1.15)
+                send_chunk(b'data: {"choices":[{"delta":{"content":"hello "}}]}\n\n')
+                time.sleep(1.15)
+                send_chunk(b'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\n\n')
+                send_chunk(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            elif self.path == "/hang":
+                send_chunk(b'data: {"choices":[{"delta":{"content":"part"}}]}\n\n')
+                time.sleep(10.0)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedSSEHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Slow chunked SSE (>1s TTFT + >1s inter-chunk gap) succeeds cleanly.
+        seen: list[bytes] = []
+        status, ctype, raw = http_mod.stdlib_http_stream(
+            "POST",
+            f"http://127.0.0.1:{port}/slow",
+            {"content-type": "application/json"},
+            b"{}",
+            timeout_sec=10.0,
+            on_line=seen.append,
+        )
+        assert status == 200 and ctype == "text/event-stream"
+        assert b"hello " in raw and b"world" in raw and b"[DONE]" in raw
+        assert any(b"hello " in ln for ln in seen)
+
+        # 2. Connection: close + cooperative cancel mid-stream wakes quickly without leaking socket.
+        cancel = threading.Event()
+        got_first = threading.Event()
+
+        def _on_hang_line(line: bytes) -> None:
+            if b"part" in line:
+                got_first.set()
+
+        def _trigger_cancel() -> None:
+            assert got_first.wait(timeout=3.0)
+            cancel.set()
+
+        canceller = threading.Thread(target=_trigger_cancel, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        with pytest.raises(TurnCancelledError):
+            http_mod.stdlib_http_stream(
+                "POST",
+                f"http://127.0.0.1:{port}/hang",
+                {"content-type": "application/json"},
+                b"{}",
+                timeout_sec=10.0,
+                on_line=_on_hang_line,
+                cancel=cancel,
+            )
+        canceller.join(timeout=2.0)
+        assert time.monotonic() - t0 < 2.0
+
+        # 3. Overall deadline timeout aborts hanging stream with TimeoutError.
+        t1 = time.monotonic()
+        with pytest.raises(LLMError, match="TimeoutError"):
+            http_mod.stdlib_http_stream(
+                "POST",
+                f"http://127.0.0.1:{port}/hang",
+                {"content-type": "application/json"},
+                b"{}",
+                timeout_sec=0.35,
+            )
+        assert time.monotonic() - t1 < 2.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_raise_http_error_surfaces_400_gateway_reason_without_breaking_context_length() -> None:
+    from evi_adapters.http import _raise_http_error
+
+    with pytest.raises(LLMError, match="context_length_exceeded"):
+        _raise_http_error("anthropic", 400, b'{"error":{"code":"context_length_exceeded","message":"too long"}}')
+    with pytest.raises(LLMError, match=r"LLM HTTP 400 from anthropic: use /v1/chat/completions"):
+        _raise_http_error("anthropic", 400, b'{"error":{"message":"use /v1/chat/completions\\nfor this model"}}')
+    with pytest.raises(LLMError, match=r"LLM HTTP 404 from anthropic: Model not found"):
+        _raise_http_error("anthropic", 404, b'{"detail":"Model not found"}')
+
+
+def test_gateway_usage_parsing_anthropic_thinking_and_openai_cache_write() -> None:
+    from evi import meter
+
+    # 1. Anthropic output_tokens_details.thinking_tokens (both JSON and SSE) is recorded without double-billing.
+    anth_body = json.dumps({
+        "content": [{"type": "text", "text": "323"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 35,
+            "cache_creation_input_tokens": 3933,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 77,
+            "output_tokens_details": {"thinking_tokens": 73},
+        },
+    }).encode()
+    anth_cfg = RootConfig(provider="anthropic", model="claude-opus-test", api_key_ref="")
+    anth_res = HttpLLMClient(
+        anth_cfg, api_key="k", transport=lambda *_a: (200, anth_body)
+    ).complete(LLMRequest("sys", "", (ChatMessage("user", "17*19"),), ()))
+    assert anth_res.usage.output_tokens == 77
+    assert anth_res.usage.reasoning_tokens == 73
+    assert anth_res.usage.input_tokens == 35 + 3933
+    assert anth_res.usage.cache_write_tokens == 3933
+
+    # Anthropic thinking_tokens is a subset of output_tokens (billed once, never 77 + 73 = 150).
+    cost = meter.estimate_token_micros(
+        {"rates": {"claude-opus-test": {"in_micros_per_1m": 0, "out_micros_per_1m": 1_000_000}}},
+        model="claude-opus-test",
+        provider="anthropic",
+        input_tokens=35,
+        output_tokens=77,
+        reasoning_tokens=73,
+    )
+    assert cost == 77
+
+    # 2. openai_compat extracts cache_write_tokens and top-level cached_tokens fallback.
+    oai_body = json.dumps({
+        "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 1123,
+            "completion_tokens": 8,
+            "completion_tokens_details": {"reasoning_tokens": 8},
+            "prompt_tokens_details": {"cache_write_tokens": 1024},
+            "cached_tokens": 512,
+        },
+    }).encode()
+    oai_cfg = RootConfig(provider="openai_compat", model="ds-test", base_url="https://gw.example/v1", api_key_ref="")
+    oai_res = HttpLLMClient(
+        oai_cfg, api_key="k", transport=lambda *_a: (200, oai_body)
+    ).complete(LLMRequest("sys", "", (ChatMessage("user", "hi"),), ()))
+    assert oai_res.usage.cached_tokens == 512
+    assert oai_res.usage.cache_write_tokens == 1024
+    assert oai_res.usage.reasoning_tokens == 8

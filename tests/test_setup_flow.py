@@ -106,7 +106,7 @@ def test_setup_models_openai_and_gemini_endpoints(tmp_path: Path) -> None:
 
 
 def test_setup_models_custom_detects_protocol(tmp_path: Path) -> None:
-    # Anthropic-shaped gateway: the model list and the messages route both answer.
+    # Anthropic-only gateway: /v1/chat/completions is absent (404), /v1/messages answers.
     tr = FakeTransport({
         ('GET', 'https://gateway.example/api/v1/models'): (200, ANTHROPIC_MODELS),
         ('POST', 'https://gateway.example/api/v1/messages'): (400, b'{"detail":"Model not found"}'),
@@ -115,9 +115,9 @@ def test_setup_models_custom_detects_protocol(tmp_path: Path) -> None:
         tmp_path, {'op': 'setup_models', 'provider': 'custom', 'base_url': 'https://gateway.example/api',
                    'api_key': 'k'}, transport=tr)
     assert res['protocol'] == 'anthropic'
-    assert [c[0] for c in tr.calls] == ['GET', 'POST']
+    assert res['base_url'] == 'https://gateway.example/api'
 
-    # OpenAI-only gateway: the messages route is missing, the chat completions route answers.
+    # OpenAI-only gateway with /api/v1 mount: resolves base_url to /api/v1 to match _build_openai_compat.
     tr2 = FakeTransport({
         ('GET', 'https://gw.example/api/models'): (401, b'{"error":"unauthorized"}'),
         ('GET', 'https://gw.example/api/v1/models'): (200, OPENAI_MODELS),
@@ -127,7 +127,36 @@ def test_setup_models_custom_detects_protocol(tmp_path: Path) -> None:
         tmp_path, {'op': 'setup_models', 'provider': 'custom', 'base_url': 'https://gw.example/api',
                    'api_key': 'sk-y'}, transport=tr2)
     assert res2['protocol'] == 'openai_compat'
+    assert res2['base_url'] == 'https://gw.example/api/v1'
     assert [m['id'] for m in res2['models']] == ['gpt-5', 'gpt-5-mini']
+
+    # Dual-protocol gateway (both /v1/messages and /v1/chat/completions): auto-detect prefers openai_compat
+    # so non-Claude models listed on /v1/models work out of the box, and resolves /api -> /api/v1.
+    mixed_models = json.dumps({
+        'data': [{'id': 'mimo-flash'}, {'id': 'claude-sonnet-5-5'}],
+    }).encode()
+    tr3 = FakeTransport({
+        ('GET', 'https://proxy.example/api/v1/models'): (200, mixed_models),
+        ('POST', 'https://proxy.example/api/v1/messages'): (400, b'{"detail":"Anthropic only"}'),
+        ('POST', 'https://proxy.example/api/v1/chat/completions'): (400, b'{"error":"model required"}'),
+    })
+    res3 = setup_flow.dispatch_setup(
+        tmp_path, {'op': 'setup_models', 'provider': 'custom', 'base_url': 'https://proxy.example/api',
+                   'api_key': 'sk-dual'}, transport=tr3)
+    assert res3['protocol'] == 'openai_compat'
+    assert res3['base_url'] == 'https://proxy.example/api/v1'
+    assert [m['id'] for m in res3['models']] == ['mimo-flash', 'claude-sonnet-5-5']
+
+    # Direct /api mount without /v1: preserves base_url as https://direct.example/api.
+    tr4 = FakeTransport({
+        ('GET', 'https://direct.example/api/models'): (200, OPENAI_MODELS),
+        ('POST', 'https://direct.example/api/chat/completions'): (400, b'{"error":"model required"}'),
+    })
+    res4 = setup_flow.dispatch_setup(
+        tmp_path, {'op': 'setup_models', 'provider': 'custom', 'base_url': 'https://direct.example/api',
+                   'api_key': 'sk-dir'}, transport=tr4)
+    assert res4['protocol'] == 'openai_compat'
+    assert res4['base_url'] == 'https://direct.example/api'
 
 
 def test_setup_models_reports_error_codes(tmp_path: Path) -> None:

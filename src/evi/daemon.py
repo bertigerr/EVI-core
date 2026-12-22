@@ -1322,12 +1322,24 @@ class KernelRuntime:
                                      (turn.status, digest(turn.reply_text), self.run_id))
         except Exception as exc:
             if publish and not isinstance(exc, TurnCancelledError):
+                reason_tag = ""
+                if isinstance(exc, LLMError):
+                    raw_msg = str(exc)
+                    if m_http := re.match(r"^LLM HTTP (\d{3})\b", raw_msg):
+                        reason_tag = f" [http={m_http.group(1)}]"
+                    elif m_tr := re.match(r"^LLM transport error contacting [^:]+:\s*([A-Za-z0-9_]+)", raw_msg):
+                        reason_tag = f" [transport={m_tr.group(1)}]"
+                    elif raw_msg.startswith("Incomplete SSE stream"):
+                        reason_tag = " [stream=incomplete]"
+                    elif raw_msg.startswith("Model hit max_output_tokens"):
+                        reason_tag = " [stop=max_output_tokens]"
                 logging.getLogger(__name__).warning(
-                    "Turn failed for event %s (%s): %s at %s",
+                    "Turn failed for event %s (%s): %s at %s%s",
                     ev.id,
                     ev.event_type,
                     type(exc).__name__,
                     _exc_location(exc),
+                    reason_tag,
                 )
             with self.db.conn:
                 self.db.conn.execute("UPDATE runs SET status='interrupted' WHERE id=? AND event_id=?",

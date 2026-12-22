@@ -194,6 +194,19 @@ def test_service_turn_failure_logs_warning_without_secret_detail(
     assert "Turn failed for event 1 (message): LLMError at " in caplog.text
     assert "private-secret-token-xyz" not in caplog.text
 
+    # Safe classification tag is appended for structured LLMError transport/HTTP reasons without leaking bodies.
+    caplog.clear()
+
+    class TransportFailModel:
+        def complete(self, request: LLMRequest) -> LLMResponse:
+            raise LLMError("LLM transport error contacting api.example: TimeoutError")
+
+    with KernelRuntime.open(home, llm=TransportFailModel(), owner="service", verbose=False) as rt:
+        rt.enqueue_user_message("hello again")
+        with caplog.at_level(logging.WARNING, logger="evi.daemon"):
+            rt.pump()
+    assert "[transport=TimeoutError]" in caplog.text
+
 
 def test_configure_service_logging_formats_utc_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
     from evi_adapters.operator import configure_service_logging
