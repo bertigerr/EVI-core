@@ -40,8 +40,22 @@ USER_HOME = re.compile(
 
 def check_public_file(name: str, data: bytes) -> None:
     parts = Path(name).parts
-    require(not set(parts).intersection({"WORKLOG.md", ".env", "raw-docs", ".creds", "agent-home", ".agentos", ".evi"}),
-            f"Private file: {name}")
+    forbidden_names = {
+        "WORKLOG.md",
+        "VISION.md",
+        "ROADMAP.md",
+        "JOURNAL.MD",
+        "JOURNAL.md",
+        "AGENTS.md",
+        "SECURITY_MANIFEST.md",
+        ".env",
+        "raw-docs",
+        ".creds",
+        "agent-home",
+        ".agentos",
+        ".evi",
+    }
+    require(not set(parts).intersection(forbidden_names), f"Private file: {name}")
     text = data.decode("utf-8", errors="ignore")
     require(not SECRET.search(text), f"Potential hardcoded secret in {name}")
     require(not USER_HOME.search(text), f"Hardcoded user home in {name}")

@@ -108,7 +108,7 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
         if poller:
             if rt.db.get_meta("telegram_owner") not in {None, str(telegram.allowed_user_id)}:
                 raise ValueError("Telegram owner changed. Use a separate home.")
-            resolve_secret_ref(telegram.bot_token_ref)
+            resolve_secret_ref(telegram.bot_token_ref, home=rt.config.home)
         tick = stack.enter_context(console(rt)) if console else None
         previous = signal.signal(signal.SIGTERM, lambda *_: stop.set())
         print(f"EVI up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
@@ -275,6 +275,16 @@ def security_audit(home: str | None) -> dict[str, Any]:
         high.append(f"security.bash_mode='bwrap' requires working user namespaces ({bwrap_detail})")
     if cfg.root.allow_insecure_http:
         warnings.append("root.allow_insecure_http=true permits cleartext HTTP for LLM traffic")
+    if (
+        cfg.decision.mode != "off"
+        and cfg.decision.recipient_tier == "auto"
+        and cfg.effective_recipient_tier() == "local"
+        and cfg.root.base_url
+    ):
+        warnings.append(
+            "Loopback root.base_url is treated as decision.recipient_tier='local' (Decision Resolver bypassed); "
+            "if this is a local proxy forwarding to cloud (e.g. LiteLLM), set decision.recipient_tier explicitly"
+        )
 
     # Mounted workbenches: .creds permissions, egress allowlists, workstation.toml account modes
     egress_map: dict[str, list[str]] = {}
@@ -355,9 +365,15 @@ def diagnose(home: str | None) -> dict[str, Any]:
             except (ValueError, OSError):
                 blockers.append("ChatGPT plan not connected; run evi chatgpt login")
         elif not report["api_key_present"]:
-            blockers.append("Set root.api_key_ref in the service environment or run evi chatgpt login")
+            if cfg.root.api_key_ref.startswith("vault://") and vault_path(root).is_file():
+                report["vault_locked"] = True
+                blockers.append(
+                    "Encrypted runtime/vault.enc is locked; run 'evi diagnose --unlock' or start with '--unlock'"
+                )
+            else:
+                blockers.append("Set root.api_key_ref in the service environment or run evi chatgpt login")
         if cfg.telegram.enabled and (cfg.telegram.allowed_user_id <= 0 or not resolve_secret_ref(
-                cfg.telegram.bot_token_ref, required=False)):
+                cfg.telegram.bot_token_ref, required=False, home=root)):
             blockers.append("Check Telegram owner and token")
         if policy.get("strict") and policy.get("price") != "free" and (
                 policy.get("price") != "fixed" or not policy.get("per_call_micros") or not policy.get("daily_micros")):

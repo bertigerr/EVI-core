@@ -39,13 +39,18 @@ from evi.config import (
     load_skill_manifest,
     resolve_secret_ref,
 )
-from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
+from evi.ctl import (
+    authorize_skill_invocation,
+    resolve_skill_dir,
+    resolve_skill_entrypoint,
+    run_brokered_skill,
+    run_sandboxed_skill,
+)
 from evi.daemon import KernelRuntime
 from evi.db import KernelDB
 from evi.model import StreamEvent, TransportFn
-from evi.sandbox import SandboxViolationError, resolve_workbench_secrets_dir
+from evi.sandbox import SandboxViolationError, SecretScrubber, resolve_workbench_secrets_dir
 from evi_adapters import capabilities, http, pilot_log, reflect, setup_flow, skills, tasks
-from evi_adapters.operator import node_scrubber
 
 DEFAULT_UI_PORT = 7700
 MAX_JSON_BODY_BYTES = 262_144
@@ -142,6 +147,20 @@ class UIEventBus:
                 with suppress(queue.Full):
                     q.put_nowait((event_name, payload))
 
+    def revoke_all(self) -> None:
+        """Disconnect all currently connected SSE subscribers (e.g. on session token rotation)."""
+        with self._lock:
+            subs = list(self._subs)
+            self._subs.clear()
+        for q in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                with suppress(queue.Empty):
+                    q.get_nowait()
+                with suppress(queue.Full):
+                    q.put_nowait(None)
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -178,7 +197,12 @@ class UIBackend:
         self._model_cache: tuple[tuple[str, str], float, list[dict[str, str]]] | None = None
         self._state_lock = threading.Lock()
         self._state: dict[str, Any] = {}
+        self.rt.register_secret(self.token)
         self.refresh_state()
+
+    def _scrubber(self) -> SecretScrubber:
+        """Return the runtime's thread-safe immutable SecretScrubber without re-spawning secret CLIs."""
+        return self.rt.scrubber
 
     def verify_token(self, presented: str) -> bool:
         with self._token_lock:
@@ -186,12 +210,13 @@ class UIBackend:
         return bool(presented) and secrets.compare_digest(presented, current)
 
     def rotate_session_token(self) -> dict[str, Any]:
-        """Rotate the ephemeral Bearer token in RAM + ui.token (revokes previous browser sessions)."""
+        """Rotate the ephemeral Bearer token in RAM + ui.token and disconnect active SSE streams."""
         new_token = secrets.token_urlsafe(32)
         atomic_write_text(self.token_path, new_token + "\n", mode=0o600)
         with self._token_lock:
             self.token = new_token
         self.rt.register_secret(new_token)
+        self.bus.revoke_all()
         return {"rotated": True, "token_path": str(self.token_path)}
 
     def origin_allowed(self, origin: str) -> bool:
@@ -267,8 +292,7 @@ class UIBackend:
 
     def get_messages(self, limit: int = 50) -> dict[str, Any]:
         bounded = max(1, min(limit, 200))
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with closing(self._ro_conn()) as conn:
             rows = conn.execute(
                 "SELECT u.id, u.ts, u.sender, u.channel, u.epoch_id, e.event_id, u.content "
@@ -293,7 +317,7 @@ class UIBackend:
 
     def get_tasks_and_workers(self) -> dict[str, Any]:
         cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             cards = tasks.view(db, cfg, None)
             worker_rows = db.conn.execute(
@@ -326,8 +350,7 @@ class UIBackend:
         return {"entries": [e.to_dict() for e in entries]}
 
     def add_pilot_log(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         kind = str(body.get("kind") or "note").strip()
         title = str(body.get("title") or "").strip()
         text = str(body.get("body") or "").strip()
@@ -345,7 +368,7 @@ class UIBackend:
 
     def get_memory(self, *, query: str = "", workbench: str = "global") -> dict[str, Any]:
         cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         out: dict[str, Any] = {
             "global_state": scrubber.scrub(self._safe_read_text(self.home / "global" / "state.md")),
             "user_profile": scrubber.scrub(self._safe_read_text(self.home / "identity" / "USER.md")),
@@ -387,29 +410,25 @@ class UIBackend:
         return capabilities.collect_capabilities(cfg)
 
     def get_attachments(self, *, limit: int = 50) -> dict[str, Any]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             items = skill_io.list_files(db, kind="attachment", limit=limit)
         return {"attachments": [item.to_dict() for item in items]}
 
     def upload_attachment(self, *, filename: str, data: bytes, mime: str = "") -> dict[str, Any]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             rec = skill_io.store_attachment(self.home, db, filename=filename, data=data, mime=mime, source="ui")
         return {"attachment": rec.to_dict()}
 
     def get_artifacts(self, *, limit: int = 50) -> dict[str, Any]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             items = skill_io.list_files(db, kind="artifact", limit=limit)
         return {"artifacts": [item.to_dict() for item in items]}
 
     def download_artifact(self, artifact_id: str) -> tuple[skill_io.SkillFileRecord, bytes]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             return skill_io.read_artifact_bytes(self.home, db, artifact_id)
 
@@ -474,10 +493,16 @@ class UIBackend:
         skill_mf = load_skill_manifest(skill_dir, skill_name)
         skill_ref = f"{wb_id}/{skill_name}"
         is_brokered = skill_ref in cfg.security.broker_skills
-        policy = cfg.security.policy_for_skill(skill_ref)
-        if policy == "deny":
-            raise SandboxViolationError(f"Skill {skill_ref} is denied by security.skill_policies")
-        scrubber = node_scrubber(cfg)
+        authorize_skill_invocation(
+            skill_ref=skill_ref,
+            skill_args=skill_args,
+            policy=cfg.security.policy_for_skill(skill_ref),
+            is_brokered=is_brokered,
+            recall_active=False,
+            skill_manifest=skill_mf,
+            caller="ui",
+        )
+        scrubber = self._scrubber()
         scratch = self.home / "runtime" / "scratch"
 
         if not is_brokered:
@@ -564,8 +589,10 @@ class UIBackend:
                         inbox_files=inbox_files,
                         outbox_dir=outbox_dir,
                     )
+                is_signal = rc != 0 and rc in skill_mf.signal_exit_codes
+                succeeded = rc == 0 or is_signal
                 with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-                    if rc == 0 or rc in skill_mf.signal_exit_codes:
+                    if succeeded:
                         saved_artifacts = skill_io.collect_outbox(
                             self.home,
                             db,
@@ -575,13 +602,13 @@ class UIBackend:
                             max_files=skill_mf.io.max_output_files,
                         )
                     if op_id is not None:
-                        if is_brokered and rc != 0:
+                        if is_brokered and not succeeded:
                             meter.uncertain(db, op_id)
                         else:
                             meter.settle(db, op_id, units=1, unit="skills")
-                            db.outcome(op_id, "failed" if rc != 0 else "confirmed", scrubber.scrub(raw_out))
+                            db.outcome(op_id, "confirmed" if succeeded else "failed", scrubber.scrub(raw_out))
                     if run_id is not None:
-                        db.finish_run(run_id, "failed" if rc != 0 else "completed", scrubber.scrub(raw_out))
+                        db.finish_run(run_id, "completed" if succeeded else "failed", scrubber.scrub(raw_out))
         except BaseException:
             if op_id is not None or run_id is not None:
                 with suppress(Exception), KernelDB(
@@ -608,7 +635,8 @@ class UIBackend:
             "skill": skill_name,
             "broker": is_brokered,
             "exit_code": rc,
-            "ok": rc == 0,
+            "ok": succeeded,
+            "signal": is_signal,
             "duration_ms": duration_ms,
             "output": output,
             "artifacts": [a.to_dict() for a in saved_artifacts],
@@ -647,7 +675,7 @@ class UIBackend:
                 models = cached
             else:
                 try:
-                    api_key = resolve_secret_ref(root.api_key_ref, required=False)
+                    api_key = resolve_secret_ref(root.api_key_ref, required=False, home=self.home)
                     if not api_key:
                         catalog_error = "unconfigured"
                     else:
@@ -656,6 +684,7 @@ class UIBackend:
                             root.base_url,
                             api_key,
                             transport=self.model_transport,
+                            allow_insecure_http=root.allow_insecure_http,
                         )
                         models = [
                             {"id": str(r["id"]), "label": str(r.get("label") or r["id"])}
@@ -756,9 +785,20 @@ class UIBackend:
 
         try:
             if provider == "custom":
-                protocol, rows = setup_flow.detect_models(base_url, api_key, transport=self.model_transport)
+                protocol, rows = setup_flow.detect_models(
+                    base_url,
+                    api_key,
+                    transport=self.model_transport,
+                    allow_insecure_http=cfg.root.allow_insecure_http,
+                )
             else:
-                rows = setup_flow.list_models(provider, base_url, api_key, transport=self.model_transport)
+                rows = setup_flow.list_models(
+                    provider,
+                    base_url,
+                    api_key,
+                    transport=self.model_transport,
+                    allow_insecure_http=cfg.root.allow_insecure_http,
+                )
                 protocol = provider
         except setup_flow.SetupError as exc:
             return {"ok": False, "error": exc.code, "protocol": provider, "base_url": base_url, "models": []}
@@ -794,7 +834,7 @@ class UIBackend:
 
         eff_provider = target_provider or cfg.root.provider
         if eff_provider == "chatgpt":
-            raise ValueError("Use `evi chatgpt model --model SLUG` for ChatGPT plan accounts")
+            raise ValueError("Use `evi chatgpt login --model SLUG` for ChatGPT plan accounts")
 
         has_base_url = "base_url" in body and body["base_url"] is not None
         eff_base_url = cfg.root.base_url
@@ -810,28 +850,39 @@ class UIBackend:
             switch_payload["base_url"] = eff_base_url
 
         raw_key = body.get("api_key")
+        created_key_path: Path | None = None
         if raw_key is not None and raw_key != "":
             if not isinstance(raw_key, str):
                 raise ValueError("api_key must be a string")
             api_key = raw_key.strip()
             if not api_key or len(api_key) > 4096 or not api_key.isprintable():
                 raise ValueError("Invalid api_key")
-            key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
-            atomic_write_text(key_path, api_key, mode=0o600)
-            switch_payload["api_key_ref"] = "file://" + str(key_path)
-        elif (
-            (target_provider and target_provider != cfg.root.provider)
-            or (has_base_url and eff_base_url != cfg.root.base_url)
-            or cfg.root.provider == "chatgpt"
-        ) and not resolve_secret_ref(cfg.root.api_key_ref, required=False):
-            raise ValueError("api_key is required when configuring a new API provider or gateway")
+            created_key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
+            atomic_write_text(created_key_path, api_key, mode=0o600)
+            switch_payload["api_key_ref"] = "file://" + str(created_key_path)
+        else:
+            endpoint_changed = (
+                (bool(target_provider) and target_provider != cfg.root.provider)
+                or (has_base_url and eff_base_url != cfg.root.base_url)
+                or cfg.root.provider == "chatgpt"
+            )
+            if endpoint_changed:
+                raise ValueError("api_key is required when switching to a different provider or base_url")
+            if not resolve_secret_ref(cfg.root.api_key_ref, required=False, home=self.home):
+                raise ValueError("api_key is required when no credential is configured")
 
         with self._model_cache_lock:
             self._model_cache = None
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         payload = json.dumps(switch_payload, ensure_ascii=False)
-        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-            eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
+        try:
+            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
+        except Exception:
+            if created_key_path is not None:
+                with suppress(OSError):
+                    created_key_path.unlink(missing_ok=True)
+            raise
         return {
             "event_id": eid,
             "provider": eff_provider,
@@ -846,18 +897,21 @@ class UIBackend:
         cleaned = text.strip()
         if not cleaned or len(cleaned) > MAX_CHAT_CHARS:
             raise ValueError("Message text must be 1..32768 characters")
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        dedup_ids: list[str] = []
+        seen_raw: set[str] = set()
+        for raw_id in attachments:
+            fid = str(raw_id).strip()
+            if fid and fid not in seen_raw:
+                seen_raw.add(fid)
+                dedup_ids.append(fid)
+        if len(dedup_ids) > skill_io.MAX_INBOX_FILES:
+            raise ValueError(f"At most {skill_io.MAX_INBOX_FILES} attachments are allowed per message")
+        scrubber = self._scrubber()
         msg_payload: dict[str, Any] = {"channel": "cli", "text": scrubber.scrub(cleaned)}
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-            if attachments:
+            if dedup_ids:
                 att_meta: list[dict[str, Any]] = []
-                seen_ids: set[str] = set()
-                for raw_id in attachments[: skill_io.MAX_INBOX_FILES]:
-                    fid = str(raw_id).strip()
-                    if not fid or fid in seen_ids:
-                        continue
-                    seen_ids.add(fid)
+                for fid in dedup_ids:
                     rec, _ = skill_io.get_file(self.home, db, fid)
                     att_meta.append({"id": rec.id, "name": rec.name, "size": rec.size, "mime": rec.mime})
                 if att_meta:
@@ -869,9 +923,26 @@ class UIBackend:
     def cancel_chat(self) -> dict[str, Any]:
         return {"cancelled": self.rt.request_cancel()}
 
+    def grant_egress_once(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a short-lived one-shot operator override for an ASK Decision Resolver prompt."""
+        raw_hash = body.get("approval_hash")
+        if not isinstance(raw_hash, str):
+            raise ValueError("approval_hash must be a hex string")
+        clean = raw_hash.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{12,64}", clean):
+            raise ValueError("Invalid approval_hash")
+        raw_ttl = body.get("ttl_sec", 300)
+        if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+            raise ValueError("ttl_sec must be an integer")
+        ttl = max(30, min(raw_ttl, 900))
+        scrubber = self._scrubber()
+        payload = json.dumps({"approval_hash": clean, "ttl_sec": ttl}, ensure_ascii=False)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            eid = db.enqueue_inbox(priority=0, source="operator", event_type="egress_grant", payload=payload)
+        return {"granted": True, "approval_hash": clean, "ttl_sec": ttl, "event_id": eid}
+
     def enqueue_rotate(self, note: str = "") -> dict[str, Any]:
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         payload = json.dumps({"note": scrubber.scrub(note.strip()[:240])}, ensure_ascii=False)
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             eid = db.enqueue_inbox(priority=0, source="operator", event_type="hot_rotate", payload=payload)
@@ -884,8 +955,7 @@ class UIBackend:
             raise ValueError("Unsupported worker action")
         if action == "resume" and not answer.strip():
             raise ValueError("Resume requires a non-empty answer")
-        cfg = self._load_cfg()
-        scrubber = node_scrubber(cfg)
+        scrubber = self._scrubber()
         payload = json.dumps(
             {"pid": pid, "answer": scrubber.scrub(answer.strip()[:4000])},
             ensure_ascii=False,
@@ -1197,6 +1267,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/v1/session/rotate":
                 self._send_json(200, backend.rotate_session_token(), origin=origin)
+                return
+            if path == "/api/v1/egress/grant":
+                self._send_json(200, backend.grant_egress_once(body), origin=origin)
                 return
             if (m := _DIFF_ACTION_RE.fullmatch(path)) is not None:
                 self._send_json(

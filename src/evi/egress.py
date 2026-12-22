@@ -6,6 +6,8 @@ import base64
 import contextlib
 import hmac
 import ipaddress
+import json
+import os
 import secrets
 import select
 import socket
@@ -14,12 +16,26 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 _MAX_HEADER_BYTES = 16_384
 _MAX_AUDIT_EVENTS = 500
 _RELAY_BUFFER = 16_384
-_CLOUD_METADATA_HOSTS = frozenset({"169.254.169.254", "metadata.google.internal", "metadata"})
+_CLOUD_METADATA_HOSTS = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "fd00:ec2::254",
+    "metadata.google.internal",
+    "metadata",
+})
+_BLOCKED_METADATA_IPS = frozenset({
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("169.254.170.2"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +74,13 @@ def _is_blocked_ip(ip_str: str, *, explicit_hosts: frozenset[str]) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    # Always block link-local / cloud metadata (169.254.0.0/16, fe80::/10) and loopback
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+        if str(ip).lower() in explicit_hosts:
+            return False
+    if ip in _BLOCKED_METADATA_IPS:
+        return True
+    # Always block link-local / cloud metadata (169.254.0.0/16, fe80::/10, fd00:ec2::254) and loopback
     # unless explicitly listed as an allowed host literal.
     return ip.is_link_local or ip.is_loopback or ip.is_multicast or ip.is_unspecified
 
@@ -143,6 +165,8 @@ class EgressAllowlistProxy:
         *,
         connect_timeout: float = 15.0,
         require_auth: bool = True,
+        audit_log_path: Path | None = None,
+        audit_context: str = "",
     ) -> None:
         self.allowlist: tuple[str, ...] = tuple(e.strip().lower() for e in allowlist if e.strip())
         self._explicit_hosts: frozenset[str] = frozenset(_parse_allow_entry(e)[0] for e in self.allowlist)
@@ -153,6 +177,8 @@ class EgressAllowlistProxy:
             if self._token
             else ""
         )
+        self._audit_log_path = audit_log_path
+        self._audit_context = audit_context
         self._server: socket.socket | None = None
         self._port: int = 0
         self._stop = threading.Event()
@@ -181,8 +207,33 @@ class EgressAllowlistProxy:
             return list(self._events)
 
     def _record(self, host: str, port: int, *, allowed: bool, reason: str) -> None:
+        ev = EgressEvent(time.time(), host, port, allowed, reason)
         with self._audit_lock:
-            self._events.append(EgressEvent(time.time(), host, port, allowed, reason))
+            self._events.append(ev)
+            if self._audit_log_path is not None:
+                with contextlib.suppress(OSError):
+                    self._audit_log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(self._audit_log_path, flags, 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        line = (
+                            json.dumps(
+                                {
+                                    "ts": round(ev.ts, 3),
+                                    "context": self._audit_context,
+                                    "host": ev.host,
+                                    "port": ev.port,
+                                    "allowed": ev.allowed,
+                                    "reason": ev.reason,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        os.write(fd, line.encode("utf-8"))
+                    finally:
+                        os.close(fd)
 
     def start(self) -> EgressAllowlistProxy:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

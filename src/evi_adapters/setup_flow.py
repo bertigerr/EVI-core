@@ -76,8 +76,10 @@ def _endpoint_url(raw: str, *, allow_insecure_http: bool = False) -> str:
         raise SetupError("invalid") from None
 
 
-def _models_candidates(provider: str, base_url: str) -> list[str]:
-    base = _endpoint_url(base_url) or DEFAULT_BASE_URL[provider]
+def _models_candidates(
+    provider: str, base_url: str, *, allow_insecure_http: bool = False
+) -> list[str]:
+    base = _endpoint_url(base_url, allow_insecure_http=allow_insecure_http) or DEFAULT_BASE_URL[provider]
     if provider == "anthropic":
         if base.endswith("/messages"):
             base = base.removesuffix("/messages")
@@ -126,13 +128,19 @@ def _model_rows(provider: str, payload: object) -> list[dict[str, str]]:
     return rows
 
 
-def list_models(provider: str, base_url: str, api_key: str, *,
-                transport: Transport) -> list[dict[str, str]]:
+def list_models(
+    provider: str,
+    base_url: str,
+    api_key: str,
+    *,
+    transport: Transport,
+    allow_insecure_http: bool = False,
+) -> list[dict[str, str]]:
     """Ask the provider which models this credential may use."""
     if provider not in API_PROVIDERS or not api_key or not api_key.isprintable():
         raise SetupError("invalid")
     failure = "network"
-    for url in _models_candidates(provider, base_url):
+    for url in _models_candidates(provider, base_url, allow_insecure_http=allow_insecure_http):
         try:
             status, raw = transport("GET", url, _headers(provider, api_key), b"", 20.0)
         except (LLMError, ValueError, OSError):
@@ -185,16 +193,27 @@ def _protocol_available(provider: str, base_url: str, api_key: str, *,
     return status not in {404, 405}
 
 
-def detect_models(base_url: str, api_key: str, *,
-                  transport: Transport) -> tuple[str, list[dict[str, str]]]:
+def detect_models(
+    base_url: str,
+    api_key: str,
+    *,
+    transport: Transport,
+    allow_insecure_http: bool = False,
+) -> tuple[str, list[dict[str, str]]]:
     """Try each supported wire protocol until the endpoint answers with a model list."""
-    endpoint = _endpoint_url(base_url)
+    endpoint = _endpoint_url(base_url, allow_insecure_http=allow_insecure_http)
     if not endpoint:
         raise SetupError("invalid")
     last = SetupError("invalid")
     for provider in API_PROVIDERS:
         try:
-            rows = list_models(provider, endpoint, api_key, transport=transport)
+            rows = list_models(
+                provider,
+                endpoint,
+                api_key,
+                transport=transport,
+                allow_insecure_http=allow_insecure_http,
+            )
         except SetupError as exc:
             last = exc
             continue
@@ -241,7 +260,7 @@ def _op_state(home: Path) -> dict[str, object]:
         except (ValueError, OSError):
             connected = False
     else:
-        connected = bool(resolve_secret_ref(root.api_key_ref, required=False))
+        connected = bool(resolve_secret_ref(root.api_key_ref, required=False, home=home))
     out: dict[str, object] = {
         "connected": connected,
         "provider": root.provider,

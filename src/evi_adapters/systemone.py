@@ -85,11 +85,18 @@ class LlamaSystemOneAdapter:
         host = parsed.hostname
         if not host:
             raise ValueError(f"Invalid loopback decision endpoint: {endpoint!r}")
+        self._scheme = parsed.scheme.lower()
         self._host = host
-        self._port = parsed.port or 80
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
         self._base_path = parsed.path.rstrip("/")
         self._model_id = model_id.strip()
         self._model_digest = self._compute_model_digest()
+
+    def _connect(self, timeout_s: float) -> http.client.HTTPConnection:
+        bounded = max(0.05, float(timeout_s))
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(self._host, self._port, timeout=bounded)
+        return http.client.HTTPConnection(self._host, self._port, timeout=bounded)
 
     def _compute_model_digest(self) -> str:
         raw = f"{self.endpoint}|{self._model_id}".encode()
@@ -122,7 +129,7 @@ class LlamaSystemOneAdapter:
     def probe(self, *, timeout_s: float = 1.5) -> SystemOneProbeResult:
         """Inspect `GET /v1/models` on loopback to verify reachability and `decisions` output modality."""
         t0 = time.perf_counter()
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=max(0.05, float(timeout_s)))
+        conn = self._connect(timeout_s)
         try:
             conn.request("GET", f"{self._base_path}/v1/models", headers={"Accept": "application/json"})
             resp = conn.getresponse()
@@ -218,7 +225,7 @@ class LlamaSystemOneAdapter:
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=max(0.05, float(timeout_s)))
+        conn = self._connect(timeout_s)
         try:
             conn.request(
                 "POST",

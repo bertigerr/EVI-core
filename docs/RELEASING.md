@@ -37,7 +37,7 @@ Update the version string `X.Y.Z` in all canonical locations (verified by `tests
 1. `pyproject.toml` (`version = "X.Y.Z"`)
 2. `src/evi/__init__.py` (`__version__ = "X.Y.Z"`)
 3. `uv.lock` — run `uv lock --offline` (then verify with `uv lock --check --offline`)
-4. `README.md` line 1 (`# EVI (\`entity\`) — X.Y.Z`)
+4. `README.md` line 1 (`# EVI (\`evi\`) — X.Y.Z`)
 5. Update inline version examples in `docs/OPERATIONS.md` and `templates/workbench.example.toml` when relevant.
 
 ### Step 2 — Run full release verification
@@ -55,9 +55,9 @@ rm -rf dist && uv build --out-dir dist
 
 ### Step 3 — Commit, push, and tag
 ```bash
-git commit -m "Release EVI (entity) vX.Y.Z"
+git commit -m "Release EVI (evi) vX.Y.Z"
 git push origin main
-git tag -a vX.Y.Z -m "EVI (entity) vX.Y.Z"
+git tag -a vX.Y.Z -m "EVI (evi) vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
@@ -90,4 +90,4 @@ EVI decouples the runtime from external frontends and private workbenches so eac
 
 1. **Core Runtime (`EVI` / `evi`):** updated via `evi update` (GitHub Release `vX.Y.Z`) or `evi update --channel dev` (`main`). Automatic backup of the previous tool and active SQLite DB is stored in `~/.local/share/evi/previous`.
 2. **External Web UI (separate repository):** coupled only to `docs/UI_API.md` (`api_version` / `MINOR` compatibility). Ship UI updates independently without reinstalling `evi`.
-3. **Private / Organization Workbenches:** live in separate private Git repositories (`workbench.toml`, `skills/`, local `.creds/` excluded from Git). Employees update tools via `git pull`; re-approval is only required when new `[toolbox].broker_skills` are added (`evi workbench mount <path> --approve-brokers`).
+3. **Private / Organization Workbenches:** live in separate private Git repositories (`workbench.toml`, `skills/`, local `.creds/` excluded from Git). Employees update tools via `git pull`; re-approval is only required when new broker skills are added (`evi workbench mount <path> --approve-brokers`, recorded in `[security].broker_skills` of `kernel.toml`).

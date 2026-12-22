@@ -44,8 +44,9 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | `GET /api/v1/setup` | — | `200` setup snapshot | Read-only provider/auth readiness and onboarding state |
 | `GET /api/v1/models` | `?refresh=1` (optional) | `200 {active, models, catalog_error, profiles, harnesses}` | Active ROOT LLM config, live provider/LiteLLM model catalog (60s cache), and worker profile/harness roster |
 | `POST /api/v1/models/probe` | `{"provider"?, "base_url"?, "api_key"?}` | `200 {ok, protocol, base_url, models, error?}` | Probe a provider or Custom API gateway (`/models`, or auto-detect when `provider="custom"`) without mutating `kernel.toml` (never sends a stored key to a different `base_url`) |
-| `POST /api/v1/models/select` | `{"model", "confirm": true, "provider"?, "base_url"?, "api_key"?}` | `202 {event_id, provider, model, base_url, queued}` | Hot-switch the active ROOT model (and optionally provider/base_url/API key stored in `0600` `runtime/*.key`, removing orphaned keys), re-authorize `recipient()`, and cleanly rotate the epoch |
-| `POST /api/v1/session/rotate` | `{}` | `200 {rotated: true, token_path}` | Rotate the ephemeral `ui.token` immediately (revokes all previous browser sessions) |
+| `POST /api/v1/models/select` | `{"model", "confirm": true, "provider"?, "base_url"?, "api_key"?}` | `202 {event_id, provider, model, base_url, queued}` | Hot-switch the active ROOT model (and optionally provider/base_url/API key stored in `0600` `runtime/*.key`, requiring an explicit `api_key` when changing provider or `base_url`), synchronize `Decision Resolver` config, re-authorize `recipient()`, and cleanly rotate the epoch |
+| `POST /api/v1/session/rotate` | `{}` | `200 {rotated: true, token_path}` | Rotate the ephemeral `ui.token` immediately and disconnect all active SSE streams |
+| `POST /api/v1/egress/grant` | `{"approval_hash", "ttl_sec"?: 300}` | `200 {granted: true, approval_hash, ttl_sec, event_id}` | Record a short-lived one-shot operator override for an `ASK` Decision Resolver prompt (never bypasses `B0` secret blocks) |
 
 ### Action Cards (Reflection Diffs & Skills)
 
@@ -57,7 +58,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | `POST /api/v1/diffs/<id>/reject` | `{}` | `200` reject receipt | Discard pending diff |
 | `GET /api/v1/capabilities` | — | `200 {node, bwrap_detail, workbenches, skills}` | Live capability discovery across node surfaces, mounted workbenches (`role`: `project`\|`toolbox`), and installed skills (`skill.toml` schema, policy, status, IO) |
 | `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (enriched with `workbench_role`, `policy`, `status`, `title`, `summary`, `kind`, `mode`, `card_schema`, `targets_workbench`, `io`, `args`) and quarantined staged skills |
-| `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "target_workbench"?, "attachments"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, duration_ms, output, artifacts, target_workbench?, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; supports cross-workbench `target_workbench`, RO `/inbox` attachments, and validated `/outbox` artifacts) |
+| `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "target_workbench"?, "attachments"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, signal, duration_ms, output, artifacts, target_workbench?, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; enforces `[security.skill_policies]`, supports `signal_exit_codes`, cross-workbench `target_workbench`, RO `/inbox` attachments, and validated `/outbox` artifacts) |
 | `GET /api/v1/attachments` | `?limit=50` | `200 {attachments: [...]}` | List Pilot-uploaded attachments available for chat and `/inbox` skill runs |
 | `POST /api/v1/attachments` | Raw binary + `X-EVI-Filename` (<=16 MiB) or JSON `{"filename", "content_base64", "mime"?}` | `201 {attachment: {id, kind, name, size, sha256, mime, source, created_at}}` | Store a validated attachment (`0600`) for read-only `/inbox` mounting |
 | `GET /api/v1/artifacts` | `?limit=50` | `200 {artifacts: [...]}` | List validated files emitted by skills into `/outbox` |
@@ -94,11 +95,11 @@ Each frame follows standard SSE (`event: <name>\ndata: <json>\n\n`), with `: pin
 - `thinking_delta`: `{"text": "reasoning chunk..."}` *(scrubbed live chain-of-thought / reasoning summary delta when emitted by the provider; never triggers tool calls)*
 - `text_delta`: `{"text": "chunk..."}` *(scrubbed preview delta; never triggers tool calls)*
 - `tool_start`: `{"event_id": 12, "call_id": "c1", "name": "fs_read"}`
-- `tool_end`: `{"event_id": 12, "call_id": "c1", "name": "fs_read", "is_error": false, "output_preview": "..."}`
+- `tool_end`: `{"event_id": 12, "call_id": "c1", "name": "fs_read", "is_error": false, "output_preview": "...", "card"?: {...}}` *(when a skill emits a valid `evi.workstation.v1` envelope, `card` carries the structured JSON object even when `output_preview` is wrapped/truncated)*
 - `epoch_rotated`: `{"closed_epoch_id": 3, "new_epoch_id": 4}` *(followed by an updated `snapshot`)*
 - `model_switched`: `{"provider": "anthropic", "model": "claude-opus-4-5", "epoch_id": 4}` *(followed by an updated `snapshot`)*
 - `turn_done`: `{"event_id": 12, "epoch_id": 3, "status": "completed", "reply_text": "...", "ctx_pct": 14.2, "kv_hit_pct": 88.5, "cached_tokens": 10800, "reasoning_tokens": 420, "rotated_to_epoch": null}`
-- `turn_error`: `{"event_id": 12, "error": "cancelled" | "<ExceptionClass>"}`
+- `turn_error`: `{"event_id": 12, "error": "cancelled" | "<ExceptionClass>", "action"?: "ASK" | "BLOCK", "reason"?: "...", "approval_hash"?: "..."}`
 
 Error responses use a uniform schema without stack traces or SQL internals:
 

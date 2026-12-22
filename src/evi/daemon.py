@@ -29,7 +29,14 @@ from evi.config import (
     load_skill_manifest,
     validate_endpoint_url,
 )
-from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
+from evi.ctl import (
+    authorize_skill_invocation,
+    classify_skill_action,
+    resolve_skill_dir,
+    resolve_skill_entrypoint,
+    run_brokered_skill,
+    run_sandboxed_skill,
+)
 from evi.db import InboxEvent, KernelDB, digest, utc_now_iso
 from evi.decision import DecisionBackend, EgressDenied, EgressGate
 from evi.mmu import EpochMMU, RotationRecord
@@ -63,45 +70,32 @@ from evi.sandbox import (
 from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi.watch import check_watches
 
-_SKILL_READ_VERBS = frozenset({
-    "read", "get", "list", "ls", "search", "find", "query", "status", "ping", "show", "info",
-    "history", "unread", "channels", "repos", "prs", "pr", "my-open", "accounts", "inspect",
-    "view", "describe", "check", "health", "version", "help",
-})
-_SKILL_DRAFT_VERBS = frozenset({"draft", "draft-comment", "preview"})
-_SKILL_WRITE_VERBS = frozenset({
-    "send", "post", "create", "update", "delete", "remove", "publish",
-    "merge", "close", "comment", "reply", "write", "push", "deploy", "approve", "execute",
-})
+_classify_skill_action = classify_skill_action
 
 
-def _classify_verb(tok: str) -> str:
-    if tok in _SKILL_DRAFT_VERBS or tok.startswith("draft-"):
-        return "draft"
-    if tok in _SKILL_WRITE_VERBS or any(tok.startswith(p) for p in ("create-", "delete-", "update-", "send-")):
-        return "write"
-    if tok in _SKILL_READ_VERBS or tok.startswith(("list-", "get-", "read-", "search-")):
-        return "read"
-    return "unknown"
-
-
-def _classify_skill_action(skill_args: list[str]) -> str:
-    """Classify skill invocation risk from its first subcommand or explicit --action/--method flag."""
-    for i, arg in enumerate(skill_args):
-        tok = arg.strip().lower()
-        if not tok:
-            continue
-        for flag in ("--action=", "--method=", "--op="):
-            if tok.startswith(flag):
-                return _classify_verb(tok.removeprefix(flag))
-        if tok in {"--action", "--method", "--op"} and i + 1 < len(skill_args):
-            return _classify_verb(skill_args[i + 1].strip().lower())
-    for arg in skill_args:
-        tok = arg.strip().lower()
-        if not tok or tok.startswith("-"):
-            continue
-        return _classify_verb(tok)
-    return "unknown"
+def _extract_workstation_card(output: str) -> dict[str, Any] | None:
+    """Extract a bounded evi.workstation.v1 JSON object (unwrapping <untrusted_external_data> if present)."""
+    text = output.strip()
+    if text.startswith("<untrusted_external_data"):
+        gt = text.find(">")
+        end_tag = text.rfind("</untrusted_external_data>")
+        if gt != -1 and end_tag != -1 and end_tag > gt:
+            text = text[gt + 1 : end_tag].strip()
+    if "\n[artifacts: " in text:
+        text = text.split("\n[artifacts: ", 1)[0].strip()
+    if not text.startswith("{") or '"evi.workstation.v1"' not in text:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or obj.get("schema") != "evi.workstation.v1" or not isinstance(obj.get("items"), list):
+        return None
+    card = dict(obj)
+    if len(card["items"]) > 20:
+        card["items"] = card["items"][:20]
+        card["truncated"] = True
+    return card
 
 
 def _spec(name: str, desc: str, props: dict[str, str], req: tuple[str, ...] = ()) -> ToolSpec:
@@ -724,7 +718,7 @@ class KernelRuntime:
 
                     eff_provider = target_provider or self.config.root.provider
                     if eff_provider == "chatgpt":
-                        raise ValueError("Use `evi chatgpt model --model SLUG` for ChatGPT plan accounts")
+                        raise ValueError("Use `evi chatgpt login --model SLUG` for ChatGPT plan accounts")
                     eff_base_url = target_base_url if has_base_url else self.config.root.base_url
                     eff_key_ref = target_key_ref or self.config.root.api_key_ref
 
@@ -753,42 +747,63 @@ class KernelRuntime:
                             if (not self._custom_llm and self.extensions.llm_factory is not None)
                             else self.llm
                         )
+                        new_decision_backend = self.decision_backend
+                        if (
+                            self.extensions.decision_backend is None
+                            and self.extensions.decision_backend_factory is not None
+                        ):
+                            new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
                         extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
                         new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
-                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
-                        cleanup_orphan_managed_keys(
-                            self.config.home,
-                            (new_cfg.root.api_key_ref, new_cfg.telegram.bot_token_ref),
-                        )
                         prev_epoch = self.mmu.epoch_id
                         prev_route = self.route
-                        self.config = new_cfg
-                        self.mmu.config = new_cfg
-                        self.procmgr.config = new_cfg
-                        self.scrubber = new_scrubber
-                        self.db.scrub_fn = new_scrubber.scrub
-                        self.mmu._scrubber = new_scrubber
-                        self.procmgr.scrubber = new_scrubber
-                        self.procmgr._base_secrets = tuple(extra)
-                        self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
-                        self.route = new_cfg.recipient()
-                        self.llm = new_llm
-                        if self.route != prev_route:
-                            self.mmu.authorize(f"{prev_epoch}:{self.route}")
-                            self._emit(
-                                "epoch_rotated",
-                                closed_epoch_id=prev_epoch,
-                                new_epoch_id=self.mmu.epoch_id,
-                            )
-                            notice = (
-                                f"[P0 interrupt] Switched ROOT model to {new_cfg.root.provider}/{new_cfg.root.model} "
-                                f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
-                            )
-                        else:
-                            notice = (
-                                f"[P0 interrupt] Updated ROOT credentials for "
-                                f"{new_cfg.root.provider}/{new_cfg.root.model}"
-                            )
+                        new_route = new_cfg.recipient()
+                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
+                        try:
+                            self.config = new_cfg
+                            self.mmu.config = new_cfg
+                            self.procmgr.config = new_cfg
+                            self.scrubber = new_scrubber
+                            self.db.scrub_fn = new_scrubber.scrub
+                            self.mmu._scrubber = new_scrubber
+                            self.procmgr.scrubber = new_scrubber
+                            self.procmgr._base_secrets = tuple(extra)
+                            self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                            self.route = new_route
+                            self.llm = new_llm
+                            self.decision_backend = new_decision_backend
+                            self.egress_gate.config = new_cfg
+                            self.egress_gate.backend = new_decision_backend
+                            self._egress_cleared.clear()
+                            if self.route != prev_route:
+                                self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                                self._emit(
+                                    "epoch_rotated",
+                                    closed_epoch_id=prev_epoch,
+                                    new_epoch_id=self.mmu.epoch_id,
+                                )
+                                notice = (
+                                    f"[P0 interrupt] Switched ROOT model to "
+                                    f"{new_cfg.root.provider}/{new_cfg.root.model} "
+                                    f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
+                                )
+                            else:
+                                notice = (
+                                    f"[P0 interrupt] Updated ROOT credentials for "
+                                    f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                                )
+                        except Exception:
+                            with contextlib.suppress(OSError):
+                                atomic_write_text(cfg_path, original, mode=0o600)
+                            raise
+                        cleanup_orphan_managed_keys(
+                            self.config.home,
+                            (
+                                new_cfg.root.api_key_ref,
+                                new_cfg.telegram.bot_token_ref,
+                                *self.db.pending_switch_key_refs(),
+                            ),
+                        )
                         self._emit(
                             "model_switched",
                             provider=new_cfg.root.provider,
@@ -796,6 +811,18 @@ class KernelRuntime:
                             epoch_id=self.mmu.epoch_id,
                         )
                 except (ValueError, KeyError, OSError) as exc:
+                    notice = f"Error: {self.scrubber.scrub(str(exc))}"
+            elif ev.event_type == "egress_grant":
+                try:
+                    if ev.source != "operator":
+                        raise ValueError("Only local operator requests are accepted")
+                    h = str(payload.get("approval_hash") or "").strip().lower()
+                    if not h or len(h) < 12 or len(h) > 64 or any(c not in "0123456789abcdef" for c in h):
+                        raise ValueError("Invalid approval_hash")
+                    ttl = max(30, min(int(payload.get("ttl_sec") or 300), 900))
+                    self.egress_gate.grant_once(h, ttl_sec=ttl)
+                    notice = f"[P0 interrupt] Recorded one-shot egress grant {h[:12]} (ttl={ttl}s)"
+                except (ValueError, TypeError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
@@ -1130,38 +1157,84 @@ class KernelRuntime:
                             self.db.outcome(op, "failed", tr.output)
                         else:
                             skill_brokered = False
-                            if name == "bash":
-                                meter.reserve(self.db, op, meter.policy(self.config.home), "bash",
-                                              local=self.config.security.bash_mode == "bwrap", bounded=False)
-                                meter.dispatch(self.db, op)
-                            elif name == "skill_run":
-                                wb_arg = str(tc.arguments.get("workbench", "")).strip()
-                                sk_arg = str(tc.arguments.get("skill", "")).strip()
-                                skill_brokered = f"{wb_arg}/{sk_arg}" in self.config.security.broker_skills
-                                meter.reserve(
-                                    self.db, op, meter.policy(self.config.home), f"skill:{wb_arg}/{sk_arg}",
-                                    local=not skill_brokered, bounded=not skill_brokered,
-                                )
-                                meter.dispatch(self.db, op)
-                            self._emit("tool_start", event_id=ev.id, call_id=tc.call_id, name=name)
-                            closing = last_clean or last_substantive
-                            tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=closing)
-                            self._emit(
-                                "tool_end",
-                                event_id=ev.id,
-                                call_id=tc.call_id,
-                                name=name,
-                                is_error=tr.is_error,
-                                output_preview=tr.output[:300],
-                            )
-                            if (name == "bash" or (name == "skill_run" and skill_brokered)) and tr.is_error:
-                                meter.uncertain(self.db, op)
+                            preflight_err: tuple[str, str] | None = None
+                            if name == "skill_run":
+                                try:
+                                    wb_arg = str(tc.arguments.get("workbench", "")).strip()
+                                    sk_arg = str(tc.arguments.get("skill", "")).strip()
+                                    if not wb_arg or not sk_arg:
+                                        raise ValueError("skill_run requires 'workbench' and 'skill'")
+                                    raw_sk_args = tc.arguments.get("args", [])
+                                    if raw_sk_args is None:
+                                        pre_args: list[str] = []
+                                    elif isinstance(raw_sk_args, list):
+                                        pre_args = [str(item) for item in raw_sk_args][:64]
+                                    elif isinstance(raw_sk_args, str):
+                                        pre_args = shlex.split(raw_sk_args)[:64] if raw_sk_args.strip() else []
+                                    else:
+                                        raise ValueError("skill_run 'args' must be a list of strings")
+                                    wb_root_pre = self._resolve_mounted_workbench(wb_arg)
+                                    mf_pre = WorkbenchManifest.load_optional(wb_arg, wb_root_pre)
+                                    sk_dir_pre, _ = resolve_skill_dir(mf_pre, sk_arg)
+                                    sk_mf_pre = load_skill_manifest(sk_dir_pre, sk_arg)
+                                    skill_ref_pre = f"{wb_arg}/{sk_arg}"
+                                    skill_brokered = skill_ref_pre in self.config.security.broker_skills
+                                    authorize_skill_invocation(
+                                        skill_ref=skill_ref_pre,
+                                        skill_args=pre_args,
+                                        policy=self.config.security.policy_for_skill(skill_ref_pre),
+                                        is_brokered=skill_brokered,
+                                        recall_active=memory.egress_blocked(
+                                            self.config.home, self.db, self.mmu.epoch_id
+                                        ),
+                                        skill_manifest=sk_mf_pre,
+                                        caller="root",
+                                    )
+                                except (SandboxViolationError, FileNotFoundError, ValueError, KeyError) as exc:
+                                    preflight_err = (f"Error: {self.scrubber.scrub(str(exc))}", type(exc).__name__)
+                            if preflight_err is not None:
+                                tr = ToolResult(tc.call_id, tc.name, preflight_err[0], True, preflight_err[1])
+                                rot = None
+                                self.db.outcome(op, "failed", tr.output)
                             else:
                                 if name == "bash":
-                                    meter.settle(self.db, op, units=1, unit="commands")
+                                    meter.reserve(self.db, op, meter.policy(self.config.home), "bash",
+                                                  local=self.config.security.bash_mode == "bwrap", bounded=False)
+                                    meter.dispatch(self.db, op)
                                 elif name == "skill_run":
-                                    meter.settle(self.db, op, units=1, unit="skills")
-                                self.db.outcome(op, "failed" if tr.is_error else "confirmed", tr.output)
+                                    wb_arg = str(tc.arguments.get("workbench", "")).strip()
+                                    sk_arg = str(tc.arguments.get("skill", "")).strip()
+                                    meter.reserve(
+                                        self.db, op, meter.policy(self.config.home), f"skill:{wb_arg}/{sk_arg}",
+                                        local=not skill_brokered, bounded=not skill_brokered,
+                                    )
+                                    meter.dispatch(self.db, op)
+                                self._emit("tool_start", event_id=ev.id, call_id=tc.call_id, name=name)
+                                closing = last_clean or last_substantive
+                                tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=closing)
+                                card = (
+                                    _extract_workstation_card(tr.output)
+                                    if (name == "skill_run" and not tr.is_error)
+                                    else None
+                                )
+                                end_fields: dict[str, Any] = {
+                                    "event_id": ev.id,
+                                    "call_id": tc.call_id,
+                                    "name": name,
+                                    "is_error": tr.is_error,
+                                    "output_preview": tr.output[:300],
+                                }
+                                if card is not None:
+                                    end_fields["card"] = card
+                                self._emit("tool_end", **end_fields)
+                                if (name == "bash" or (name == "skill_run" and skill_brokered)) and tr.is_error:
+                                    meter.uncertain(self.db, op)
+                                else:
+                                    if name == "bash":
+                                        meter.settle(self.db, op, units=1, unit="commands")
+                                    elif name == "skill_run":
+                                        meter.settle(self.db, op, units=1, unit="skills")
+                                    self.db.outcome(op, "failed" if tr.is_error else "confirmed", tr.output)
                         total_tools += 1
                     trace.record("tool", result=tr, executed=not separate)
                     if tr.is_error:
@@ -1237,7 +1310,13 @@ class KernelRuntime:
             self.mmu.rollback_unanswered_user_turn(zone_c_checkpoint)
             trace.record("error", error=type(exc).__name__, detail=str(exc))
             code = "cancelled" if isinstance(exc, TurnCancelledError) else type(exc).__name__
-            self._emit("turn_error", event_id=ev.id, error=code)
+            err_fields: dict[str, Any] = {"event_id": ev.id, "error": code}
+            if isinstance(exc, EgressDenied):
+                err_fields["action"] = exc.action
+                err_fields["reason"] = self.scrubber.scrub(exc.reason)
+                if exc.approval_hash:
+                    err_fields["approval_hash"] = exc.approval_hash
+            self._emit("turn_error", **err_fields)
             raise
         finally:
             with self._cancel_lock:
@@ -1414,28 +1493,15 @@ class KernelRuntime:
         skill_ref = f"{wb_id}/{skill_name}"
         is_brokered = skill_ref in self.config.security.broker_skills
 
-        policy = self.config.security.policy_for_skill(skill_ref)
-        action_risk = _classify_skill_action(skill_args)
-        if policy == "deny":
-            raise SandboxViolationError(f"Skill {skill_ref} is denied by security.skill_policies")
-        if policy == "require_approval":
-            raise SandboxViolationError(
-                f"Skill {skill_ref} requires explicit Pilot approval; use escalate(kind='approval', ...)"
-            )
-        if policy == "read_only" and action_risk != "read":
-            raise SandboxViolationError(
-                f"Skill {skill_ref} is restricted to read_only policy (blocked {action_risk} action)"
-            )
-        if policy == "draft" and action_risk == "write":
-            raise SandboxViolationError(
-                f"Skill {skill_ref} is restricted to draft policy (blocked write action; escalate for Pilot approval)"
-            )
-        if is_brokered and action_risk in {"draft", "write"} and memory.egress_blocked(
-            self.config.home, self.db, self.mmu.epoch_id
-        ):
-            raise SandboxViolationError(
-                f"Private recall active: outbound {action_risk} via {skill_ref} is blocked until session_rotate"
-            )
+        authorize_skill_invocation(
+            skill_ref=skill_ref,
+            skill_args=skill_args,
+            policy=self.config.security.policy_for_skill(skill_ref),
+            is_brokered=is_brokered,
+            recall_active=memory.egress_blocked(self.config.home, self.db, self.mmu.epoch_id),
+            skill_manifest=skill_mf,
+            caller="root",
+        )
 
         inbox_files = skill_io.resolve_input_files(self.config.home, self.db, att_ids) if att_ids else ()
         hidden_secrets = [resolve_workbench_secrets_dir(p) for p in self.config.mounts.values()]

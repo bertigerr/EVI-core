@@ -13,17 +13,19 @@ import socket
 import sys
 import tempfile
 import threading
+import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from evi.config import WorkbenchManifest
+from evi.config import SkillManifest, WorkbenchManifest, load_skill_manifest
 from evi.egress import EgressAllowlistProxy
 from evi.guard import capture
 from evi.sandbox import (
     MAX_OUTPUT_CHARS,
     SandboxViolationError,
     SecretScrubber,
+    _bwrap_sdk_site_dirs,
     broker_bwrap_command,
     build_sanitized_env,
     copy_workspace,
@@ -31,6 +33,7 @@ from evi.sandbox import (
     evi_sdk_dir,
     load_workbench_credentials,
     probe_bwrap_namespaces,
+    resolve_workbench_credentials_overlay,
     resolve_workbench_secrets_dir,
     worker_command,
 )
@@ -38,6 +41,169 @@ from evi.sandbox import (
 SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 MAX_RPC_BYTES = 65_536
 EscalateCallback = Callable[[str, str, str], None]
+
+_SKILL_READ_VERBS = frozenset({
+    "status", "accounts", "ping", "search", "get", "read", "list", "ls", "unread", "history",
+    "channels", "repos", "prs", "pr", "my-open", "mr", "mrs", "commits", "branches", "files", "diff",
+    "show", "view", "describe", "inspect", "check", "health", "info", "help", "version", "query", "find",
+})
+_SKILL_DRAFT_VERBS = frozenset({"draft", "draft-comment", "propose", "preview", "prepare"})
+_SKILL_WRITE_VERBS = frozenset({
+    "write", "send", "post", "create", "update", "edit", "delete", "remove", "merge",
+    "close", "reopen", "comment", "reply", "approve", "reject", "publish", "push",
+    "deploy", "transition", "assign", "move", "upload", "put", "patch", "exec", "execute", "run",
+})
+_RISK_RANK: dict[str, int] = {"read": 0, "draft": 1, "unknown": 2, "write": 3}
+
+
+def _classify_verb(tok: str) -> str:
+    if tok in _SKILL_DRAFT_VERBS or tok.startswith("draft-"):
+        return "draft"
+    if tok in _SKILL_WRITE_VERBS or any(tok.startswith(p) for p in ("create-", "delete-", "update-", "send-")):
+        return "write"
+    if tok in _SKILL_READ_VERBS or tok.startswith(("list-", "get-", "read-", "search-")):
+        return "read"
+    return "unknown"
+
+
+def _worse_risk(a: str, b: str) -> str:
+    return a if _RISK_RANK[a] >= _RISK_RANK[b] else b
+
+
+def classify_skill_action(
+    skill_args: Sequence[str], *, skill_manifest: SkillManifest | None = None
+) -> str:
+    """Fail-closed risk classification of skill invocation args against argument confusion.
+
+    Evaluates explicit `--action`/`--method`/`--op` flags AND all positional candidates, taking the
+    highest observed risk (`write > unknown > draft > read`). Known value-taking flags declared in
+    `skill.toml` skip their value token so legitimate queries (e.g. `search --query delete`) stay `read`,
+    while unknown flags are analyzed fail-closed so `--flag read draft` cannot disguise `draft` as `read`.
+    """
+    value_flags: set[str] = set()
+    bool_flags: set[str] = set()
+    has_action_arg = False
+    if skill_manifest is not None and skill_manifest.has_skill_toml:
+        for spec in skill_manifest.args:
+            if spec.name == "action":
+                has_action_arg = True
+            if spec.flag:
+                fl = spec.flag.strip().lower()
+                if spec.type == "boolean":
+                    bool_flags.add(fl)
+                else:
+                    value_flags.add(fl)
+                    if fl == "--query":
+                        value_flags.add("-q")
+
+    observed: list[str] = []
+    i = 0
+    n = len(skill_args)
+    end_of_opts = False
+    while i < n:
+        tok = skill_args[i].strip().lower()
+        if not tok:
+            i += 1
+            continue
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            matched_explicit = False
+            for flag in ("--action=", "--method=", "--op="):
+                if tok.startswith(flag):
+                    observed.append(_classify_verb(tok.removeprefix(flag)))
+                    matched_explicit = True
+                    break
+            if matched_explicit:
+                i += 1
+                continue
+            if tok in {"--action", "--method", "--op"}:
+                if i + 1 < n:
+                    observed.append(_classify_verb(skill_args[i + 1].strip().lower()))
+                    i += 2
+                else:
+                    observed.append("unknown")
+                    i += 1
+                continue
+            if "=" in tok or tok in bool_flags:
+                i += 1
+                continue
+            if tok in value_flags:
+                i += 2
+                continue
+            # Unknown flag: fail closed — do not let its next token downgrade risk to "read",
+            # and keep scanning subsequent tokens in case the unknown flag took a value.
+            if i + 1 < n:
+                nxt = skill_args[i + 1].strip().lower()
+                if nxt and not nxt.startswith("-"):
+                    nxt_risk = _classify_verb(nxt)
+                    if nxt_risk != "read":
+                        observed.append(nxt_risk)
+                    i += 2
+                    continue
+            i += 1
+            continue
+        # Positional argument
+        is_pure_read_tool = (
+            skill_manifest is not None
+            and skill_manifest.has_skill_toml
+            and skill_manifest.mode == "read"
+            and not has_action_arg
+        )
+        if is_pure_read_tool:
+            observed.append("read")
+        else:
+            observed.append(_classify_verb(tok))
+        i += 1
+
+    if not observed:
+        if (
+            skill_manifest is not None
+            and skill_manifest.has_skill_toml
+            and skill_manifest.mode == "read"
+            and not has_action_arg
+        ):
+            return "read"
+        return "unknown"
+    worst = observed[0]
+    for risk in observed[1:]:
+        worst = _worse_risk(worst, risk)
+    return worst
+
+
+def authorize_skill_invocation(
+    *,
+    skill_ref: str,
+    skill_args: Sequence[str],
+    policy: str,
+    is_brokered: bool,
+    recall_active: bool = False,
+    skill_manifest: SkillManifest | None = None,
+    caller: str = "root",
+) -> str:
+    """Single authoritative policy + recall_egress gate shared by ROOT, Worker broker, and UI API."""
+    action_risk = classify_skill_action(skill_args, skill_manifest=skill_manifest)
+    if policy == "deny":
+        raise SandboxViolationError(f"Skill {skill_ref} is denied by security.skill_policies")
+    if policy == "require_approval" and caller != "ui":
+        raise SandboxViolationError(
+            f"Skill {skill_ref} requires explicit Pilot approval; use escalate(kind='approval', ...)"
+        )
+    if policy == "read_only" and action_risk != "read":
+        raise SandboxViolationError(
+            f"Skill {skill_ref} is restricted to read_only policy (blocked {action_risk} action)"
+        )
+    if policy == "draft" and action_risk == "write":
+        raise SandboxViolationError(
+            f"Skill {skill_ref} is restricted to draft policy (blocked write action; escalate for Pilot approval)"
+        )
+    if recall_active and is_brokered and caller != "ui" and action_risk != "read":
+        raise SandboxViolationError(
+            f"Private recall active: outbound {action_risk} via {skill_ref} is blocked until session_rotate"
+        )
+    return action_risk
 
 class BrokerError(RuntimeError):
     """Raised when `evi-ctl` cannot complete an RPC with the supervisor socket."""
@@ -88,15 +254,38 @@ def resolve_skill_entrypoint(skill_dir: Path, skill_name: str) -> Path:
 _resolve_skill_entrypoint = resolve_skill_entrypoint
 
 
-def _extra_tls_ro_paths(env: Mapping[str, str]) -> list[Path]:
+def _extra_tls_ro_paths(env: Mapping[str, str], *, workbench_root: Path | None = None) -> list[Path]:
     paths: list[Path] = []
+    seen: set[Path] = set()
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE"):
         raw = env.get(key, "").strip()
         if not raw:
             continue
         cand = Path(raw).expanduser()
         if cand.exists() and not cand.is_symlink():
-            paths.append(cand)
+            res = cand.resolve()
+            if res not in seen:
+                seen.add(res)
+                paths.append(res)
+    if workbench_root is not None:
+        ws_toml = workbench_root / "workstation.toml"
+        if ws_toml.is_file() and not ws_toml.is_symlink():
+            with contextlib.suppress(OSError, tomllib.TOMLDecodeError):
+                raw_cfg = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
+                accs = raw_cfg.get("accounts") if isinstance(raw_cfg, dict) else None
+                if isinstance(accs, dict):
+                    for acc_cfg in accs.values():
+                        if not isinstance(acc_cfg, dict):
+                            continue
+                        raw_ca = str(acc_cfg.get("ca_bundle") or "").strip()
+                        if not raw_ca:
+                            continue
+                        ca_p = Path(raw_ca).expanduser()
+                        if ca_p.exists() and not ca_p.is_symlink():
+                            res = ca_p.resolve()
+                            if res not in seen:
+                                seen.add(res)
+                                paths.append(res)
     return paths
 
 
@@ -121,21 +310,13 @@ def run_brokered_skill(
 ) -> tuple[int, str]:
     """Execute a broker-authorized skill out-of-process with scoped .creds, optional bwrap FS jail, and egress proxy."""
     secrets_dir = resolve_workbench_secrets_dir(workbench.root)
-    _, all_cred_secrets = load_workbench_credentials(secrets_dir)
-    if allowed_cred_files is not None:
-        cred_env, _ = load_workbench_credentials(secrets_dir, allowed_files=allowed_cred_files)
-    else:
-        cred_env, _ = load_workbench_credentials(secrets_dir)
+    _, all_cred_secrets = load_workbench_credentials(secrets_dir, evi_home=evi_home)
     wb_runtime = workbench.root / ".runtime"
     if wb_runtime.is_symlink():
         raise SandboxViolationError("invalid workbench runtime")
     for d in (wb_runtime, scratch_home):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    child_env = {
-        **build_sanitized_env(scratch_home, include_network_env=True),
-        **cred_env,
-        "WORKBENCH_RUNTIME": str(wb_runtime),
-    }
+
     runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
     clamped = max(1, min(int(timeout_sec), 120))
     args_list = [str(a) for a in skill_args][:64]
@@ -154,12 +335,29 @@ def run_brokered_skill(
         raise SandboxViolationError(f"Unsupported broker_sandbox mode: {broker_sandbox!r}")
 
     with contextlib.ExitStack() as stack:
+        tmp_parent = (evi_home / "runtime") if evi_home is not None else scratch_home
+        tmp_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        inv_root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp_parent)))
+        inv_home = inv_root / "home"
+        inv_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        overlay_dir = inv_root / "creds"
+        cred_env, scoped_cred_secrets, resolved_overlays = resolve_workbench_credentials_overlay(
+            secrets_dir,
+            allowed_files=allowed_cred_files,
+            evi_home=evi_home,
+            overlay_dir=overlay_dir,
+        )
+        extra_secrets.extend(scoped_cred_secrets)
+        child_env = {
+            **build_sanitized_env(inv_home, include_network_env=True),
+            **cred_env,
+            "WORKBENCH_RUNTIME": str(wb_runtime),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
         target_work: Path | None = None
         if target_workbench is not None:
-            tmp_parent = (evi_home / "runtime") if evi_home is not None else scratch_home
-            tmp_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp_parent)))
-            target_work = tmp_dir / "work"
+            target_work = inv_root / "work"
             hidden = set(hidden_secret_dirs)
             if evi_home is not None:
                 hidden.add(evi_home)
@@ -170,7 +368,14 @@ def run_brokered_skill(
                 include_git_ro=target_workbench.expose_git_ro,
             )
         if egress_allowlist:
-            proxy = stack.enter_context(EgressAllowlistProxy(egress_allowlist))
+            audit_path = (evi_home / "logs" / "egress_audit.jsonl") if evi_home is not None else None
+            proxy = stack.enter_context(
+                EgressAllowlistProxy(
+                    egress_allowlist,
+                    audit_log_path=audit_path,
+                    audit_context=f"broker:{workbench.id}/{entrypoint.stem}",
+                )
+            )
             extra_secrets.append(proxy.auth_secret)
             child_env["HTTPS_PROXY"] = proxy.proxy_url
             child_env["HTTP_PROXY"] = proxy.proxy_url
@@ -186,23 +391,26 @@ def run_brokered_skill(
                 entrypoint=entrypoint,
                 secrets_dir=secrets_dir,
                 wb_runtime=wb_runtime,
-                scratch_home=scratch_home,
+                scratch_home=inv_home,
                 env=child_env,
                 allowed_cred_files=allowed_cred_files,
-                extra_ro_paths=_extra_tls_ro_paths(child_env),
+                resolved_cred_overlays=resolved_overlays,
+                extra_ro_paths=_extra_tls_ro_paths(child_env, workbench_root=workbench.root),
                 sdk_dir=sdk_path,
                 target_work=target_work,
                 inbox_files=inbox_files,
                 outbox_dir=outbox_dir,
             )
         else:
+            if resolved_overlays:
+                child_env["EVI_WORKSTATION_CREDS_DIR"] = str(overlay_dir.resolve())
             if sdk_path is not None:
                 existing_pp = child_env.get("PYTHONPATH", "").strip()
                 child_env["PYTHONPATH"] = f"{existing_pp}:{sdk_path}" if existing_pp else str(sdk_path)
             if target_work is not None:
                 child_env["EVI_WORK"] = str(target_work)
             if inbox_files:
-                tmp_in = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_home))) / "inbox"
+                tmp_in = inv_root / "inbox"
                 tmp_in.mkdir(parents=True, exist_ok=True, mode=0o700)
                 for src_path, inbox_name in inbox_files:
                     dst = tmp_in / inbox_name
@@ -285,7 +493,16 @@ def run_sandboxed_skill(
             sandbox_entry = f"/tool/{rel_entry.as_posix()}"
         sdk_path = evi_sdk_dir()
         if entrypoint.suffix == ".py":
-            cmd = ["/usr/bin/python3", "-I", "-B", sandbox_entry, *args_list]
+            if sdk_path is not None and not _bwrap_sdk_site_dirs():
+                bootstrap = (
+                    "import runpy,sys; "
+                    "sys.path.insert(0,'/opt/evi-sdk'); "
+                    "sys.argv=sys.argv[1:]; "
+                    "runpy.run_path(sys.argv[0], run_name='__main__')"
+                )
+                cmd = ["/usr/bin/python3", "-I", "-B", "-c", bootstrap, sandbox_entry, *args_list]
+            else:
+                cmd = ["/usr/bin/python3", "-I", "-B", sandbox_entry, *args_list]
         else:
             cmd = ["/bin/bash", sandbox_entry, *args_list]
         argv = worker_command(
@@ -317,6 +534,9 @@ class WorkerSocketBroker:
         invoke: Callable[[str, str, Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
         broker_sandbox: str = "auto",
         skill_creds: Mapping[str, tuple[str, ...]] | None = None,
+        skill_policies: Mapping[str, str] | None = None,
+        recall_blocked: Callable[[], bool] | None = None,
+        evi_home: Path | None = None,
     ) -> None:
         if not auth_token:
             raise ValueError("WorkerSocketBroker requires a non-empty auth_token")
@@ -330,6 +550,9 @@ class WorkerSocketBroker:
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
         self.broker_sandbox = broker_sandbox
         self.skill_creds = dict(skill_creds) if skill_creds else {}
+        self.skill_policies = dict(skill_policies) if skill_policies else {}
+        self._recall_blocked = recall_blocked
+        self.evi_home = evi_home
         self._server_sock: socket.socket | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -418,14 +641,28 @@ class WorkerSocketBroker:
 
     def _op_run_skill(self, req: dict[str, Any]) -> dict[str, Any]:
         skill_name = str(req.get("skill", "")).strip()
-        if f"{self.workbench.id}/{skill_name}" not in self.allowed_skills:
+        ref = f"{self.workbench.id}/{skill_name}"
+        if ref not in self.allowed_skills:
             return {"ok": False, "error": "skill not authorized by node"}
         raw_args = req.get("args", [])
         skill_args = [str(a) for a in raw_args][:64] if isinstance(raw_args, list) else []
-        _, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(self.workbench.root))
+        _, cred_secrets = load_workbench_credentials(
+            resolve_workbench_secrets_dir(self.workbench.root), evi_home=self.evi_home
+        )
         scrubber = SecretScrubber([*self._base_secrets, *cred_secrets, self._auth_token])
         try:
-            entrypoint = resolve_skill_entrypoint(self._resolve_skill_dir(skill_name), skill_name)
+            skill_dir = self._resolve_skill_dir(skill_name)
+            entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
+            skill_mf = load_skill_manifest(skill_dir, skill_name)
+            authorize_skill_invocation(
+                skill_ref=ref,
+                skill_args=skill_args,
+                policy=self.skill_policies.get(ref, "allow"),
+                is_brokered=True,
+                recall_active=bool(self._recall_blocked and self._recall_blocked()),
+                skill_manifest=skill_mf,
+                caller="worker",
+            )
         except (SandboxViolationError, FileNotFoundError, ValueError) as exc:
             return {"ok": False, "exit_code": 126, "output": scrubber.scrub(str(exc))}
         if (self.workbench.root / ".runtime").is_symlink():
@@ -437,7 +674,6 @@ class WorkerSocketBroker:
             if inv is not None
             else None
         )
-        ref = f"{self.workbench.id}/{skill_name}"
         scoped_creds = self.skill_creds.get(ref)
         if scoped_creds is None:
             scoped_creds = self.workbench.creds_for_skill(skill_name)
@@ -453,6 +689,7 @@ class WorkerSocketBroker:
             broker_sandbox=self.broker_sandbox,
             allowed_cred_files=scoped_creds,
             egress_allowlist=self.workbench.egress_allowlist,
+            evi_home=self.evi_home,
         )
         return {"ok": True, "exit_code": rc, "output": scrubbed}
 

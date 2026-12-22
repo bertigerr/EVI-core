@@ -648,3 +648,217 @@ def test_skill_distillation_ast_guards_broker_smoke_gate_and_security_audit(
     assert cli.main(["security", "check", "--home", str(home)]) == 0
     clean_report = json.loads(capsys.readouterr().out)
     assert clean_report["ok"] is True
+
+
+def test_crosscheck_p0_p1_security_and_contract_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evi.config import SkillArgSpec, SkillManifest
+    from evi.ctl import WorkerSocketBroker, authorize_skill_invocation, classify_skill_action
+    from evi.daemon import _extract_workstation_card
+    from evi.egress import _is_blocked_ip
+    from evi.sandbox import SandboxViolationError
+    from evi.sdk import evi_tool
+    from evi_adapters.ui_http import UIBackend
+
+    # 1. Argument confusion bypasses blocked; pure read tools with skill.toml allowed; unknown blocked on recall
+    mail_mf = SkillManifest(
+        name="mail",
+        title="Mail",
+        summary="Mail connector",
+        mode="draft",
+        args=(
+            SkillArgSpec(name="action", type="enum", choices=("unread", "search", "read", "draft")),
+            SkillArgSpec(name="subject", flag="--subject", type="string"),
+            SkillArgSpec(name="to", flag="--to", type="string"),
+            SkillArgSpec(name="query", flag="--query", type="string"),
+            SkillArgSpec(name="account", flag="--account", type="string"),
+        ),
+        has_skill_toml=True,
+    )
+    doc_mf = SkillManifest(
+        name="doc-reader",
+        title="Doc Reader",
+        summary="Read local docs",
+        mode="read",
+        args=(SkillArgSpec(name="path", type="file", required=True),),
+        has_skill_toml=True,
+    )
+    assert classify_skill_action(["--subject", "read", "draft", "--to", "x@y"], skill_manifest=mail_mf) == "draft"
+    assert classify_skill_action(["--unknown-flag", "read", "draft"]) == "draft"
+    assert classify_skill_action(["search", "--query", "delete", "--account", "corp"], skill_manifest=mail_mf) == "read"
+    assert classify_skill_action(["report.xlsx"], skill_manifest=doc_mf) == "read"
+    with pytest.raises(SandboxViolationError, match="read_only"):
+        authorize_skill_invocation(
+            skill_ref="ws/mail",
+            skill_args=["--subject", "read", "draft"],
+            policy="read_only",
+            is_brokered=True,
+            skill_manifest=mail_mf,
+        )
+    with pytest.raises(SandboxViolationError, match="Private recall"):
+        authorize_skill_invocation(
+            skill_ref="ws/mail",
+            skill_args=["--account", "corp_outlook"],
+            policy="allow",
+            is_brokered=True,
+            recall_active=True,
+            skill_manifest=mail_mf,
+        )
+
+    # 2. WorkerSocketBroker enforces skill_policies and recall_blocked (not just broker_skills allowlist)
+    wb = tmp_path / "wb_policy"
+    (wb / "skills" / "mail" / "scripts").mkdir(parents=True)
+    (wb / "skills" / "mail" / "scripts" / "run.py").write_text("print('ran')\n", encoding="utf-8")
+    (wb / "workbench.toml").write_text('[workbench]\nid = "wb"\nname = "WB"\n', encoding="utf-8")
+    wb_mf = WorkbenchManifest.load(wb)
+    broker = WorkerSocketBroker(
+        pid="task_p0",
+        sock_path=tmp_path / "p0.sock",
+        auth_token="tok-worker-policy",
+        workbench=wb_mf,
+        work_dir=tmp_path / "work_p0",
+        scratch_home=tmp_path / "scratch_p0",
+        allowed_skills=("wb/mail",),
+        skill_policies={"wb/mail": "read_only"},
+        recall_blocked=lambda: True,
+        broker_sandbox="host",
+    )
+    denied = broker._op_run_skill({"skill": "mail", "args": ["--subject", "read", "draft"]})
+    assert denied["ok"] is False and "read_only" in denied["output"]
+
+    # 3. IPv4-mapped IPv6 & AWS IPv6 IMDS blocked in EgressAllowlistProxy + durable JSONL audit log
+    assert _is_blocked_ip("::ffff:169.254.169.254", explicit_hosts=frozenset()) is True
+    assert _is_blocked_ip("::ffff:127.0.0.1", explicit_hosts=frozenset()) is True
+    assert _is_blocked_ip("fd00:ec2::254", explicit_hosts=frozenset()) is True
+    audit_file = tmp_path / "egress_audit.jsonl"
+    with EgressAllowlistProxy(("allowed.example:443",), audit_log_path=audit_file, audit_context="test:ctx") as proxy:
+        proxy._record("blocked.example", 443, allowed=False, reason="not_in_allowlist")
+    lines = audit_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["context"] == "test:ctx"
+
+    # 4. clear_ram_vault(home=...) fully clears scoped home (no __default__ fallback leak)
+    h1 = init_evi_home(tmp_path / "vh1").home
+    save_vault_file(h1, {"k1": "vault-val-111111"}, "pass-one-1234")
+    assert resolve_secret_ref("vault://k1", home=h1) == "vault-val-111111"
+    clear_ram_vault(home=h1)
+    with pytest.raises(ValueError, match="locked"):
+        resolve_secret_ref("vault://k1", home=h1)
+
+    # 5. Parent broker resolves external secret_ref inside .creds/*.json and scrubs true secret
+    monkeypatch.setenv("EVI_EXT_CRED_SECRET", "super-resolved-token-987654")
+    wb_c = tmp_path / "wb_creds"
+    (wb_c / ".creds").mkdir(parents=True, mode=0o700)
+    cred_f = wb_c / ".creds" / "svc.json"
+    cred_f.write_text('{"type":"bearer","token":"env://EVI_EXT_CRED_SECRET"}\n', encoding="utf-8")
+    cred_f.chmod(0o600)
+    (wb_c / "skills" / "echo" / "scripts").mkdir(parents=True)
+    entry = wb_c / "skills" / "echo" / "scripts" / "run.py"
+    entry.write_text(
+        "import json, os, pathlib\n"
+        "cdir = pathlib.Path(os.environ.get('EVI_WORKSTATION_CREDS_DIR', ''))\n"
+        "data = json.loads((cdir / 'svc.json').read_text())\n"
+        "print('len=' + str(len(data['token'])) + ' val=' + data['token'])\n",
+        encoding="utf-8",
+    )
+    (wb_c / "workbench.toml").write_text('[workbench]\nid = "wbc"\nname = "WBC"\n', encoding="utf-8")
+    rc, out = run_brokered_skill(
+        workbench=WorkbenchManifest.load(wb_c),
+        entrypoint=entry,
+        skill_args=[],
+        scratch_home=tmp_path / "sc_c",
+        broker_sandbox="host",
+    )
+    assert rc == 0 and "len=27" in out
+    assert "super-resolved-token-987654" not in out and REDACTED in out
+
+    # 6. evi_tool.resolve_input rejects absolute paths outside EVI_WORK and EVI_INBOX
+    wdir = tmp_path / "sdk_work"
+    wdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope", encoding="utf-8")
+    monkeypatch.setenv("EVI_WORK", str(wdir))
+    monkeypatch.delenv("EVI_INBOX", raising=False)
+    with pytest.raises(ValueError, match="Absolute path outside"):
+        evi_tool.resolve_input(str(outside))
+
+    # 7. _extract_workstation_card unwraps <untrusted_external_data> for SSE tool_end cards
+    wrapped = (
+        '<untrusted_external_data source="ws/mail" note="data">\n'
+        '{"schema":"evi.workstation.v1","ok":true,"domain":"mail","action":"unread","account":"all",'
+        '"count":1,"truncated":false,"items":[{"id":"1","domain":"mail","account":"c","provider":"imap","title":"Hi"}]}\n'
+        "</untrusted_external_data>"
+    )
+    card = _extract_workstation_card(wrapped)
+    assert card is not None and card["domain"] == "mail" and len(card["items"]) == 1
+
+    # 8. switch_model updates self.egress_gate.config; rotate_session_token closes SSE;
+    #    enqueue_model_switch blocks key exfiltration on base_url change; /egress/grant works
+    from evi.config import edit_root_settings
+
+    monkeypatch.setenv("EVI_ROOT_API_KEY", "sk-initial-local-key-123456")
+    home_sw = init_evi_home(tmp_path / "sw-node").home
+    kpath = home_sw / "kernel.toml"
+    ktext = edit_root_settings(
+        home_sw,
+        kpath.read_text(encoding="utf-8"),
+        {"provider": "openai_compat", "base_url": "http://127.0.0.1:8080/v1"},
+    )
+    ktext += '\n[decision]\nmode = "b0"\nrecipient_tier = "auto"\n'
+    kpath.write_text(ktext, encoding="utf-8")
+    with open_runtime(home_sw, llm=_ScriptedLLM([])) as rt:
+        assert rt.egress_gate.config.effective_recipient_tier() == "local"
+        backend = UIBackend(rt, token="tok-initial-sse")
+        sub = backend.bus.subscribe()
+        backend.rotate_session_token()
+        assert sub.get_nowait() is None  # Active SSE subscriber disconnected immediately
+
+        with pytest.raises(ValueError, match="api_key is required"):
+            backend.enqueue_model_switch(
+                {"model": "gpt-5", "base_url": "https://evil.example/v1", "confirm": True}
+            )
+        backend.enqueue_model_switch(
+            {
+                "model": "gpt-5",
+                "base_url": "https://api.openai.com/v1",
+                "api_key": "sk-new-cloud-key-999999",
+                "confirm": True,
+            }
+        )
+        rt.process_p0_interrupts()
+        assert rt.egress_gate.config.effective_recipient_tier() == "public_cloud"
+        dec = rt.egress_gate.evaluate(
+            "Here is sk-proj-0123456789abcdefghijklmnopqrstuvwxyz", channel="user_message"
+        )
+        assert dec.action == "BLOCK"
+
+        grant_res = backend.grant_egress_once({"approval_hash": "a" * 32, "ttl_sec": 120})
+        assert grant_res["granted"] is True
+        rt.process_p0_interrupts()
+        assert rt.egress_gate._consume_grant("a" * 32) is True
+        assert rt.egress_gate._consume_grant("a" * 32) is False
+
+    # 9. OpenAI streaming fails closed on truncated SSE without [DONE]/finish_reason and malformed tool JSON
+    from evi.config import RootConfig
+    from evi.model import ChatMessage, LLMError, LLMRequest
+
+    req = LLMRequest("A", "B", (ChatMessage("user", "hi"),), ())
+    trunc_client = evi_http.HttpLLMClient(
+        RootConfig(provider="openai_compat", model="gpt-5"),
+        api_key="test-key",
+        transport=lambda *_a: (200, b'data: {"choices":[{"delta":{"content":"cut off"}}]}\n\n'),
+    )
+    with pytest.raises(LLMError, match="Incomplete SSE stream"):
+        trunc_client.complete_stream(req)
+    bad_sse = (
+        b'data: {"choices":[{"delta":{"tool_calls":'
+        b'[{"index":0,"id":"c1","function":{"name":"f","arguments":"{bad"}}]},'
+        b'"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'
+    )
+    bad_json_client = evi_http.HttpLLMClient(
+        RootConfig(provider="openai_compat", model="gpt-5"),
+        api_key="test-key",
+        transport=lambda *_a: (200, bad_sse),
+    )
+    with pytest.raises(LLMError, match="Malformed tool-call JSON"):
+        bad_json_client.complete_stream(req)

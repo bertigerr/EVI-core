@@ -477,3 +477,21 @@ class KernelDB:
         rows = self.conn.execute(
             "SELECT pid, harness FROM proc_table WHERE state = 'RUNNING' ORDER BY pid ASC").fetchall()
         return [f"{r['pid']}({r['harness']})" for r in rows]
+
+    def pending_switch_key_refs(self) -> tuple[str, ...]:
+        """Return api_key_ref values referenced by queued switch_model events so cleanup keeps them."""
+        rows = self.conn.execute(
+            "SELECT payload FROM inbox_queue WHERE status IN ('PENDING', 'PROCESSING') "
+            "AND event_type = 'switch_model'"
+        ).fetchall()
+        refs: list[str] = []
+        for row in rows:
+            try:
+                parsed = json.loads(str(row[0]))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                ref = str(parsed.get("api_key_ref") or "").strip()
+                if ref:
+                    refs.append(ref)
+        return tuple(refs)

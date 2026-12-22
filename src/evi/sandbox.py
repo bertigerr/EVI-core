@@ -20,6 +20,7 @@ from urllib.parse import quote, quote_plus
 
 from evi.config import WorkbenchManifest
 from evi.guard import capture
+from evi.secrets import is_supported_secret_ref, resolve_secret_ref
 
 REDACTED = "***REDACTED***"
 MIN_SECRET_LEN = 6
@@ -87,14 +88,53 @@ def _extract_json_secret_values(obj: Any, *, key_name: str = "") -> list[str]:
     return found
 
 
-def load_workbench_credentials(
-    secrets_dir: Path, *, allowed_files: Iterable[str] | None = None
-) -> tuple[dict[str, str], list[str]]:
+def _resolve_json_secret_refs(obj: Any, *, evi_home: Path | None) -> tuple[Any, bool]:
+    """Recursively resolve supported external secret_ref strings inside a JSON cred structure."""
+    if isinstance(obj, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for k, v in obj.items():
+            nv, c = _resolve_json_secret_refs(v, evi_home=evi_home)
+            out_dict[k] = nv
+            changed = changed or c
+        return out_dict, changed
+    if isinstance(obj, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in obj:
+            ni, c = _resolve_json_secret_refs(item, evi_home=evi_home)
+            out_list.append(ni)
+            changed = changed or c
+        return out_list, changed
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped and is_supported_secret_ref(stripped):
+            resolved = resolve_secret_ref(stripped, required=False, home=evi_home)
+            return resolved, True
+    return obj, False
+
+
+def resolve_workbench_credentials_overlay(
+    secrets_dir: Path,
+    *,
+    allowed_files: Iterable[str] | None = None,
+    evi_home: Path | None = None,
+    overlay_dir: Path | None = None,
+) -> tuple[dict[str, str], list[str], dict[Path, Path]]:
+    """Load workbench creds, resolving external secret_ref schemes in .creds/*.json on the parent broker.
+
+    When `overlay_dir` is provided, writes resolved (or scoped) 0400 `.json` copies there and returns a
+    mapping `{original_resolved_path: overlay_file_path}` so brokered bwrap/host runs never need host
+    secret-manager access while `SecretScrubber` masks the true resolved secret values.
+    """
     env_vars: dict[str, str] = {}
     values: list[str] = []
+    overlays: dict[Path, Path] = {}
     if not secrets_dir.is_dir() or secrets_dir.is_symlink():
-        return env_vars, values
+        return env_vars, values, overlays
     allow_set = {f.strip() for f in allowed_files if f.strip()} if allowed_files is not None else None
+    staged_json: list[tuple[Path, Path, Any]] = []
+    had_any_ref = False
     for cred_file in sorted(secrets_dir.rglob("*")):
         if cred_file.is_symlink() or not cred_file.is_file():
             continue
@@ -110,7 +150,13 @@ def load_workbench_credentials(
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
+                resolved_obj, had_refs = _resolve_json_secret_refs(parsed, evi_home=evi_home)
                 values.extend(_extract_json_secret_values(parsed))
+                if had_refs:
+                    had_any_ref = True
+                    values.extend(_extract_json_secret_values(resolved_obj))
+                if overlay_dir is not None:
+                    staged_json.append((cred_file, cred_file.relative_to(secrets_dir), resolved_obj))
                 continue
         values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
         saw_kv = False
@@ -121,6 +167,8 @@ def load_workbench_credentials(
             m = ENV_ASSIGN_RE.match(cleaned)
             if m:
                 key, val = cleaned.partition("=")[0].strip(), m.group(1).strip().strip("'\"")
+                if is_supported_secret_ref(val):
+                    val = resolve_secret_ref(val, required=False, home=evi_home)
                 if ENV_KEY_RE.match(key):
                     env_vars[key], saw_kv = val, True
             else:
@@ -128,7 +176,35 @@ def load_workbench_credentials(
             if len(val) >= MIN_SECRET_LEN:
                 values.append(val)
         if not saw_kv and text.strip() and (stem := re.sub(r"[^A-Za-z0-9_]", "_", cred_file.stem).upper().strip("_")):
-            env_vars[f"EVI_CRED_{stem}"] = text.strip()
+            raw_val = text.strip()
+            if is_supported_secret_ref(raw_val):
+                raw_val = resolve_secret_ref(raw_val, required=False, home=evi_home)
+                if len(raw_val) >= MIN_SECRET_LEN:
+                    values.append(raw_val)
+            env_vars[f"EVI_CRED_{stem}"] = raw_val
+    if overlay_dir is not None and staged_json and (had_any_ref or allow_set is not None):
+        overlay_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(overlay_dir, 0o700)
+        for cred_file, rel, resolved_obj in staged_json:
+            dst = overlay_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            payload = json.dumps(resolved_obj, ensure_ascii=False)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(dst, 0o400)
+            overlays[cred_file.resolve()] = dst.resolve()
+    return env_vars, values, overlays
+
+
+def load_workbench_credentials(
+    secrets_dir: Path, *, allowed_files: Iterable[str] | None = None, evi_home: Path | None = None
+) -> tuple[dict[str, str], list[str]]:
+    env_vars, values, _ = resolve_workbench_credentials_overlay(
+        secrets_dir, allowed_files=allowed_files, evi_home=evi_home, overlay_dir=None
+    )
     return env_vars, values
 
 class SecretScrubber:
@@ -613,6 +689,7 @@ def broker_bwrap_command(
     scratch_home: Path,
     env: dict[str, str],
     allowed_cred_files: Iterable[str] | None = None,
+    resolved_cred_overlays: Mapping[Path, Path] | None = None,
     extra_ro_paths: Iterable[Path] = (),
     sdk_dir: Path | None = None,
     target_work: Path | None = None,
@@ -643,16 +720,24 @@ def broker_bwrap_command(
     args.extend(["--bind", str(rt_res), str(rt_res)])
     args.extend(["--bind", str(scratch_res), str(scratch_res)])
     if secrets_res.is_dir() and not secrets_res.is_symlink():
-        if allowed_cred_files is None:
+        overlay_map = dict(resolved_cred_overlays) if resolved_cred_overlays else {}
+        if allowed_cred_files is None and not overlay_map:
             args.extend(["--ro-bind", str(secrets_res), str(secrets_res)])
         else:
             args.extend(["--tmpfs", str(secrets_res)])
-            allow_set = {f.strip() for f in allowed_cred_files if f.strip()}
+            allow_set = (
+                {f.strip() for f in allowed_cred_files if f.strip()}
+                if allowed_cred_files is not None
+                else None
+            )
             for cand in sorted(secrets_res.iterdir()):
                 if cand.is_symlink() or not cand.is_file():
                     continue
-                if cand.name in allow_set or cand.stem in allow_set:
-                    args.extend(["--ro-bind", str(cand.resolve()), str(cand.resolve())])
+                if allow_set is not None and cand.name not in allow_set and cand.stem not in allow_set:
+                    continue
+                cand_res = cand.resolve()
+                bind_src = overlay_map.get(cand_res, cand_res)
+                args.extend(["--ro-bind", str(bind_src), str(cand_res)])
     for extra_p in extra_ro_paths:
         if extra_p.exists() and not extra_p.is_symlink():
             res = extra_p.resolve()
@@ -702,5 +787,11 @@ def broker_bwrap_command(
                 else:
                     args.extend(["--ro-bind", str(runner_res), str(runner_res)])
     args.extend(["--chdir", str(entry_res.parent)])
-    env.update(HOME=str(scratch_res), TMPDIR="/scratch", WORKBENCH_RUNTIME=str(rt_res))
+    env.update(
+        HOME=str(scratch_res),
+        TMPDIR="/scratch",
+        WORKBENCH_RUNTIME=str(rt_res),
+        PYTHONNOUSERSITE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
     return [*args, "--", *argv]

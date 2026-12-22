@@ -59,7 +59,8 @@ class EgressDenied(LLMError):
     """Raised when pre-egress policy blocks or holds an outbound dispatch."""
 
     def __init__(self, action: EgressAction, reason: str, *, approval_hash: str = "") -> None:
-        super().__init__(f"Egress {action}: {reason}")
+        suffix = f" [approval_hash={approval_hash}]" if approval_hash else ""
+        super().__init__(f"Egress {action}: {reason}{suffix}")
         self.action = action
         self.reason = reason
         self.approval_hash = approval_hash
@@ -247,11 +248,12 @@ class EgressGate:
         if self.db is None or not approval_hash:
             return False
         key = f"{_GRANT_META_PREFIX}{approval_hash}"
-        raw = self.db.get_meta(key)
-        if not raw:
-            return False
         with self.db.conn:
+            row = self.db.conn.execute("SELECT value FROM kernel_meta WHERE key=?", (key,)).fetchone()
+            if not row or not row[0]:
+                return False
             self.db.conn.execute("DELETE FROM kernel_meta WHERE key=?", (key,))
+            raw = str(row[0])
         try:
             expires = float(raw)
         except ValueError:

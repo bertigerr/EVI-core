@@ -78,7 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--home")
     plan.add_argument("--model", default="", help="Select a model slug from your account instead of prompting")
     plan.add_argument("--account", default="", help="Registration prefix from status, or new for another account")
-    sub.add_parser("diagnose", help="Check local pilot readiness without provider calls").add_argument("--home")
+    p_diag = sub.add_parser("diagnose", help="Check local pilot readiness without provider calls")
+    p_diag.add_argument("--home")
+    p_diag.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before checking")
     p_sec = sub.add_parser("security", help="Audit key storage, permissions, sandboxing, and security policies")
     p_sec.add_argument("--home", default=None)
     sec_sub = p_sec.add_subparsers(dest="security_action", required=True)
@@ -131,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     mod_show.add_argument("--home", default=argparse.SUPPRESS)
     mod_list = mod_sub.add_parser("list", help="Query available models from the configured provider or gateway")
     mod_list.add_argument("--home", default=argparse.SUPPRESS)
+    mod_list.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before querying")
     mod_set = mod_sub.add_parser("set", help="Switch ROOT model in kernel.toml (and optionally authorize fresh epoch)")
     mod_set.add_argument("model", help="Target model ID (e.g. gemini-4-hydrogen, claude-sonnet-4-5)")
     mod_set.add_argument("--provider", choices=("anthropic", "openai_compat", "gemini"), default="")
@@ -185,6 +188,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_chk = wb_sub.add_parser("check", help="Validate workbench.toml, skills, AST safety, and bwrap smoke cases")
     p_wb_chk.add_argument("path", nargs="?", default=".", help="Path to workbench directory (default: .)")
     p_wb_chk.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke execution")
+    p_wb_chk.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail if any skill smoke.json test is skipped (release-gate mode)",
+    )
     p_wb_chk.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON report")
     p_wb_sdk = wb_sub.add_parser("export-sdk", help="Copy single-file stdlib evi_tool.py Micro-SDK to a target path")
     p_wb_sdk.add_argument("dest", help="Destination file or directory")
@@ -238,6 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ref = sub.add_parser("reflect", help="Run cold LLM reflection over --verbose traces and closed epochs")
     p_ref.add_argument("--home", default=None)
+    p_ref.add_argument("--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before reflecting")
     p_ref.add_argument("--epochs", type=int, default=3, help="Number of recent closed epochs to inspect (default: 3)")
     p_ref.add_argument("--events", action="append", default=[],
                        help="Specific verbose event IDs (comma-separated or repeatable)")
@@ -268,6 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
     sk_distill.add_argument("--from-task", action="append", default=[],
                             help="Task PIDs from runtime/tasks/ (repeatable)")
     sk_distill.add_argument("--goal", default="", help="Explicit goal description for the compiled skill")
+    sk_distill.add_argument(
+        "--unlock", action="store_true", help="Unlock encrypted runtime/vault.enc before distilling"
+    )
     sk_distill.add_argument("--home", default=argparse.SUPPRESS)
     sk_ls = sk_sub.add_parser("list", help="List quarantined skills in runtime/staging/skills")
     sk_ls.add_argument("--home", default=argparse.SUPPRESS)
@@ -508,6 +520,9 @@ def run_chat_cli(
                         request(cfg, "status", {}, stdout)
                     elif command == "/rotate" or command.startswith("/rotate "):
                         request(cfg, "hot_rotate", {"note": line.removeprefix("/rotate").strip()}, stdout)
+                    elif command.startswith("/allow-once "):
+                        h = line.split(None, 1)[1].strip().lower()
+                        request(cfg, "egress_grant", {"approval_hash": h}, stdout)
                     elif handle_reflect_slash(cfg, command, line):
                         continue
                     elif line:
@@ -567,6 +582,14 @@ def run_chat_cli(
                 return 0
             if command == "/status":
                 stdout.write(f"{rt.mmu.format_telemetry_footer()}\n")
+                continue
+            if command.startswith("/allow-once "):
+                h = line.split(None, 1)[1].strip().lower()
+                if not h or len(h) < 12 or len(h) > 64 or any(c not in "0123456789abcdef" for c in h):
+                    stderr.write("Error: Invalid approval_hash (expected 12..64 hex chars).\n")
+                else:
+                    rt.egress_gate.grant_once(h)
+                    stdout.write(f"One-shot egress grant recorded for {h[:12]} (valid 300s). Retry your message.\n")
                 continue
             if command == "/model" or command.startswith("/model "):
                 root_cfg = rt.config.root
@@ -670,7 +693,9 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
         if args.wb_command == "check":
             from evi_adapters import workbench_sdk
 
-            report = workbench_sdk.check_workbench(args.path, run_bwrap=not args.no_bwrap)
+            report = workbench_sdk.check_workbench(
+                args.path, run_bwrap=not args.no_bwrap, strict_smoke=bool(getattr(args, "strict", False))
+            )
             if args.as_json:
                 stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             else:
@@ -1093,9 +1118,12 @@ def _run(argv: Sequence[str] | None = None) -> int:
         if root and root.chatgpt_session:
             saved = root.chatgpt_session
             connected = saved.exists() and bool(http.registration(saved).get("refresh_token"))
+            words = ["chat" if connected else "setup"]
+        elif root and root.api_key_ref.startswith("vault://") and vault_path(home).is_file():
+            words = ["chat", "--unlock"]
         else:
-            connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False))
-        words = ["chat" if connected else "setup"]
+            connected = bool(root and resolve_secret_ref(root.api_key_ref, required=False, home=home))
+            words = ["chat" if connected else "setup"]
     args = parser.parse_args(words)
     try:
         return _dispatch(args, parser)
@@ -1126,7 +1154,14 @@ def _cmd_security(args: argparse.Namespace, *, stdout: TextIO) -> int:
         return 0 if report["ok"] else 1
     if action == "cleanup-keys":
         cfg = KernelConfig.load(args.home)
-        removed = cleanup_orphan_managed_keys(cfg.home, (cfg.root.api_key_ref, cfg.telegram.bot_token_ref))
+        pending: tuple[str, ...] = ()
+        db_p = cfg.home / "runtime" / "kernel.sqlite"
+        if db_p.is_file():
+            with KernelDB(db_p, initialize=False) as db:
+                pending = db.pending_switch_key_refs()
+        removed = cleanup_orphan_managed_keys(
+            cfg.home, (cfg.root.api_key_ref, cfg.telegram.bot_token_ref, *pending)
+        )
         stdout.write(json.dumps({"removed": [p.name for p in removed]}, ensure_ascii=False, indent=2) + "\n")
         return 0
     raise ValueError(f"Unknown security action: {action}")
@@ -1137,7 +1172,14 @@ def _cmd_secrets(args: argparse.Namespace, *, stdout: TextIO) -> int:
     root = resolve_evi_home(args.home)
     if action == "cleanup-orphans":
         cfg = KernelConfig.load(root)
-        removed = cleanup_orphan_managed_keys(cfg.home, (cfg.root.api_key_ref, cfg.telegram.bot_token_ref))
+        pending_refs: tuple[str, ...] = ()
+        db_p = cfg.home / "runtime" / "kernel.sqlite"
+        if db_p.is_file():
+            with KernelDB(db_p, initialize=False) as db:
+                pending_refs = db.pending_switch_key_refs()
+        removed = cleanup_orphan_managed_keys(
+            cfg.home, (cfg.root.api_key_ref, cfg.telegram.bot_token_ref, *pending_refs)
+        )
         stdout.write(json.dumps({"removed": [p.name for p in removed]}, ensure_ascii=False, indent=2) + "\n")
         return 0
     vp = vault_path(root)
@@ -1432,13 +1474,22 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
         if cfg.root.provider == "chatgpt":
             models = [cfg.root.model]
         else:
-            api_key = resolve_secret_ref(cfg.root.api_key_ref)
-            rows = setup_flow.list_models(
-                cfg.root.provider,
-                cfg.root.base_url,
-                api_key,
-                transport=http.stdlib_http_transport,
-            )
+            api_key = resolve_secret_ref(cfg.root.api_key_ref, home=cfg.home)
+            if cfg.root.allow_insecure_http:
+                rows = setup_flow.list_models(
+                    cfg.root.provider,
+                    cfg.root.base_url,
+                    api_key,
+                    transport=http.stdlib_http_transport,
+                    allow_insecure_http=True,
+                )
+            else:
+                rows = setup_flow.list_models(
+                    cfg.root.provider,
+                    cfg.root.base_url,
+                    api_key,
+                    transport=http.stdlib_http_transport,
+                )
             models = [row["id"] for row in rows]
         stdout.write(
             json.dumps(
@@ -1459,7 +1510,7 @@ def _cmd_model(args: argparse.Namespace, *, stdout: TextIO) -> int:
         if not target_model or len(target_model) > 255 or not target_model.isprintable():
             raise ValueError("Invalid target model name")
         if cfg.root.provider == "chatgpt" and not args.provider:
-            raise ValueError("Use `evi chatgpt model --model SLUG` for ChatGPT plan accounts")
+            raise ValueError("Use `evi chatgpt login --model SLUG` for ChatGPT plan accounts")
         lock = HomeRuntimeLock.acquire(cfg.home, owner="cli:model")
         try:
             cfg_path = cfg.home / "kernel.toml"

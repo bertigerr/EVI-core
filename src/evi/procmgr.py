@@ -19,12 +19,19 @@ from pathlib import Path
 from typing import Any
 
 from evi import artifacts, meter
-from evi.config import HarnessConfig, KernelConfig, ProfileConfig, WorkbenchManifest, atomic_write_text
-from evi.ctl import WorkerSocketBroker
+from evi.config import (
+    HarnessConfig,
+    KernelConfig,
+    ProfileConfig,
+    WorkbenchManifest,
+    atomic_write_text,
+    load_skill_manifest,
+)
+from evi.ctl import WorkerSocketBroker, resolve_skill_dir
 from evi.db import KernelDB, utc_now_iso
 from evi.egress import EgressAllowlistProxy
 from evi.guard import capture, guarded, stop_group, suspend
-from evi.memory import worker_search
+from evi.memory import egress_blocked, worker_search
 from evi.model import ChatMessage, LLMRequest, LLMResponse
 from evi.sandbox import (
     SandboxViolationError,
@@ -229,6 +236,10 @@ class ProcessManager:
                 db.transition(run.pid, run.escalated_state, detail)
 
         def skill(name: str, args: str, execute: Callable[[], tuple[int, str]]) -> tuple[int, str]:
+            signal_codes: frozenset[int] = frozenset()
+            with contextlib.suppress(SandboxViolationError, FileNotFoundError, ValueError):
+                sk_dir, _ = resolve_skill_dir(run.wb, name)
+                signal_codes = load_skill_manifest(sk_dir, name).signal_exit_codes
             with self._open_db() as db:
                 op = db.intent(run.attempt, "skill", args, name, run.wb.id)
                 meter.reserve(db, op, meter.policy(self.config.home), name, bounded=False)
@@ -238,13 +249,18 @@ class ProcessManager:
                 except BaseException:
                     meter.uncertain(db, op)
                     raise
-                if code:
+                if code and code not in signal_codes:
                     meter.uncertain(db, op)
                 else:
                     meter.settle(db, op, units=1, unit="calls")
                     db.outcome(op, "responded", response)
                 meter.sync_worker(db, run.pid)
                 return code, response
+
+        def _is_recall_blocked() -> bool:
+            with self._open_db() as db:
+                cur_epoch = int(db.get_meta("current_epoch_id") or "1")
+                return egress_blocked(self.config.home, db, cur_epoch)
 
         broker = WorkerSocketBroker(invoke=skill,
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
@@ -253,6 +269,9 @@ class ProcessManager:
             scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
             broker_sandbox=self.config.security.broker_sandbox,
             skill_creds=dict(self.config.security.skill_creds),
+            skill_policies=dict(self.config.security.skill_policies),
+            recall_blocked=_is_recall_blocked,
+            evi_home=self.config.home,
         )
         run.broker = broker
         try:
@@ -384,7 +403,13 @@ class ProcessManager:
         with contextlib.ExitStack() as stack:
             active_scrub = t_scrub
             if run.wb.sandbox == "local" and run.wb.egress_allowlist:
-                proxy = stack.enter_context(EgressAllowlistProxy(run.wb.egress_allowlist))
+                proxy = stack.enter_context(
+                    EgressAllowlistProxy(
+                        run.wb.egress_allowlist,
+                        audit_log_path=self.config.home / "logs" / "egress_audit.jsonl",
+                        audit_context=f"worker:{run.pid}",
+                    )
+                )
                 env["HTTPS_PROXY"] = proxy.proxy_url
                 env["HTTP_PROXY"] = proxy.proxy_url
                 env["https_proxy"] = proxy.proxy_url
@@ -552,18 +577,25 @@ class ProcessManager:
                     raise ValueError("No resume command configured")
                 token = secrets.token_hex(24)
                 atomic_write_text(inbox_p, f"{prev}[{utc_now_iso()}] RESUME: {clean_payload}\n")
+                composed_prompt = self._compose_prompt(task_dir, f"Pilot/ROOT answer: {clean_payload}")
+                declared_outputs = artifacts.declarations(self.config.home, wb.id)
+                worker_run = _WorkerRun(
+                    pid, wb, profile, harness_cfg, token, task_dir, Path(str(row["sandbox_path"])),
+                    composed_prompt,
+                    str(row["harness_sid"] or ""), str(row["verifier_cmd"] or ""), int(row["max_tokens"]),
+                    dl_dt.timestamp(), resuming=True, outputs=declared_outputs,
+                )
                 db.conn.execute(
                     "UPDATE proc_table SET state='RUNNING',auth_token=?,blocked_reason=NULL, deadline_at = ?, "
                     "heartbeat_at = ? WHERE pid = ?",
                     (token, dl_dt.isoformat(timespec="seconds"), utc_now_iso(), pid),
                 )
                 db.conn.commit()
-                self._launch_run(_WorkerRun(
-                    pid, wb, profile, harness_cfg, token, task_dir, Path(str(row["sandbox_path"])),
-                    self._compose_prompt(task_dir, f"Pilot/ROOT answer: {clean_payload}"),
-                    str(row["harness_sid"] or ""), str(row["verifier_cmd"] or ""), int(row["max_tokens"]),
-                    dl_dt.timestamp(), resuming=True, outputs=artifacts.declarations(self.config.home, wb.id),
-                ))
+                try:
+                    self._launch_run(worker_run)
+                except Exception as exc:
+                    db.transition(pid, "FAILED", f"Resume launch failed: {type(exc).__name__}")
+                    raise
                 return f"Resumed {pid}."
         raise ValueError(f"Unsupported proc_ctl action: {action!r}")
 

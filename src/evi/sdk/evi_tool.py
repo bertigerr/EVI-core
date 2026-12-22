@@ -99,6 +99,11 @@ def resolve_input(raw_path: str) -> Path:
         raise FileNotFoundError(f"Input file not found in workbench or EVI_INBOX: {cleaned!r}")
 
     direct = raw_p.expanduser().resolve()
+    work_root = work_dir()
+    in_work = direct.is_relative_to(work_root)
+    in_inbox = inbox is not None and direct.is_relative_to(inbox)
+    if not (in_work or in_inbox):
+        raise ValueError(f"Absolute path outside /work and EVI_INBOX is not allowed: {cleaned!r}")
     if direct.is_symlink() or not direct.is_file():
         raise FileNotFoundError(f"Input file not found: {cleaned!r}")
     return direct

@@ -124,7 +124,11 @@ class TelegramPoller:
         self._transport = transport
 
     def _call_api(self, method: str, payload: Mapping[str, Any], *, http_timeout: float) -> Any:
-        cred = self._explicit_cred if self._explicit_cred is not None else resolve_secret_ref(self.config.bot_token_ref)
+        cred = (
+            self._explicit_cred
+            if self._explicit_cred is not None
+            else resolve_secret_ref(self.config.bot_token_ref, home=self.config.home)
+        )
         url = f"{self._api_base}/bot{cred}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:

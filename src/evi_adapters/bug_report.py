@@ -105,11 +105,18 @@ def save_report(home: str | None, description: str, stdout: TextIO, *, logs: boo
     directory = root / "reports"
     info = diagnose(home)
     # Never serialize the full preflight: it includes paths, account and workbench IDs.
-    try:
-        scrubber = node_scrubber(KernelConfig.load(root))
-    except (OSError, ValueError):
+    scrubber_incomplete = False
+    if (root / "kernel.toml").is_file():
+        try:
+            scrubber = node_scrubber(KernelConfig.load(root))
+        except (OSError, ValueError):
+            scrubber = SecretScrubber.from_environment_and_mounts({})
+            scrubber_incomplete = True
+    else:
         scrubber = SecretScrubber.from_environment_and_mounts({})
     description = scrubber.scrub(description.strip())
+    if scrubber_incomplete:
+        local = True
     draft = f"""## What happened
 {description or '[Describe the problem]'}
 

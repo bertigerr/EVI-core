@@ -71,6 +71,7 @@ class TelegramConfig:
     enabled: bool = False
     bot_token_ref: str = DEFAULT_TG_ENV_REF
     allowed_user_id: int = 0
+    home: Path | None = None
 
 @dataclass(frozen=True, slots=True)
 class RootConfig:
@@ -88,6 +89,7 @@ class RootConfig:
     rotate_soft_tokens: int = 120_000
     auto_reflect_every_epochs: int = 3
     allow_insecure_http: bool = False
+    home: Path | None = None
 
 @dataclass(frozen=True, slots=True)
 class SupervisorConfig:
@@ -361,12 +363,12 @@ class KernelConfig:
                             bool(node_tb.get("git_autocommit_identity", True))),
             telegram=TelegramConfig(
                 bool(tg_tb.get("enabled", False)), str(tg_tb.get("bot_token_ref", DEFAULT_TG_ENV_REF)),
-                int(tg_tb.get("allowed_user_id", 0))),
+                int(tg_tb.get("allowed_user_id", 0)), home),
             root=RootConfig(
                 provider, base_url, str(root_tb.get("model", "claude-sonnet-4-5")),
                 "" if session else str(root_tb.get("api_key_ref", "env://EVI_ROOT_API_KEY")), ctx_win,
                 max_output, int(root_tb.get("cache_ttl_minutes", 60)),
-                soft_pct, hard_pct, ui_tail, session, soft_tokens, auto_reflect_every, allow_insecure_http,
+                soft_pct, hard_pct, ui_tail, session, soft_tokens, auto_reflect_every, allow_insecure_http, home,
             ),
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),

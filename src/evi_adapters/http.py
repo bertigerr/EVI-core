@@ -187,6 +187,7 @@ class _SSEBlockAccumulator:
     def __init__(self, on_data: Callable[[bytes], None]) -> None:
         self._on_data = on_data
         self._lines: list[bytes] = []
+        self.saw_done: bool = False
 
     def feed(self, raw_line: bytes) -> None:
         line = raw_line.rstrip(b"\r\n")
@@ -201,7 +202,10 @@ class _SSEBlockAccumulator:
             return
         payload = b"\n".join(self._lines)
         self._lines.clear()
-        if payload and payload != b"[DONE]":
+        if payload == b"[DONE]":
+            self.saw_done = True
+            return
+        if payload:
             self._on_data(payload)
 
 
@@ -253,7 +257,7 @@ class HttpLLMClient:
     def check_configured(self) -> None:
         if self.config.chatgpt_session:
             check_session(self.config.chatgpt_session)
-        elif not resolve_secret_ref(self.config.api_key_ref, required=False):
+        elif not resolve_secret_ref(self.config.api_key_ref, required=False, home=self.config.home):
             raise ValueError("Set the ROOT API key or run evi chatgpt login before starting chat")
 
     def with_timeout(self, seconds: float) -> HttpLLMClient:
@@ -284,7 +288,11 @@ class HttpLLMClient:
             validate_endpoint_url(self.config.base_url, allow_insecure_http=self.config.allow_insecure_http)
         if self.config.provider == "chatgpt":
             return _complete_plan(self.config, request, self._transport, self._timeout_sec)
-        key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
+        key = (
+            self._key
+            if self._key is not None
+            else resolve_secret_ref(self.config.api_key_ref, home=self.config.home)
+        )
         if self.config.provider == "anthropic":
             return self._parse_anthropic(self._post_json(*self._build_anthropic(request, key)))
         if self.config.provider == "openai_compat":
@@ -317,7 +325,11 @@ class HttpLLMClient:
                 on_thinking=on_thinking,
                 cancel=cancel,
             )
-        key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
+        key = (
+            self._key
+            if self._key is not None
+            else resolve_secret_ref(self.config.api_key_ref, home=self.config.home)
+        )
         if self.config.provider == "anthropic":
             url, headers, payload = self._build_anthropic(request, key)
             headers["accept"] = "text/event-stream"
@@ -467,6 +479,8 @@ class HttpLLMClient:
                 if delta.get("stop_reason"):
                     stop_reason = str(delta["stop_reason"])
                 _merge_usage(usage_raw, _as_map(ev.get("usage")))
+            elif kind == "message_stop":
+                stop_reason = stop_reason or "message_stop"
 
         acc = _SSEBlockAccumulator(on_event)
         status, ctype, raw = self._run_stream(url, headers, payload, on_line=acc.feed, cancel=cancel)
@@ -482,6 +496,8 @@ class HttpLLMClient:
         acc.flush()
         if stream_error:
             raise LLMError(f"LLM stream error from anthropic: {stream_error[0]}")
+        if not stop_reason:
+            raise LLMError("Incomplete SSE stream from anthropic: missing terminal stop event")
         calls = [
             ToolCall(blk["id"], blk["name"], _safe_json_obj("".join(blk["parts"])))
             for _, blk in sorted(blocks.items())
@@ -563,6 +579,8 @@ class HttpLLMClient:
                 on_text(res.text)
             return res
         acc.flush()
+        if not acc.saw_done and not finish_reason:
+            raise LLMError("Incomplete SSE stream from openai_compat: missing [DONE] or finish_reason")
         calls = [
             ToolCall(slot["id"], slot["name"], _safe_json_obj("".join(slot["args"])))
             for _, slot in sorted(tool_acc.items())
@@ -648,6 +666,8 @@ class HttpLLMClient:
                 on_text(res.text)
             return res
         acc.flush()
+        if not finish_reason and not meta and not calls:
+            raise LLMError("Incomplete SSE stream from gemini: missing terminal metadata or finishReason")
         usage = UsageStats.compute(
             reported=bool(meta),
             input_tokens=int(meta.get("promptTokenCount", 0) or 0),
@@ -1366,9 +1386,12 @@ def _safe_json_obj(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, str) or not raw.strip():
         return {}
     try:
-        return dict(_as_map(json.loads(raw)))
-    except json.JSONDecodeError:
-        return {}
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LLMError("Malformed tool-call JSON arguments from LLM") from exc
+    if not isinstance(parsed, Mapping):
+        raise LLMError("Expected JSON object for tool-call arguments from LLM")
+    return dict(parsed)
 
 def _as_map(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}

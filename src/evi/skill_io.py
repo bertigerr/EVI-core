@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import mimetypes
 import os
@@ -364,17 +365,30 @@ def collect_outbox(
     ensure_schema(db)
     created_at = utc_now_iso()
     saved: list[SkillFileRecord] = []
+    written_dirs: list[Path] = []
+    rows_to_insert: list[tuple[str, str, str, int, str, str, str, str]] = []
     src = scrubber.scrub(source)[:120]
-    for safe_name, data, digest_hex, mime in staged:
-        art_id = f"art_{secrets.token_hex(12)}"
-        dest = ensure_within_directory(root / art_id / safe_name, root)
-        rel_path = dest.relative_to(home.resolve()).as_posix()
-        _atomic_write_bytes(dest, data, mode=0o600)
+    try:
+        for safe_name, data, digest_hex, mime in staged:
+            art_id = f"art_{secrets.token_hex(12)}"
+            art_dir = ensure_within_directory(root / art_id, root)
+            dest = ensure_within_directory(art_dir / safe_name, root)
+            rel_path = dest.relative_to(home.resolve()).as_posix()
+            _atomic_write_bytes(dest, data, mode=0o600)
+            written_dirs.append(art_dir)
+            rows_to_insert.append((art_id, safe_name, rel_path, len(data), digest_hex, mime, src, created_at))
+            saved.append(SkillFileRecord(art_id, "artifact", safe_name, len(data), digest_hex, mime, src, created_at))
         with db.conn:
-            db.conn.execute(
+            db.conn.executemany(
                 "INSERT INTO skill_files(id, kind, name, rel_path, size, sha256, mime, source, created_at) "
                 "VALUES (?, 'artifact', ?, ?, ?, ?, ?, ?, ?)",
-                (art_id, safe_name, rel_path, len(data), digest_hex, mime, src, created_at),
+                rows_to_insert,
             )
-        saved.append(SkillFileRecord(art_id, "artifact", safe_name, len(data), digest_hex, mime, src, created_at))
+    except Exception:
+        for art_dir in written_dirs:
+            with contextlib.suppress(OSError):
+                for child in art_dir.iterdir():
+                    child.unlink(missing_ok=True)
+                art_dir.rmdir()
+        raise
     return saved

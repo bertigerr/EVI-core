@@ -372,7 +372,9 @@ def _run_smoke_cases_offline(
     return results, errors
 
 
-def check_workbench(workbench_dir: Path | str, *, run_bwrap: bool = True) -> dict[str, Any]:
+def check_workbench(
+    workbench_dir: Path | str, *, run_bwrap: bool = True, strict_smoke: bool = False
+) -> dict[str, Any]:
     """Validate a workbench manifest, all skills, AST policies, and optional bwrap smoke cases."""
     errors: list[str] = []
     warnings: list[str] = []
@@ -459,9 +461,14 @@ def check_workbench(workbench_dir: Path | str, *, run_bwrap: bool = True) -> dic
             if smoke_path.is_file() and not smoke_path.is_symlink() and not is_broker and entrypoint is not None:
                 if not run_bwrap:
                     smoke_status = "skipped"
+                    if strict_smoke:
+                        sk_errors.append("smoke.json skipped (--no-bwrap forbidden in --strict mode)")
                 elif not bwrap_ok:
                     smoke_status = "skipped"
-                    sk_warnings.append(f"bwrap unavailable ({bwrap_reason}); smoke.json skipped")
+                    if strict_smoke:
+                        sk_errors.append(f"bwrap unavailable ({bwrap_reason}); smoke.json required in --strict mode")
+                    else:
+                        sk_warnings.append(f"bwrap unavailable ({bwrap_reason}); smoke.json skipped")
                 elif not sk_errors:
                     max_out = skill_mf.io.max_output_files if skill_mf is not None else 8
                     smoke_results, sm_errs = _run_smoke_cases_offline(

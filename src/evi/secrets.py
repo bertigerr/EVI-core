@@ -274,7 +274,6 @@ def unlock_vault_file(home: Path, passphrase: str) -> dict[str, str]:
     blob = read_private_file_bytes(path, max_bytes=262_144)
     data = decrypt_vault_data(blob, passphrase)
     load_ram_vault(data, home=home)
-    load_ram_vault(data, home=None)
     return data
 
 
@@ -297,7 +296,6 @@ def save_vault_file(home: Path, entries: Mapping[str, str], passphrase: str) -> 
         tmp.unlink(missing_ok=True)
         raise
     load_ram_vault(entries, home=home)
-    load_ram_vault(entries, home=None)
     return path
 
 
@@ -317,7 +315,12 @@ def _resolve_vault(key_name: str, *, home: Path | None) -> str:
     if not _VAULT_KEY_RE.fullmatch(clean):
         raise ValueError(f"Invalid vault:// key name: {key_name!r}")
     with _VAULT_LOCK:
-        mapping = _UNLOCKED_VAULTS.get(_vault_scope_key(home)) or _UNLOCKED_VAULTS.get("__default__")
+        if home is not None:
+            mapping = _UNLOCKED_VAULTS.get(_vault_scope_key(home))
+        else:
+            mapping = _UNLOCKED_VAULTS.get("__default__")
+            if mapping is None and len(_UNLOCKED_VAULTS) == 1:
+                mapping = next(iter(_UNLOCKED_VAULTS.values()))
         if mapping is None:
             raise ValueError(
                 "Encrypted vault is locked; unlock at startup with 'evi up --unlock' or 'evi chat --unlock'"

@@ -56,11 +56,23 @@ def _search_allowed(rt: KernelRuntime, key: str) -> bool:
     if key not in rt.config.mounts:
         return False
     manifest = WorkbenchManifest.load_optional(key, rt.config.mounts[key])
-    return (
-        manifest.id == key
-        and "web-search" in manifest.toolbox_allow
-        and (not manifest.egress_allowlist or web_search.HOST in manifest.egress_allowlist)
-    )
+    if manifest.id != key or "web-search" not in manifest.toolbox_allow:
+        return False
+    if not manifest.egress_allowlist:
+        return True
+    import os
+    from urllib.parse import urlsplit
+
+    from evi.egress import host_allowed
+
+    searx = os.environ.get(web_search.SEARXNG_ENV, "").strip()
+    if searx:
+        parsed = urlsplit(searx)
+        if not parsed.hostname:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return host_allowed(parsed.hostname, port, manifest.egress_allowlist)
+    return host_allowed(web_search.HOST, 443, manifest.egress_allowlist)
 
 
 def _web_search_spec(rt: KernelRuntime) -> ToolSpec | None:
