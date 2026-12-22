@@ -39,6 +39,8 @@ SUPPORTED_BASH_MODES = frozenset({"disabled", "bwrap", "host_unsandboxed"})
 SUPPORTED_SKILL_POLICIES = frozenset({"allow", "require_approval", "deny"})
 SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
 SUPPORTED_DECISION_MODES = frozenset({"off", "b0", "systemone"})
+SUPPORTED_UI_TERMINAL_MODES = frozenset({"off", "workbench_bwrap", "host"})
+SUPPORTED_UI_BROWSER_MODES = frozenset({"off", "local_chromium", "external_cdp"})
 SUPPORTED_RECIPIENT_TIERS = frozenset({"auto", "local", "trusted_zdr", "public_cloud"})
 SUPPORTED_BG_ASK_POLICIES = frozenset({"block", "local_only"})
 SUPPORTED_WB_ROLES = frozenset({"project", "toolbox"})
@@ -140,6 +142,16 @@ class DecisionConfig:
     max_chunks: int = 6
     on_ask_background: str = "block"
     allow_b0_pii_redact: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class UIConfig:
+    """Optional Active Space surface controls ([ui] in kernel.toml)."""
+
+    terminal_mode: str = "workbench_bwrap"
+    browser_mode: str = "local_chromium"
+    browser_binary: str = ""
+    browser_cdp_url: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +264,7 @@ class KernelConfig:
     mounts: dict[str, Path]
     security: SecurityConfig = SecurityConfig()
     decision: DecisionConfig = DecisionConfig()
+    ui: UIConfig = UIConfig()
 
     def effective_recipient_tier(self) -> str:
         """Resolve recipient trust tier, treating loopback ROOT endpoints as local."""
@@ -396,6 +409,7 @@ class KernelConfig:
                 skill_policies,
             ),
             decision=_parse_decision_config(raw.get("decision")),
+            ui=_parse_ui_config(raw.get("ui")),
         )
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +470,34 @@ def validate_loopback_endpoint(raw: str) -> str:
             f"decision.endpoint must be a loopback http(s) URL (127.0.0.1/localhost/::1), got {raw!r}"
         )
     return cleaned
+
+
+def _parse_ui_config(raw: Any) -> UIConfig:
+    if raw is None:
+        return UIConfig()
+    if not isinstance(raw, Mapping):
+        raise ValueError("ui section must be a TOML table")
+    terminal_mode = str(raw.get("terminal_mode", "workbench_bwrap") or "workbench_bwrap").strip().lower()
+    if terminal_mode not in SUPPORTED_UI_TERMINAL_MODES:
+        raise ValueError(
+            f"Unsupported ui.terminal_mode={terminal_mode!r}; expected {sorted(SUPPORTED_UI_TERMINAL_MODES)}"
+        )
+    browser_mode = str(raw.get("browser_mode", "local_chromium") or "local_chromium").strip().lower()
+    if browser_mode not in SUPPORTED_UI_BROWSER_MODES:
+        raise ValueError(
+            f"Unsupported ui.browser_mode={browser_mode!r}; expected {sorted(SUPPORTED_UI_BROWSER_MODES)}"
+        )
+    browser_binary = str(raw.get("browser_binary", "") or "").strip()
+    if browser_binary and ("\x00" in browser_binary or "\n" in browser_binary or "\r" in browser_binary):
+        raise ValueError("Invalid ui.browser_binary path")
+    raw_cdp = str(raw.get("browser_cdp_url", "") or "").strip()
+    browser_cdp_url = validate_loopback_endpoint(raw_cdp) if raw_cdp else ""
+    return UIConfig(
+        terminal_mode=terminal_mode,
+        browser_mode=browser_mode,
+        browser_binary=browser_binary,
+        browser_cdp_url=browser_cdp_url,
+    )
 
 
 def _parse_decision_config(raw: Any) -> DecisionConfig:

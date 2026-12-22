@@ -217,7 +217,7 @@ def sensitive_path(path: Path) -> bool:
         ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa",
         "SOUL.md", "mission.token", "continuity.toml", "triggers.toml",
         "continuity.json", "continuity.id", "aos-target", "evi-target",
-        "workstation.toml", "vault.enc", "ui.token",
+        "workstation.toml", "vault.enc", "ui.token", "browser-profile",
     }
     secret_exts = (".cms", ".key", ".pem", ".p12", ".pfx", ".p8", ".jks", ".kdbx", ".agekey", ".cred")
     return any(p in private or p.startswith(".env") or p.lower().endswith(secret_exts) for p in path.parts)

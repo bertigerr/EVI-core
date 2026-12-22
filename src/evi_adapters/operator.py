@@ -629,10 +629,18 @@ def operator_command(args: argparse.Namespace) -> int:
             raw_port = getattr(args, "ui_port", None)
             port = cfg_for_port.node.listen_port() if raw_port is None else int(raw_port)
             origins = tuple(getattr(args, "ui_origin", ()))
+            enable_terminal = bool(getattr(args, "enable_terminal", False))
+            browser_cdp = str(getattr(args, "browser_cdp", "") or "").strip()
 
             @contextmanager
             def _ui_console(rt: KernelRuntime) -> Iterator[Callable[[], None]]:
-                with serve_ui(rt, port=port, allowed_origins=origins) as (bound_port, token_path, tick):
+                with serve_ui(
+                    rt,
+                    port=port,
+                    allowed_origins=origins,
+                    enable_terminal=enable_terminal,
+                    browser_cdp_url=browser_cdp,
+                ) as (bound_port, token_path, tick):
                     print(f"UI API http://127.0.0.1:{bound_port}/api/v1 (token: {token_path})", flush=True)
                     yield tick
 
