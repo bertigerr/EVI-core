@@ -30,6 +30,8 @@ DEFAULT_WORKSTATION_DIR = ROOT.parent / "EVI-workstation"
 _UI_INCLUDE_EXTENSIONS = frozenset({
     ".html",
     ".js",
+    ".mjs",
+    ".json",
     ".css",
     ".py",
     ".svg",
@@ -38,7 +40,9 @@ _UI_INCLUDE_EXTENSIONS = frozenset({
     ".md",
 })
 _UI_INCLUDE_NAMES = frozenset({"LICENSE", "README.md", "serve.py", "manifest.webmanifest"})
-_UI_EXCLUDE_DIRS = frozenset({".git", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules", ".venv"})
+_UI_EXCLUDE_DIRS = frozenset({
+    ".git", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules", ".venv", "scripts",
+})
 _WS_TOP_FILES = frozenset({"workbench.toml", "workstation.example.toml", "README.md", "LICENSE"})
 _WS_INCLUDE_ROOTS = frozenset({"skills", "src", "docs"})
 _WS_INCLUDE_EXTENSIONS = frozenset({".py", ".toml", ".md", ".json"})
