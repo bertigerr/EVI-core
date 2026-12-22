@@ -56,6 +56,12 @@ def _set_pty_winsize(fd: int, cols: int, rows: int) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
 
 
+def _attach_controlling_tty() -> None:
+    """Attach stdin (PTY slave) as controlling terminal after start_new_session setsid()."""
+    with contextlib.suppress(OSError):
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
 @dataclass
 class TerminalSession:
     session_id: str
@@ -239,7 +245,7 @@ class TerminalManager:
             env = build_sanitized_env(scratch_home)
             env["TERM"] = "xterm-256color"
             env["PS1"] = f"evi[{wb_id or 'sandbox'}]:\\w\\$ "
-            argv = worker_command([shell_bin, "--noprofile", "--norc", "-i"], work_dir, env, socket=None)
+            argv = worker_command([shell_bin, "--noprofile", "--norc", "+m", "-i"], work_dir, env, socket=None)
             spawn_cwd = work_dir
         else:
             # Opt-in host shell: sanitize EVI secrets from env, preserve normal shell usability.
@@ -267,6 +273,7 @@ class TerminalManager:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 start_new_session=True,
+                preexec_fn=_attach_controlling_tty,
                 close_fds=True,
             )
         except BaseException:
