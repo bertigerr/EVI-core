@@ -114,6 +114,33 @@ def test_document_permission_and_model_drift_fail_closed(ready: Path, tmp_path: 
         assert not memory.seen(ready, rt.mmu.epoch_id).exists()
 
 
+def test_unreadable_workbench_document_does_not_break_startup_or_rotation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    wb = tmp_path / "project"
+    wb.mkdir()
+    (wb / "workbench.toml").write_text('[workbench]\nid="project"\n')
+    (wb / "AGENTS.md").write_bytes(b"x" * 16001)
+    state = wb / "state.md"
+    state.write_text("telescope navigation")
+    mount_workbench(home, wb)
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+        args = {"query": "telescope", "workbench": "project"}
+        assert "project/AGENTS.md" in caplog.text
+        assert "telescope" in memory.search(rt.db, rt.config, args)
+        state.write_bytes(b"\xff")
+        assert memory.search(rt.db, rt.config, args) == "[]"
+        rt.mmu.append_user_turn("archive beacon")
+        assert rt.mmu.rotate_epoch("").new_epoch_id == 2
+        assert "project/state.md" in caplog.text
+        assert "archive beacon" in memory.search(rt.db, rt.config, {"query": "beacon"})
+        assert not rt.db.conn.execute("SELECT 1 FROM memory_chunks WHERE source_path='state.md'").fetchone()
+        state.write_text("telescope restored")
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        assert "telescope restored" in memory.search(rt.db, rt.config, args)
+
+
 @pytest.mark.parametrize("size", [512, 513])
 def test_old_scoped_facts_across_candidate_boundary(ready: Path, size: int) -> None:
     with KernelRuntime.open(ready) as rt:

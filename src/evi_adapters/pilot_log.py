@@ -556,6 +556,22 @@ def search_entries(
         return found
 
 
+def _replace_entry(path: Path, current: PilotLogEntry, updated: PilotLogEntry | None) -> None:
+    """Edit only an unambiguous record. Unindexed Markdown also belongs to the operator."""
+    text = path.read_text(encoding="utf-8")
+    original = _format_entry_md(current).removesuffix("\n")
+    matches = list(re.finditer(r"^" + re.escape(original) + r"$", text, re.MULTILINE))
+    if len(matches) != 1 or sum(e.id == current.id for e in _parse_day_file(current.day, text)) != 1:
+        raise ValueError(f"Cannot safely locate {current.id}; check the Markdown in {path.name}")
+    match = matches[0]
+    replacement = _format_entry_md(updated).removesuffix("\n") if updated is not None else ""
+    result = text[:match.start()] + replacement + text[match.end():]
+    if updated is None and result.strip() == f"# PILOT LOG · {current.day}":
+        path.unlink()
+    else:
+        atomic_write_text(path, result)
+
+
 def update_entry(
     home: Path,
     entry_id: str,
@@ -594,10 +610,7 @@ def update_entry(
             ),
             task_id=task_id.strip()[:64] if task_id is not None else current.task_id,
         )
-        path = _day_file(home, current.day)
-        entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
-        replaced = [updated if e.id == entry_id else e for e in entries]
-        atomic_write_text(path, _render_day_file(current.day, replaced))
+        _replace_entry(_day_file(home, current.day), current, updated)
         _ensure_index_fresh(home, conn)
         return updated
 
@@ -608,13 +621,7 @@ def delete_entry(home: Path, entry_id: str) -> bool:
         current = _get_entry(home, conn, entry_id)
         if current is None:
             return False
-        path = _day_file(home, current.day)
-        entries = _parse_day_file(current.day, path.read_text(encoding="utf-8"))
-        remaining = [e for e in entries if e.id != entry_id]
-        if remaining:
-            atomic_write_text(path, _render_day_file(current.day, remaining))
-        else:
-            path.unlink(missing_ok=True)
+        _replace_entry(_day_file(home, current.day), current, None)
         _ensure_index_fresh(home, conn)
         return True
 

@@ -15,7 +15,7 @@ from test_release import USAGE
 
 from evi.config import KernelConfig, add_broker_skill, init_evi_home, mount_workbench, render_index_md
 from evi.ctl import run_sandboxed_skill
-from evi.daemon import KernelRuntime
+from evi.daemon import KernelRuntime, _extract_workstation_card
 from evi.db import KernelDB
 from evi.model import LLMResponse, ToolCall
 from evi.sandbox import REDACTED, SandboxViolationError, SecretScrubber
@@ -134,6 +134,24 @@ def test_root_skill_run_brokered_creds_scrubbing_wal_and_failure_diagnostics(
         assert [(r["kind"], r["status"]) for r in ops] == [("skill_run", "confirmed"), ("skill_run", "unknown")]
     finally:
         rt.close()
+
+
+def test_compact_workstation_output_is_wrapped_and_card_count_matches_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    _install_skill(wb, "lookup", desc="Return a compact card.", code="print('unused')\n")
+    add_broker_skill(home, "proj/lookup")
+    data = {"schema": "evi.workstation.v1", "count": 21, "items": [{"id": i} for i in range(21)]}
+    compact = json.dumps(data, separators=(",", ":"))
+    monkeypatch.setattr("evi.daemon.run_brokered_skill", lambda **kwargs: (0, compact))
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+        output, failed = rt._syscall_skill_run({"workbench": "proj", "skill": "lookup"})
+    assert not failed
+    assert output.startswith("<untrusted_external_data ") and output.endswith("</untrusted_external_data>")
+    assert compact in output
+    card = _extract_workstation_card(output)
+    assert card and card["truncated"] and card["count"] == len(card["items"]) == 20
 
 
 def test_root_skill_run_sandboxed_bwrap_contract_and_fail_closed(

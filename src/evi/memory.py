@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -140,8 +141,17 @@ def documents(cfg: KernelConfig, scrubber: SecretScrubber, *, only: str | None =
             path = root / rel
             if not path.exists() or path.is_symlink() or path.is_relative_to(root / wb.secrets_dir):
                 continue
-            stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
-            text = safe_read_file(root, rel, excluded_dirs=[root / wb.secrets_dir], scrubber=scrubber, whole=True)
+            try:
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+                text = safe_read_file(root, rel, excluded_dirs=[root / wb.secrets_dir], scrubber=scrubber, whole=True)
+            except (OSError, ValueError) as exc:
+                # Optional documents must not prevent startup or invalidate a completed rotation.
+                # Exclude the whole source, including any previously indexed chunks.
+                logging.getLogger(__name__).warning(
+                    "Skipping memory source %s/%s (%s); check permissions and UTF-8 size (max 16000 bytes)",
+                    name, rel, type(exc).__name__,
+                )
+                continue
             yield from chunks(binding, rel, text, stamp)
 
 

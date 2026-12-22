@@ -114,6 +114,28 @@ def test_markdown_survives_other_edits_and_reindex(tmp_path: Path, body: str, ta
     assert body in (pilot_log.log_dir(tmp_path) / f"{saved.day}.md").read_text()
 
 
+def test_edit_and_delete_leave_unindexed_markdown_intact(tmp_path: Path) -> None:
+    entry = pilot_log.append_entry(tmp_path, kind="note", title="First", body="Original")
+    path = pilot_log.log_dir(tmp_path) / f"{entry.day}.md"
+    extra = "\nManual note outside the entry\n\n## Incomplete record\nKeep this too.\n"
+    path.write_text(path.read_text() + extra)
+    pilot_log.update_entry(tmp_path, entry.id, title="Updated")
+    assert path.read_text().endswith(extra)
+    assert pilot_log.delete_entry(tmp_path, entry.id)
+    assert path.read_text().endswith(extra)
+    assert entry.id not in path.read_text()
+
+
+def test_ambiguous_day_file_is_not_rewritten(tmp_path: Path) -> None:
+    entry = pilot_log.append_entry(tmp_path, kind="note", title="First", body="Original")
+    path = pilot_log.log_dir(tmp_path) / f"{entry.day}.md"
+    text = path.read_text() + pilot_log._format_entry_md(entry)
+    path.write_text(text)
+    with pytest.raises(ValueError, match="Cannot safely locate"):
+        pilot_log.delete_entry(tmp_path, entry.id)
+    assert path.read_text() == text
+
+
 def test_search_reaches_all_ranked_and_substring_pages(tmp_path: Path) -> None:
     # Seed one day without doing a full index rebuild for every row.
     start = datetime(2026, 12, 17, tzinfo=UTC)
