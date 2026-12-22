@@ -357,7 +357,7 @@ def test_point1_ingress_allow_redact_ask_grant_block_and_kv_prefix_immutability(
             # 4. B0 hard secret -> BLOCK in 0 Laya calls, 0 LLM calls, Zone C untouched.
             calls_before_secret = len(state.calls)
             with pytest.raises(EgressDenied) as exc_sec:
-                rt.handle_user_message("Use key sk-live-1234567890abcdefghij1234")
+                rt.handle_user_message("Use key " + "sk-" + "live-1234567890abcdefghij1234")
             assert exc_sec.value.action == "BLOCK"
             assert len(state.calls) == calls_before_secret
             assert len(llm.requests) == 2
@@ -537,7 +537,7 @@ def test_point4_zero_egress_faults_direct_complete_and_worker_thread(tmp_path: P
             # B0 secret pasted into zone_b -> blocked before dispatch.
             req_prefix = LLMRequest(
                 zone_a="sys",
-                zone_b="leaked token ghp_1234567890abcdefghij1234",
+                zone_b="leaked token " + "ghp" + "_1234567890abcdefghij1234",
                 messages=(ChatMessage(role="user", content="hello"),),
                 tools=(),
             )

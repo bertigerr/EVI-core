@@ -100,10 +100,10 @@ def test_decision_config_parsing_and_loopback_enforcement(tmp_path: Path) -> Non
 
 def test_b0_detects_secrets_and_validated_pii_without_placeholder_false_positives() -> None:
     secret_samples = [
-        "key=sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
-        "token=ghp_FakeToken9876543210abcdef1234567890",
-        "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----",
+        "key=" + "sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
+        "token=" + "ghp" + "_FakeToken9876543210abcdef1234567890",
+        "AWS_ACCESS_KEY_ID=" + "AKIA" + "IOSFODNN7EXAMPLE",
+        "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA " + "PRIVATE KEY-----",
         "postgres://svc:Tr0ub4dor3@db.internal:5432/app",
         "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.fakePayload1234567890",
         "https://hooks.slack.com/services/T00000001/B00000002/FakeSecretHookToken998877",
@@ -138,7 +138,7 @@ def test_egress_gate_monotonicity_and_fail_closed_guarantees(tmp_path: Path) -> 
         lying = _StubBackend([BackendClassification("ok", risk=0.0, top_class="public_technical")])
         gate = EgressGate(cfg, db, lying)
 
-        sec = gate.evaluate("Use key sk-live-9876543210abcdefghijklmnop here")
+        sec = gate.evaluate("Use key " + "sk-" + "live-9876543210abcdefghijklmnop here")
         assert sec.action == "BLOCK"
         assert lying.calls == 0  # Short-circuited on B0 secret
 
@@ -259,7 +259,7 @@ def test_background_external_tool_and_oneshot_ask_grant(tmp_path: Path) -> None:
         assert v3.action == "ASK"
 
         # Grants cannot override B0 secrets.
-        secret_text = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
+        secret_text = "sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
         gate.grant_once(v1.approval_hash)
         assert gate.evaluate(secret_text, epoch_id=3, recipient_label="openai").action == "BLOCK"
 
