@@ -10,7 +10,7 @@
 
 Use the terminal, [web client (`EVI-ui`)](https://github.com/bertigerr/EVI-ui) or [Telegram](docs/OPERATIONS.md#telegram). Connect an eligible **ChatGPT plan** or use an OpenAI, Anthropic or Gemini API key.
 
-> **Experimental, single-user software.** Start with non-sensitive data. EVI stores your history and profile locally in `~/.evi`, but sends prompts and selected context to your model provider. Automatic reflection can also include excerpts from `state.md` and `AGENTS.md` across **all** mounted workbenches. To disable automatic reflection, set `auto_reflect_every_epochs = 0` under `[root]` in `kernel.toml`.
+> **Single-user MVP software.** Start with non-sensitive data. EVI stores your history and profile locally in `~/.evi`, but sends prompts and selected context to your model provider. Automatic reflection can also include excerpts from `state.md` and `AGENTS.md` across **all** mounted workbenches. To disable automatic reflection, set `auto_reflect_every_epochs = 0` under `[root]` in `kernel.toml`.
 
 ## Architecture
 
@@ -39,12 +39,13 @@ The Python 3.12+ runtime uses only the standard library. SQLite handles storage 
 curl -fsSL https://raw.githubusercontent.com/bertigerr/EVI-core/main/install.sh | sh
 ```
 
-The [installer](install.sh) installs the current `main` branch for your user and sets up [uv](https://docs.astral.sh/uv/) and Python 3.12 if needed. No Git, checkout or `sudo` required. Prefer a specific release? [Install from a wheel](docs/OPERATIONS.md#install-from-a-built-wheel).
+The [installer](install.sh) installs `EVI-core`, `EVI-ui` (Active Space), the single-command `evi-app` launcher, and sets up [uv](https://docs.astral.sh/uv/) + Python 3.12 (and `bubblewrap` when available via `apt-get`). Prefer a specific release or offline single-file bundle? See [install from a wheel](docs/OPERATIONS.md#install-from-a-built-wheel) or run `scripts/build_installer_bundle.py`.
 
 **2. Open a new terminal** and launch EVI:
 
 ```bash
-evi
+evi-app   # Active Space Web UI (opens browser automatically)
+evi       # or terminal mode
 ```
 
 **3. Connect a model & personalize Entity:**
