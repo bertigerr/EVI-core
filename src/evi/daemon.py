@@ -32,6 +32,7 @@ from evi.config import (
     collect_node_secrets,
     edit_node_settings,
     edit_root_settings,
+    kernel_config_lock,
     load_skill_manifest,
     validate_endpoint_url,
 )
@@ -730,9 +731,12 @@ class KernelRuntime:
         if self._before_io_hook is not None:
             self._before_io_hook()
 
-    def process_p0_interrupts(self) -> list[str]:
+    def process_p0_interrupts(self, *, defer_epoch_changes: bool = False) -> list[str]:
         notices: list[str] = []
-        for ev in self.db.claim_pending_inbox(min_priority=0, max_priority=0, limit=32):
+        deferred = ("hot_rotate", "switch_model", "setup_apply") if defer_epoch_changes else ()
+        for ev in self.db.claim_pending_inbox(
+            min_priority=0, max_priority=0, limit=32, exclude_event_types=deferred
+        ):
             payload = _parse_json_dict(ev.payload)
             if ev.event_type in {"kill", "approve", "review", "resume", "reconcile"}:
                 try:
@@ -835,72 +839,95 @@ class KernelRuntime:
                     if already_active:
                         notice = f"[P0 interrupt] Active model is already {eff_provider}/{target_model}"
                     else:
-                        cfg_path = self.config.home / "kernel.toml"
-                        original = cfg_path.read_text(encoding="utf-8")
-                        updated_toml = edit_root_settings(self.config.home, original, updates)
-                        new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
-                        new_llm = (
-                            self.extensions.llm_factory(new_cfg.root)
-                            if (not self._custom_llm and self.extensions.llm_factory is not None)
-                            else self.llm
-                        )
-                        new_decision_backend = self.decision_backend
-                        if (
-                            self.extensions.decision_backend is None
-                            and self.extensions.decision_backend_factory is not None
-                        ):
-                            new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
-                        extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
-                        new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
-                        prev_epoch = self.mmu.epoch_id
-                        prev_route = self.route
-                        new_route = new_cfg.recipient()
-                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
-                        try:
-                            self.config = new_cfg
-                            self.mmu.config = new_cfg
-                            self.procmgr.config = new_cfg
-                            self.scrubber = new_scrubber
-                            self.db.scrub_fn = new_scrubber.scrub
-                            self.mmu._scrubber = new_scrubber
-                            self.procmgr.scrubber = new_scrubber
-                            self.procmgr._base_secrets = tuple(extra)
-                            self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
-                            self.route = new_route
-                            self.llm = new_llm
-                            self.decision_backend = new_decision_backend
-                            self.egress_gate.config = new_cfg
-                            self.egress_gate.backend = new_decision_backend
-                            self._egress_cleared.clear()
-                            if self.route != prev_route:
-                                self.mmu.authorize(f"{prev_epoch}:{self.route}")
-                                self._emit(
-                                    "epoch_rotated",
-                                    closed_epoch_id=prev_epoch,
-                                    new_epoch_id=self.mmu.epoch_id,
-                                )
-                                notice = (
-                                    f"[P0 interrupt] Switched ROOT model to "
-                                    f"{new_cfg.root.provider}/{new_cfg.root.model} "
-                                    f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
-                                )
-                            else:
-                                notice = (
-                                    f"[P0 interrupt] Updated ROOT credentials for "
-                                    f"{new_cfg.root.provider}/{new_cfg.root.model}"
-                                )
-                        except Exception:
-                            with contextlib.suppress(OSError):
-                                atomic_write_text(cfg_path, original, mode=0o600)
-                            raise
-                        cleanup_orphan_managed_keys(
-                            self.config.home,
-                            (
-                                new_cfg.root.api_key_ref,
-                                new_cfg.telegram.bot_token_ref,
-                                *self.db.pending_switch_key_refs(),
-                            ),
-                        )
+                        with kernel_config_lock(self.config.home):
+                            cfg_path = self.config.home / "kernel.toml"
+                            original = cfg_path.read_text(encoding="utf-8")
+                            updated_toml = edit_root_settings(self.config.home, original, updates)
+                            new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
+                            new_llm = (
+                                self.extensions.llm_factory(new_cfg.root)
+                                if (not self._custom_llm and self.extensions.llm_factory is not None)
+                                else self.llm
+                            )
+                            new_decision_backend = self.decision_backend
+                            if (
+                                self.extensions.decision_backend is None
+                                and self.extensions.decision_backend_factory is not None
+                            ):
+                                new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
+                            extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
+                            new_scrubber = SecretScrubber.from_environment_and_mounts(
+                                new_cfg.mounts, extra_secrets=extra
+                            )
+                            prev_cfg = self.config
+                            prev_scrubber = self.scrubber
+                            prev_base_secrets = self.procmgr._base_secrets
+                            prev_db_model = self.db.model
+                            prev_llm = self.llm
+                            prev_decision_backend = self.decision_backend
+                            prev_epoch = self.mmu.epoch_id
+                            prev_route = self.route
+                            new_route = new_cfg.recipient()
+                            atomic_write_text(cfg_path, updated_toml, mode=0o600)
+                            try:
+                                self.config = new_cfg
+                                self.mmu.config = new_cfg
+                                self.procmgr.config = new_cfg
+                                self.scrubber = new_scrubber
+                                self.db.scrub_fn = new_scrubber.scrub
+                                self.mmu._scrubber = new_scrubber
+                                self.procmgr.scrubber = new_scrubber
+                                self.procmgr._base_secrets = tuple(extra)
+                                self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                                self.route = new_route
+                                self.llm = new_llm
+                                self.decision_backend = new_decision_backend
+                                self.egress_gate.config = new_cfg
+                                self.egress_gate.backend = new_decision_backend
+                                self._egress_cleared.clear()
+                                if self.route != prev_route:
+                                    self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                                    self._emit(
+                                        "epoch_rotated",
+                                        closed_epoch_id=prev_epoch,
+                                        new_epoch_id=self.mmu.epoch_id,
+                                    )
+                                    notice = (
+                                        f"[P0 interrupt] Switched ROOT model to "
+                                        f"{new_cfg.root.provider}/{new_cfg.root.model} "
+                                        f"(epoch {prev_epoch} -> {self.mmu.epoch_id})"
+                                    )
+                                else:
+                                    notice = (
+                                        f"[P0 interrupt] Updated ROOT credentials for "
+                                        f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                                    )
+                            except Exception:
+                                with contextlib.suppress(OSError):
+                                    atomic_write_text(cfg_path, original, mode=0o600)
+                                self.config = prev_cfg
+                                self.mmu.config = prev_cfg
+                                self.procmgr.config = prev_cfg
+                                self.scrubber = prev_scrubber
+                                self.db.scrub_fn = prev_scrubber.scrub
+                                self.mmu._scrubber = prev_scrubber
+                                self.procmgr.scrubber = prev_scrubber
+                                self.procmgr._base_secrets = prev_base_secrets
+                                self.db.model = prev_db_model
+                                self.route = prev_route
+                                self.llm = prev_llm
+                                self.decision_backend = prev_decision_backend
+                                self.egress_gate.config = prev_cfg
+                                self.egress_gate.backend = prev_decision_backend
+                                raise
+                            cleanup_orphan_managed_keys(
+                                self.config.home,
+                                (
+                                    new_cfg.root.api_key_ref,
+                                    new_cfg.telegram.bot_token_ref,
+                                    *self.db.pending_switch_key_refs(),
+                                ),
+                            )
                         self._emit(
                             "model_switched",
                             provider=new_cfg.root.provider,
@@ -1012,152 +1039,153 @@ class KernelRuntime:
                             if target_key_ref:
                                 root_updates["api_key_ref"] = target_key_ref
 
-                    cfg_path = self.config.home / "kernel.toml"
-                    orig_toml = cfg_path.read_text(encoding="utf-8")
-                    updated_toml = orig_toml
-                    node_updates: dict[str, str | bool] = {}
-                    if node_name is not None and node_name != self.config.node.name:
-                        node_updates["name"] = node_name
-                    if node_profile is not None and node_profile != self.config.node.profile:
-                        node_updates["profile"] = node_profile
-                    if node_accent is not None and node_accent != self.config.node.accent:
-                        node_updates["accent"] = node_accent
-                    if node_updates:
-                        updated_toml = edit_node_settings(self.config.home, updated_toml, node_updates)
-                    if root_updates:
-                        updated_toml = edit_root_settings(self.config.home, updated_toml, root_updates)
+                    with kernel_config_lock(self.config.home):
+                        cfg_path = self.config.home / "kernel.toml"
+                        orig_toml = cfg_path.read_text(encoding="utf-8")
+                        updated_toml = orig_toml
+                        node_updates: dict[str, str | bool] = {}
+                        if node_name is not None and node_name != self.config.node.name:
+                            node_updates["name"] = node_name
+                        if node_profile is not None and node_profile != self.config.node.profile:
+                            node_updates["profile"] = node_profile
+                        if node_accent is not None and node_accent != self.config.node.accent:
+                            node_updates["accent"] = node_accent
+                        if node_updates:
+                            updated_toml = edit_node_settings(self.config.home, updated_toml, node_updates)
+                        if root_updates:
+                            updated_toml = edit_root_settings(self.config.home, updated_toml, root_updates)
 
-                    raw_identity_dir = self.config.home / "identity"
-                    if raw_identity_dir.is_symlink():
-                        raise ValueError("Identity directory must not be a symlink")
-                    identity_dir = raw_identity_dir.resolve()
-                    user_path = raw_identity_dir / "USER.md"
-                    soul_path = raw_identity_dir / "SOUL.md"
-                    if (
-                        user_path.is_symlink()
-                        or soul_path.is_symlink()
-                        or not user_path.resolve().is_relative_to(identity_dir)
-                        or not soul_path.resolve().is_relative_to(identity_dir)
-                    ):
-                        raise ValueError("Identity files must be regular files inside identity/")
-                    orig_user = user_path.read_text(encoding="utf-8") if user_path.is_file() else None
-                    orig_soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else None
-                    user_changed = user_md is not None and user_md != orig_user
-                    soul_changed = soul_md is not None and soul_md != orig_soul
-
-                    new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
-                    model_changed = (
-                        new_cfg.root.provider != self.config.root.provider
-                        or new_cfg.root.model != self.config.root.model
-                        or new_cfg.root.base_url != self.config.root.base_url
-                        or new_cfg.root.api_key_ref != self.config.root.api_key_ref
-                        or new_cfg.root.chatgpt_session != self.config.root.chatgpt_session
-                    )
-                    new_llm = (
-                        self.extensions.llm_factory(new_cfg.root)
-                        if (not self._custom_llm and self.extensions.llm_factory is not None)
-                        else self.llm
-                    )
-                    new_decision_backend = self.decision_backend
-                    if (
-                        self.extensions.decision_backend is None
-                        and self.extensions.decision_backend_factory is not None
-                    ):
-                        new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
-                    extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
-                    new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
-
-                    prev_cfg = self.config
-                    prev_scrubber = self.scrubber
-                    prev_base_secrets = self.procmgr._base_secrets
-                    prev_db_model = self.db.model
-                    prev_llm = self.llm
-                    prev_decision_backend = self.decision_backend
-                    prev_epoch = self.mmu.epoch_id
-                    prev_route = self.route
-                    new_route = new_cfg.recipient()
-
-                    if updated_toml != orig_toml:
-                        atomic_write_text(cfg_path, updated_toml, mode=0o600)
-                    try:
-                        if user_changed and user_md is not None:
-                            atomic_write_text(user_path, user_md, mode=0o600)
-                        if soul_changed and soul_md is not None:
-                            atomic_write_text(soul_path, soul_md, mode=0o600)
-
-                        self.config = new_cfg
-                        self.mmu.config = new_cfg
-                        self.procmgr.config = new_cfg
-                        self.scrubber = new_scrubber
-                        self.db.scrub_fn = new_scrubber.scrub
-                        self.mmu._scrubber = new_scrubber
-                        self.procmgr.scrubber = new_scrubber
-                        self.procmgr._base_secrets = tuple(extra)
-                        self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
-                        self.route = new_route
-                        self.llm = new_llm
-                        self.decision_backend = new_decision_backend
-                        self.egress_gate.config = new_cfg
-                        self.egress_gate.backend = new_decision_backend
-                        self._egress_cleared.clear()
-
+                        raw_identity_dir = self.config.home / "identity"
+                        if raw_identity_dir.is_symlink():
+                            raise ValueError("Identity directory must not be a symlink")
+                        identity_dir = raw_identity_dir.resolve()
+                        user_path = raw_identity_dir / "USER.md"
+                        soul_path = raw_identity_dir / "SOUL.md"
                         if (
-                            self.route != prev_route
-                            or self.mmu.recipient != self.route
-                            or self.db.get_meta("recipient") != self.route
+                            user_path.is_symlink()
+                            or soul_path.is_symlink()
+                            or not user_path.resolve().is_relative_to(identity_dir)
+                            or not soul_path.resolve().is_relative_to(identity_dir)
                         ):
-                            self.mmu.authorize(f"{prev_epoch}:{self.route}")
-                            self._emit(
-                                "epoch_rotated",
-                                closed_epoch_id=prev_epoch,
-                                new_epoch_id=self.mmu.epoch_id,
-                            )
-                        elif user_changed or soul_changed:
-                            rec = self.mmu.rotate_epoch(
-                                "",
-                                note="Onboarding identity updated",
-                                reason="identity_setup",
-                            )
-                            self._emit(
-                                "epoch_rotated",
-                                closed_epoch_id=rec.closed_epoch_id,
-                                new_epoch_id=rec.new_epoch_id,
-                            )
-                    except Exception:
-                        with contextlib.suppress(OSError):
-                            if updated_toml != orig_toml:
-                                atomic_write_text(cfg_path, orig_toml, mode=0o600)
-                            if user_changed and orig_user is not None:
-                                atomic_write_text(user_path, orig_user, mode=0o600)
-                            if soul_changed and orig_soul is not None:
-                                atomic_write_text(soul_path, orig_soul, mode=0o600)
-                        self.config = prev_cfg
-                        self.mmu.config = prev_cfg
-                        self.procmgr.config = prev_cfg
-                        self.scrubber = prev_scrubber
-                        self.db.scrub_fn = prev_scrubber.scrub
-                        self.mmu._scrubber = prev_scrubber
-                        self.procmgr.scrubber = prev_scrubber
-                        self.procmgr._base_secrets = prev_base_secrets
-                        self.db.model = prev_db_model
-                        self.route = prev_route
-                        self.llm = prev_llm
-                        self.decision_backend = prev_decision_backend
-                        self.egress_gate.config = prev_cfg
-                        self.egress_gate.backend = prev_decision_backend
-                        raise
+                            raise ValueError("Identity files must be regular files inside identity/")
+                        orig_user = user_path.read_text(encoding="utf-8") if user_path.is_file() else None
+                        orig_soul = soul_path.read_text(encoding="utf-8") if soul_path.is_file() else None
+                        user_changed = user_md is not None and user_md != orig_user
+                        soul_changed = soul_md is not None and soul_md != orig_soul
 
-                    self.db.set_meta("onboarding_complete", "1")
-                    if self.db.get_meta("soul_copied") == "1":
-                        self.db.set_meta("soul_copied", "0")
-                    cleanup_orphan_managed_keys(
-                        self.config.home,
-                        (
-                            new_cfg.root.api_key_ref,
-                            new_cfg.telegram.bot_token_ref,
-                            *self.db.pending_switch_key_refs(),
-                        ),
-                    )
+                        new_cfg = KernelConfig.from_dict(self.config.home, tomllib.loads(updated_toml))
+                        model_changed = (
+                            new_cfg.root.provider != self.config.root.provider
+                            or new_cfg.root.model != self.config.root.model
+                            or new_cfg.root.base_url != self.config.root.base_url
+                            or new_cfg.root.api_key_ref != self.config.root.api_key_ref
+                            or new_cfg.root.chatgpt_session != self.config.root.chatgpt_session
+                        )
+                        new_llm = (
+                            self.extensions.llm_factory(new_cfg.root)
+                            if (not self._custom_llm and self.extensions.llm_factory is not None)
+                            else self.llm
+                        )
+                        new_decision_backend = self.decision_backend
+                        if (
+                            self.extensions.decision_backend is None
+                            and self.extensions.decision_backend_factory is not None
+                        ):
+                            new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
+                        extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
+                        new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
+
+                        prev_cfg = self.config
+                        prev_scrubber = self.scrubber
+                        prev_base_secrets = self.procmgr._base_secrets
+                        prev_db_model = self.db.model
+                        prev_llm = self.llm
+                        prev_decision_backend = self.decision_backend
+                        prev_epoch = self.mmu.epoch_id
+                        prev_route = self.route
+                        new_route = new_cfg.recipient()
+
+                        if updated_toml != orig_toml:
+                            atomic_write_text(cfg_path, updated_toml, mode=0o600)
+                        try:
+                            if user_changed and user_md is not None:
+                                atomic_write_text(user_path, user_md, mode=0o600)
+                            if soul_changed and soul_md is not None:
+                                atomic_write_text(soul_path, soul_md, mode=0o600)
+
+                            self.config = new_cfg
+                            self.mmu.config = new_cfg
+                            self.procmgr.config = new_cfg
+                            self.scrubber = new_scrubber
+                            self.db.scrub_fn = new_scrubber.scrub
+                            self.mmu._scrubber = new_scrubber
+                            self.procmgr.scrubber = new_scrubber
+                            self.procmgr._base_secrets = tuple(extra)
+                            self.db.model = f"{new_cfg.root.provider}/{new_cfg.root.model}"
+                            self.route = new_route
+                            self.llm = new_llm
+                            self.decision_backend = new_decision_backend
+                            self.egress_gate.config = new_cfg
+                            self.egress_gate.backend = new_decision_backend
+                            self._egress_cleared.clear()
+
+                            if (
+                                self.route != prev_route
+                                or self.mmu.recipient != self.route
+                                or self.db.get_meta("recipient") != self.route
+                            ):
+                                self.mmu.authorize(f"{prev_epoch}:{self.route}")
+                                self._emit(
+                                    "epoch_rotated",
+                                    closed_epoch_id=prev_epoch,
+                                    new_epoch_id=self.mmu.epoch_id,
+                                )
+                            elif user_changed or soul_changed:
+                                rec = self.mmu.rotate_epoch(
+                                    "",
+                                    note="Onboarding identity updated",
+                                    reason="identity_setup",
+                                )
+                                self._emit(
+                                    "epoch_rotated",
+                                    closed_epoch_id=rec.closed_epoch_id,
+                                    new_epoch_id=rec.new_epoch_id,
+                                )
+                        except Exception:
+                            with contextlib.suppress(OSError):
+                                if updated_toml != orig_toml:
+                                    atomic_write_text(cfg_path, orig_toml, mode=0o600)
+                                if user_changed and orig_user is not None:
+                                    atomic_write_text(user_path, orig_user, mode=0o600)
+                                if soul_changed and orig_soul is not None:
+                                    atomic_write_text(soul_path, orig_soul, mode=0o600)
+                            self.config = prev_cfg
+                            self.mmu.config = prev_cfg
+                            self.procmgr.config = prev_cfg
+                            self.scrubber = prev_scrubber
+                            self.db.scrub_fn = prev_scrubber.scrub
+                            self.mmu._scrubber = prev_scrubber
+                            self.procmgr.scrubber = prev_scrubber
+                            self.procmgr._base_secrets = prev_base_secrets
+                            self.db.model = prev_db_model
+                            self.route = prev_route
+                            self.llm = prev_llm
+                            self.decision_backend = prev_decision_backend
+                            self.egress_gate.config = prev_cfg
+                            self.egress_gate.backend = prev_decision_backend
+                            raise
+
+                        self.db.set_meta("onboarding_complete", "1")
+                        if self.db.get_meta("soul_copied") == "1":
+                            self.db.set_meta("soul_copied", "0")
+                        cleanup_orphan_managed_keys(
+                            self.config.home,
+                            (
+                                new_cfg.root.api_key_ref,
+                                new_cfg.telegram.bot_token_ref,
+                                *self.db.pending_switch_key_refs(),
+                            ),
+                        )
                     if model_changed:
                         self._emit(
                             "model_switched",
@@ -1203,10 +1231,16 @@ class KernelRuntime:
                     if ev.source != "operator":
                         raise ValueError("Only local operator requests are accepted")
                     h = str(payload.get("approval_hash") or "").strip().lower()
-                    if not h or len(h) < 12 or len(h) > 64 or any(c not in "0123456789abcdef" for c in h):
+                    if len(h) != 32 or any(c not in "0123456789abcdef" for c in h):
                         raise ValueError("Invalid approval_hash")
                     ttl = max(30, min(int(payload.get("ttl_sec") or 300), 900))
-                    self.egress_gate.grant_once(h, ttl_sec=ttl)
+                    raw_exp = payload.get("expires_at")
+                    expires_at = (
+                        float(raw_exp)
+                        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool)
+                        else None
+                    )
+                    self.egress_gate.grant_once(h, ttl_sec=ttl, expires_at=expires_at)
                     notice = f"[P0 interrupt] Recorded one-shot egress grant {h[:12]} (ttl={ttl}s)"
                 except (ValueError, TypeError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
@@ -1451,7 +1485,7 @@ class KernelRuntime:
             failures: dict[tuple[str, str, object], tuple[str, int]] = {}
             confirmed, stopped, status = "none", "", "completed"
             for _step in range(self.max_tool_steps):
-                self.process_p0_interrupts()
+                self.process_p0_interrupts(defer_epoch_changes=True)
                 self._release_wal_before_io()
                 step_allowed = (
                     {"session_rotate"} if self.mmu.hard_oom_active else {t.name for t in self.active_tools()}

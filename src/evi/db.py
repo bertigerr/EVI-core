@@ -455,16 +455,34 @@ class KernelDB:
         return int(cur.lastrowid or 0)
 
     def claim_pending_inbox(
-        self, *, min_priority: int = 0, max_priority: int = 3, limit: int = 32, event_id: int | None = None
+        self,
+        *,
+        min_priority: int = 0,
+        max_priority: int = 3,
+        limit: int = 32,
+        event_id: int | None = None,
+        exclude_event_types: Sequence[str] = (),
     ) -> list[InboxEvent]:
+        excluded = tuple(t for t in exclude_event_types if t)
         with self.conn:
-            rows = self.conn.execute(
-                "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
-                "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
-                "ORDER BY priority, id LIMIT ?) "
-                "RETURNING id, priority, source, event_type, payload, status, created_at",
-                (min_priority, max_priority, event_id, event_id, limit),
-            ).fetchall()
+            if not excluded:
+                rows = self.conn.execute(
+                    "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
+                    "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
+                    "ORDER BY priority, id LIMIT ?) "
+                    "RETURNING id, priority, source, event_type, payload, status, created_at",
+                    (min_priority, max_priority, event_id, event_id, limit),
+                ).fetchall()
+            else:
+                excl_json = json.dumps(list(excluded), ensure_ascii=False)
+                rows = self.conn.execute(
+                    "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
+                    "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
+                    "AND event_type NOT IN (SELECT value FROM json_each(?)) "
+                    "ORDER BY priority, id LIMIT ?) "
+                    "RETURNING id, priority, source, event_type, payload, status, created_at",
+                    (min_priority, max_priority, event_id, event_id, excl_json, limit),
+                ).fetchall()
         return sorted((InboxEvent(*r) for r in rows), key=lambda e: (e.priority, e.id))
 
     def complete_inbox(self, event_ids: Sequence[int]) -> None:

@@ -39,6 +39,7 @@ from evi.config import (
     WorkbenchManifest,
     atomic_write_text,
     collect_node_secrets,
+    kernel_config_lock,
     load_skill_manifest,
     resolve_secret_ref,
     validate_endpoint_url,
@@ -188,9 +189,17 @@ class UIEventBus:
         self._lock = threading.Lock()
         self._subs: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
         self._closed = False
+        self._gen = 0
 
-    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None]:
+    @property
+    def generation(self) -> int:
         with self._lock:
+            return self._gen
+
+    def subscribe(self, *, expected_gen: int | None = None) -> queue.Queue[tuple[str, dict[str, Any]] | None]:
+        with self._lock:
+            if expected_gen is not None and expected_gen != self._gen:
+                raise PermissionError("Session token was rotated")
             if self._closed or len(self._subs) >= MAX_SSE_SUBSCRIBERS:
                 raise RuntimeError("Too many active SSE subscribers")
             q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=SSE_QUEUE_SIZE)
@@ -214,9 +223,11 @@ class UIEventBus:
                 with suppress(queue.Full):
                     q.put_nowait((event_name, payload))
 
-    def revoke_all(self) -> None:
-        """Disconnect all currently connected SSE subscribers (e.g. on session token rotation)."""
+    def revoke_all(self) -> int:
+        """Advance token generation and disconnect all currently connected SSE subscribers."""
         with self._lock:
+            self._gen += 1
+            new_gen = self._gen
             subs = list(self._subs)
             self._subs.clear()
         for q in subs:
@@ -227,6 +238,7 @@ class UIEventBus:
                     q.get_nowait()
                 with suppress(queue.Full):
                     q.put_nowait(None)
+        return new_gen
 
     def close(self) -> None:
         with self._lock:
@@ -272,19 +284,25 @@ class UIBackend:
         return self.rt.scrubber
 
     def verify_token(self, presented: str) -> bool:
+        return self.verify_token_gen(presented) is not None
+
+    def verify_token_gen(self, presented: str) -> int | None:
         with self._token_lock:
             current = self.token
-        return bool(presented) and secrets.compare_digest(presented, current)
+            gen = self.bus.generation
+        if bool(presented) and secrets.compare_digest(presented, current):
+            return gen
+        return None
 
     def rotate_session_token(self) -> dict[str, Any]:
-        """Rotate the ephemeral Bearer token in RAM + ui.token and disconnect active SSE streams."""
+        """Rotate the ephemeral Bearer token in RAM + ui.token and disconnect active SSE streams atomically."""
         new_token = secrets.token_urlsafe(32)
         atomic_write_text(self.token_path, new_token + "\n", mode=0o600)
         with self._token_lock:
             self.token = new_token
+            self.bus.revoke_all()
         self.rt.register_secret(new_token)
         self.rt.set_client_surface("*", None)
-        self.bus.revoke_all()
         return {"rotated": True, "token_path": str(self.token_path)}
 
     def origin_allowed(self, origin: str) -> bool:
@@ -1176,6 +1194,7 @@ class UIBackend:
         if node_accent is not None:
             apply_payload["node_accent"] = node_accent
         created_key_path: Path | None = None
+        pending_key_secret = ""
 
         if provider:
             raw_model = body.get("model")
@@ -1237,9 +1256,11 @@ class UIBackend:
                     if len(api_key) > 4096 or not api_key.isprintable():
                         raise ValueError("Invalid api_key")
                     created_key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
-                    atomic_write_text(created_key_path, api_key, mode=0o600)
                     api_key_ref = "file://" + str(created_key_path)
+                    # Key bytes are written under kernel_config_lock right before enqueue_inbox below.
+                    pending_key_secret = api_key
                 else:
+                    pending_key_secret = ""
                     same_endpoint = (
                         provider == cfg.root.provider
                         and base_url == cfg.root.base_url
@@ -1262,10 +1283,13 @@ class UIBackend:
         scrubber = self._scrubber()
         raw_payload = json.dumps(apply_payload, ensure_ascii=False)
         try:
-            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-                eid = db.enqueue_inbox(
-                    priority=0, source="operator", event_type="setup_apply", payload=raw_payload
-                )
+            with kernel_config_lock(self.home):
+                if created_key_path is not None and pending_key_secret:
+                    atomic_write_text(created_key_path, pending_key_secret, mode=0o600)
+                with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                    eid = db.enqueue_inbox(
+                        priority=0, source="operator", event_type="setup_apply", payload=raw_payload
+                    )
         except Exception:
             if created_key_path is not None:
                 with suppress(OSError):
@@ -1529,6 +1553,7 @@ class UIBackend:
 
         raw_key = body.get("api_key")
         created_key_path: Path | None = None
+        pending_switch_secret = ""
         if raw_key is not None and raw_key != "":
             if not isinstance(raw_key, str):
                 raise ValueError("api_key must be a string")
@@ -1536,7 +1561,7 @@ class UIBackend:
             if not api_key or len(api_key) > 4096 or not api_key.isprintable():
                 raise ValueError("Invalid api_key")
             created_key_path = self.home / "runtime" / (secrets.token_hex(16) + ".key")
-            atomic_write_text(created_key_path, api_key, mode=0o600)
+            pending_switch_secret = api_key
             switch_payload["api_key_ref"] = "file://" + str(created_key_path)
         else:
             endpoint_changed = (
@@ -1554,8 +1579,11 @@ class UIBackend:
         scrubber = self._scrubber()
         payload = json.dumps(switch_payload, ensure_ascii=False)
         try:
-            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-                eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
+            with kernel_config_lock(self.home):
+                if created_key_path is not None and pending_switch_secret:
+                    atomic_write_text(created_key_path, pending_switch_secret, mode=0o600)
+                with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                    eid = db.enqueue_inbox(priority=0, source="operator", event_type="switch_model", payload=payload)
         except Exception:
             if created_key_path is not None:
                 with suppress(OSError):
@@ -1624,17 +1652,20 @@ class UIBackend:
         if not isinstance(raw_hash, str):
             raise ValueError("approval_hash must be a hex string")
         clean = raw_hash.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{12,64}", clean):
+        if not re.fullmatch(r"[0-9a-f]{32}", clean):
             raise ValueError("Invalid approval_hash")
         raw_ttl = body.get("ttl_sec", 300)
         if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
             raise ValueError("ttl_sec must be an integer")
         ttl = max(30, min(raw_ttl, 900))
+        expires_at = time.time() + ttl
         scrubber = self._scrubber()
-        payload = json.dumps({"approval_hash": clean, "ttl_sec": ttl}, ensure_ascii=False)
+        payload = json.dumps(
+            {"approval_hash": clean, "ttl_sec": ttl, "expires_at": round(expires_at, 3)}, ensure_ascii=False
+        )
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
             eid = db.enqueue_inbox(priority=0, source="operator", event_type="egress_grant", payload=payload)
-        return {"granted": True, "approval_hash": clean, "ttl_sec": ttl, "event_id": eid}
+        return {"granted": True, "queued": True, "approval_hash": clean, "ttl_sec": ttl, "event_id": eid}
 
     def enqueue_rotate(self, note: str = "") -> dict[str, Any]:
         scrubber = self._scrubber()
@@ -1737,12 +1768,14 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         auth = str(self.headers.get("Authorization", "")).strip()
         prefix = "Bearer "
         presented = auth[len(prefix):] if auth.startswith(prefix) else ""
-        if not self.server.backend.verify_token(presented):
+        gen = self.server.backend.verify_token_gen(presented)
+        if gen is None:
             if not self.server.backend.auth_limiter.allow(client):
                 self._send_json(429, {"error": "rate_limited", "message": "Too many auth failures"}, origin=origin)
                 return False, origin
             self._send_json(401, {"error": "unauthorized", "message": "Valid Bearer token required"}, origin=origin)
             return False, origin
+        self._auth_gen: int | None = gen
         return True, origin
 
     def _read_json_body(self, origin: str) -> dict[str, Any] | None:
@@ -2064,7 +2097,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
     def _serve_sse(self, origin: str) -> None:
         backend = self.server.backend
         try:
-            sub = backend.bus.subscribe()
+            sub = backend.bus.subscribe(expected_gen=getattr(self, "_auth_gen", None))
+        except PermissionError:
+            self._send_json(401, {"error": "unauthorized", "message": "Session token rotated"}, origin=origin)
+            return
         except RuntimeError:
             self._send_json(503, {"error": "too_many_streams", "message": "Too many SSE streams"}, origin=origin)
             return

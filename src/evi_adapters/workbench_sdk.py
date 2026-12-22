@@ -7,6 +7,7 @@ against the EVI kernel contract.
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
 import re
@@ -15,7 +16,8 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -282,17 +284,40 @@ def create_skill(
     }
 
 
-def _check_broker_ast(script_py: str) -> None:
-    tree = ast.parse(script_py, filename="scripts/run.py")
+_BANNED_BROKER_IMPORTS = frozenset({"ctypes", "importlib", "pickle", "builtins"})
+
+
+@contextmanager
+def _path_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with lock_path.open("a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _check_broker_ast(script_py: str, *, filename: str = "scripts/run.py") -> None:
+    tree = ast.parse(script_py, filename=filename)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in _BANNED_BROKER_IMPORTS:
+                    raise ValueError(f"Unsafe import rejected in {filename}: {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".", 1)[0]
+            if root_mod in _BANNED_BROKER_IMPORTS:
+                raise ValueError(f"Unsafe import rejected in {filename}: {node.module}")
+        elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BANNED_BROKER_BUILTINS:
-                raise ValueError(f"Unsafe builtin call rejected: {node.func.id}()")
+                raise ValueError(f"Unsafe builtin call rejected in {filename}: {node.func.id}()")
             if isinstance(node.func, ast.Attribute) and node.func.attr in {"system", "popen"}:
-                raise ValueError(f"Unsafe shell invocation rejected: .{node.func.attr}()")
+                raise ValueError(f"Unsafe shell invocation rejected in {filename}: .{node.func.attr}()")
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    raise ValueError("Unsafe shell=True rejected")
+                    raise ValueError(f"Unsafe shell=True rejected in {filename}")
 
 
 def _run_smoke_cases_offline(
@@ -464,11 +489,24 @@ def check_workbench(
                     code = entrypoint.read_text(encoding="utf-8")
                     audit = skills.audit_script_py(code)
                     if is_broker:
-                        _check_broker_ast(code)
+                        _check_broker_ast(code, filename=str(entrypoint.relative_to(cand)))
                     else:
                         skills._validate_script_py(code, scrubber)
                 except (OSError, SyntaxError, ValueError) as exc:
                     sk_errors.append(str(exc))
+                # Also AST-check companion .py modules under the skill tree.
+                for extra_py in sorted(cand.rglob("*.py")):
+                    if extra_py == entrypoint or "__pycache__" in extra_py.parts or extra_py.is_symlink():
+                        continue
+                    rel_py = str(extra_py.relative_to(cand))
+                    try:
+                        extra_code = extra_py.read_text(encoding="utf-8")
+                        if is_broker:
+                            _check_broker_ast(extra_code, filename=rel_py)
+                        else:
+                            skills._validate_script_py(extra_code, scrubber)
+                    except (OSError, SyntaxError, ValueError) as exc:
+                        sk_errors.append(f"{rel_py}: {exc}")
 
             smoke_path = cand / "smoke.json"
             if smoke_path.is_file() and not smoke_path.is_symlink() and not is_broker and entrypoint is not None:
@@ -673,18 +711,34 @@ def install_workbench(
     if target.exists():
         raise FileExistsError(f"Target directory already exists: {target}")
 
-    proc = _run_git(["clone", "--", clean_url, str(target)])
-    if proc.returncode != 0:
-        shutil.rmtree(target, ignore_errors=True)
-        detail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()[-1]
-        raise RuntimeError(f"git clone failed: {detail[:240]}")
-
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{slug}.install-"))
+    published = False
     try:
-        mf = WorkbenchManifest.load(target)
-        check = check_workbench(target, run_bwrap=run_bwrap)
-        mount_workbench(evi_home, target)
+        proc = _run_git(["clone", "--", clean_url, str(staging)])
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()[-1]
+            raise RuntimeError(f"git clone failed: {detail[:240]}")
+
+        mf = WorkbenchManifest.load(staging)
+        check = check_workbench(staging, run_bwrap=run_bwrap)
+        if not check["ok"]:
+            raise ValueError("Workbench validation failed: " + "; ".join(check["errors"][:5]))
+
+        with _path_lock(target.parent / ".evi-install.lock"):
+            if target.exists():
+                raise FileExistsError(f"Target directory already exists: {target}")
+            staging.rename(target)
+            published = True
+        try:
+            mf = WorkbenchManifest.load(target)
+            mount_workbench(evi_home, target)
+        except Exception:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
     except Exception:
-        shutil.rmtree(target, ignore_errors=True)
+        if not published:
+            shutil.rmtree(staging, ignore_errors=True)
         raise
 
     if approve_brokers:
@@ -775,7 +829,13 @@ def approve_workbench_brokers(
     mf = WorkbenchManifest.load_optional(wb_id, wb_root)
     declared_set = set(mf.declared_broker_skills)
     if not declared_set:
-        return {"workbench": wb_id, "approved": [], "pending": []}
+        return {
+            "workbench": wb_id,
+            "newly_approved": [],
+            "declared_brokers": [],
+            "approved_brokers": [],
+            "pending_brokers": [],
+        }
 
     if skill_slugs is None:
         targets = list(mf.declared_broker_skills)
@@ -792,6 +852,14 @@ def approve_workbench_brokers(
                 raise ValueError(f"Skill {slug!r} is not declared in [toolbox].broker_skills of {wb_id}")
             if slug not in targets:
                 targets.append(slug)
+
+    check = check_workbench(wb_root, run_bwrap=False)
+    skill_status = {str(item["skill"]): item for item in check["skills"]}
+    for slug in targets:
+        item = skill_status.get(slug)
+        if item is not None and not item["ok"]:
+            errs = "; ".join(item["errors"][:5]) or "failed validation"
+            raise ValueError(f"Refusing to approve broker skill {wb_id}/{slug}: {errs}")
 
     added: list[str] = []
     for slug in targets:
@@ -824,33 +892,34 @@ def sync_workbench(
     if not (wb_root / ".git").exists():
         raise ValueError(f"Workbench '{wb_id}' is not a Git repository")
 
-    st_proc = _run_git(["status", "--porcelain"], cwd=wb_root, timeout=15)
-    if st_proc.returncode != 0:
-        raise RuntimeError(f"git status failed: {st_proc.stderr.strip()[:200]}")
-    if st_proc.stdout.strip():
-        raise ValueError(
-            f"Workbench '{wb_id}' has uncommitted local changes; commit or stash before syncing."
-        )
+    with _path_lock(wb_root / ".git" / "evi-wb.lock"):
+        st_proc = _run_git(["status", "--porcelain"], cwd=wb_root, timeout=15)
+        if st_proc.returncode != 0:
+            raise RuntimeError(f"git status failed: {st_proc.stderr.strip()[:200]}")
+        if st_proc.stdout.strip():
+            raise ValueError(
+                f"Workbench '{wb_id}' has uncommitted local changes; commit or stash before syncing."
+            )
 
-    old_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
-    fetch = _run_git(["fetch", "--prune"], cwd=wb_root)
-    if fetch.returncode != 0:
-        detail = (fetch.stderr or fetch.stdout or "git fetch failed").strip().splitlines()[-1]
-        raise RuntimeError(f"git fetch failed: {detail[:240]}")
+        old_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
+        fetch = _run_git(["fetch", "--prune"], cwd=wb_root)
+        if fetch.returncode != 0:
+            detail = (fetch.stderr or fetch.stdout or "git fetch failed").strip().splitlines()[-1]
+            raise RuntimeError(f"git fetch failed: {detail[:240]}")
 
-    pull = _run_git(["pull", "--ff-only"], cwd=wb_root)
-    if pull.returncode != 0:
-        detail = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip().splitlines()[-1]
-        raise RuntimeError(f"git pull --ff-only failed: {detail[:240]}")
+        pull = _run_git(["pull", "--ff-only"], cwd=wb_root)
+        if pull.returncode != 0:
+            detail = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip().splitlines()[-1]
+            raise RuntimeError(f"git pull --ff-only failed: {detail[:240]}")
 
-    new_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
-    diff_stat = ""
-    if old_rev and new_rev and old_rev != new_rev:
-        diff_proc = _run_git(["diff", "--stat", f"{old_rev}..{new_rev}"], cwd=wb_root, timeout=15)
-        if diff_proc.returncode == 0:
-            diff_stat = diff_proc.stdout.strip()
+        new_rev = _run_git(["rev-parse", "--short", "HEAD"], cwd=wb_root, timeout=10).stdout.strip()
+        diff_stat = ""
+        if old_rev and new_rev and old_rev != new_rev:
+            diff_proc = _run_git(["diff", "--stat", f"{old_rev}..{new_rev}"], cwd=wb_root, timeout=15)
+            if diff_proc.returncode == 0:
+                diff_stat = diff_proc.stdout.strip()
 
-    check = check_workbench(wb_root, run_bwrap=run_bwrap)
+        check = check_workbench(wb_root, run_bwrap=run_bwrap)
     declared, approved, pending = _broker_summary(cfg, wb_id, wb_root)
     return {
         "synced": True,
@@ -907,9 +976,20 @@ def share_skill(
 
     src_root = cfg.mounts[src_wb_id]
     dst_root = cfg.mounts[target_wb_id]
+    if src_wb_id == target_wb_id or src_root.resolve() == dst_root.resolve():
+        raise ValueError("Source and target workbenches must be different")
     src_skill_dir = src_root / "skills" / slug
     if not src_skill_dir.is_dir() or src_skill_dir.is_symlink():
         raise FileNotFoundError(f"Installed skill not found: {src_wb_id}/{slug}")
+    dst_skill_dir = dst_root / "skills" / slug
+    src_skill_res = src_skill_dir.resolve()
+    dst_skill_res = dst_skill_dir.resolve()
+    if (
+        src_skill_res == dst_skill_res
+        or src_skill_res.is_relative_to(dst_skill_res)
+        or dst_skill_res.is_relative_to(src_skill_res)
+    ):
+        raise ValueError("Source and target skill directories must not overlap")
 
     # 1. Scan skill files for secrets & symlinks before copying anything.
     share_issues = _scan_skill_dir_for_share(src_skill_dir)
@@ -923,60 +1003,61 @@ def share_skill(
         errs = skill_entry["errors"] if skill_entry else ["Skill failed validation"]
         raise ValueError("Skill failed validation: " + "; ".join(errs[:5]))
 
-    # 3. Verify target workbench is a clean Git repository.
+    # 3. Verify target workbench is a clean Git repository under per-repo lock.
     if not (dst_root / ".git").exists():
         raise ValueError(f"Target workbench '{target_wb_id}' is not a Git repository")
-    st_proc = _run_git(["status", "--porcelain"], cwd=dst_root, timeout=15)
-    if st_proc.returncode != 0 or st_proc.stdout.strip():
-        raise ValueError(
-            f"Target workbench '{target_wb_id}' has uncommitted changes; commit or clean it before sharing."
+    with _path_lock(dst_root / ".git" / "evi-wb.lock"):
+        st_proc = _run_git(["status", "--porcelain"], cwd=dst_root, timeout=15)
+        if st_proc.returncode != 0 or st_proc.stdout.strip():
+            raise ValueError(
+                f"Target workbench '{target_wb_id}' has uncommitted changes; commit or clean it before sharing."
+            )
+
+        branch = branch_name.strip() or f"skill/{slug}"
+        if not _BRANCH_NAME_RE.fullmatch(branch) or ".." in branch or branch.endswith(("/", ".lock")):
+            raise ValueError(f"Invalid Git branch name: {branch!r}")
+
+        existing_branch = _run_git(
+            ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=dst_root, timeout=10
         )
+        if existing_branch.returncode == 0:
+            raise ValueError(f"Branch '{branch}' already exists in '{target_wb_id}'; specify a different branch name.")
 
-    branch = branch_name.strip() or f"skill/{slug}"
-    if not _BRANCH_NAME_RE.fullmatch(branch) or ".." in branch or branch.endswith(("/", ".lock")):
-        raise ValueError(f"Invalid Git branch name: {branch!r}")
+        prev_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=dst_root, timeout=10).stdout.strip()
+        co = _run_git(["checkout", "-b", branch], cwd=dst_root, timeout=15)
+        if co.returncode != 0:
+            raise RuntimeError(f"git checkout -b {branch} failed: {co.stderr.strip()[:200]}")
 
-    existing_branch = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=dst_root, timeout=10)
-    if existing_branch.returncode == 0:
-        raise ValueError(f"Branch '{branch}' already exists in '{target_wb_id}'; specify a different branch name.")
+        copied_files: list[str] = []
+        try:
+            if dst_skill_dir.exists():
+                shutil.rmtree(dst_skill_dir)
+            dst_skill_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+            for src_file in sorted(src_skill_dir.rglob("*")):
+                if src_file.is_dir() or "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
+                    continue
+                rel = src_file.relative_to(src_skill_dir)
+                if rel.parts and rel.parts[0] == ".creds":
+                    continue
+                dst_file = dst_skill_dir / rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                mode = 0o755 if src_file.stat().st_mode & 0o111 else 0o644
+                atomic_write_text(dst_file, src_file.read_text(encoding="utf-8"), mode=mode)
+                copied_files.append(str(Path("skills") / slug / rel))
 
-    prev_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=dst_root, timeout=10).stdout.strip()
-    co = _run_git(["checkout", "-b", branch], cwd=dst_root, timeout=15)
-    if co.returncode != 0:
-        raise RuntimeError(f"git checkout -b {branch} failed: {co.stderr.strip()[:200]}")
-
-    copied_files: list[str] = []
-    dst_skill_dir = dst_root / "skills" / slug
-    try:
-        if dst_skill_dir.exists():
-            shutil.rmtree(dst_skill_dir)
-        dst_skill_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-        for src_file in sorted(src_skill_dir.rglob("*")):
-            if src_file.is_dir() or "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
-                continue
-            rel = src_file.relative_to(src_skill_dir)
-            if rel.parts and rel.parts[0] == ".creds":
-                continue
-            dst_file = dst_skill_dir / rel
-            dst_file.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            mode = 0o755 if src_file.stat().st_mode & 0o111 else 0o644
-            atomic_write_text(dst_file, src_file.read_text(encoding="utf-8"), mode=mode)
-            copied_files.append(str(Path("skills") / slug / rel))
-
-        add_p = _run_git(["add", "--", str(Path("skills") / slug)], cwd=dst_root, timeout=15)
-        if add_p.returncode != 0:
-            raise RuntimeError(f"git add failed: {add_p.stderr.strip()[:200]}")
-        commit_msg = f"Add skill {slug}"
-        cm_p = _run_git(["commit", "-m", commit_msg], cwd=dst_root, timeout=15)
-        if cm_p.returncode != 0:
-            raise RuntimeError(f"git commit failed: {(cm_p.stderr or cm_p.stdout).strip()[:200]}")
-    except Exception:
-        # Roll back partial branch state on failure.
-        _run_git(["reset", "--hard", "HEAD"], cwd=dst_root, timeout=15)
-        if prev_branch:
-            _run_git(["checkout", prev_branch], cwd=dst_root, timeout=15)
-        _run_git(["branch", "-D", branch], cwd=dst_root, timeout=15)
-        raise
+            add_p = _run_git(["add", "--", str(Path("skills") / slug)], cwd=dst_root, timeout=15)
+            if add_p.returncode != 0:
+                raise RuntimeError(f"git add failed: {add_p.stderr.strip()[:200]}")
+            commit_msg = f"Add skill {slug}"
+            cm_p = _run_git(["commit", "-m", commit_msg], cwd=dst_root, timeout=15)
+            if cm_p.returncode != 0:
+                raise RuntimeError(f"git commit failed: {(cm_p.stderr or cm_p.stdout).strip()[:200]}")
+        except Exception:
+            _run_git(["reset", "--hard", "HEAD"], cwd=dst_root, timeout=15)
+            if prev_branch:
+                _run_git(["checkout", prev_branch], cwd=dst_root, timeout=15)
+            _run_git(["branch", "-D", branch], cwd=dst_root, timeout=15)
+            raise
 
     return {
         "shared": True,

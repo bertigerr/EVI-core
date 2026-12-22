@@ -430,8 +430,24 @@ def test_evi_ui_serve_multinode_bootstrap_isolation(
             )
             resp = conn.getresponse()
             data = json.loads(resp.read().decode("utf-8"))
-            assert resp.status == 200
-            assert data["token"] == "tok-personal-123"
+            assert resp.status == 404
+            assert data == {"available": False}
+            conn.request(
+                "POST",
+                "/_ui/bootstrap",
+                body=b'{"profile":"personal"}',
+                headers={
+                    "Host": f"127.0.0.1:{port2}",
+                    "Origin": f"http://127.0.0.1:{port2}",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-EVI-Bootstrap": "1",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp_ok = conn.getresponse()
+            data_ok = json.loads(resp_ok.read().decode("utf-8"))
+            assert resp_ok.status == 200
+            assert data_ok["token"] == "tok-personal-123"
         finally:
             conn.close()
     finally:

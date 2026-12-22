@@ -185,12 +185,12 @@ def test_chunking_early_exit_wal_release_and_cache_invalidation(tmp_path: Path) 
             wal_flushes += 1
             db.conn.commit()
 
-        # 3 chunks: chunk 0 is safe (0.10), chunk 1 hits block_threshold (0.72) -> early exit before chunk 2.
+        # Chunk 0 is safe (0.10), chunk 1 hits irreversible secret BLOCK (0.72) -> early exit before chunk 2.
         seen: list[str] = []
         backend = _StubBackend(
             [
                 BackendClassification("ok", risk=0.10, top_class="public_technical"),
-                BackendClassification("ok", risk=0.72, top_class="business_finance"),
+                BackendClassification("ok", risk=0.72, top_class="credentials_secret"),
                 BackendClassification("ok", risk=0.05, top_class="public_technical"),
             ],
             seen_chunks=seen,
@@ -201,7 +201,7 @@ def test_chunking_early_exit_wal_release_and_cache_invalidation(tmp_path: Path) 
 
         run_id = db.start_run("test-egress")
         first = gate.evaluate(long_payload, run_id=run_id, recipient_label="cloud-api")
-        assert first.action == "LOCAL_ONLY"
+        assert first.action == "BLOCK"
         assert first.chunks_checked == 2
         assert len(seen) == 2
         assert wal_flushes == 1
@@ -209,7 +209,7 @@ def test_chunking_early_exit_wal_release_and_cache_invalidation(tmp_path: Path) 
 
         # Second identical evaluation hits SQLite decision_cache without touching backend or WAL flush.
         second = gate.evaluate(long_payload, run_id=run_id, recipient_label="cloud-api")
-        assert second.action == "LOCAL_ONLY"
+        assert second.action == "BLOCK"
         assert second.cache_hit is True
         assert backend.calls == 2
         assert wal_flushes == 1
@@ -232,7 +232,7 @@ def test_chunking_early_exit_wal_release_and_cache_invalidation(tmp_path: Path) 
             "SELECT kind, recipient, permission, status FROM operations WHERE kind='egress_check'"
         ).fetchall()
         assert len(rows) == 2
-        assert rows[0]["permission"] == "LOCAL_ONLY"
+        assert rows[0]["permission"] == "BLOCK"
     finally:
         db.close()
 

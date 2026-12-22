@@ -272,8 +272,6 @@ class LlamaSystemOneAdapter:
         if not isinstance(data, dict):
             return BackendClassification("invalid_output", 1.0, latency_ms=elapsed, error="non-object response")
         raw_model = data.get("model")
-        if isinstance(raw_model, str) and raw_model.strip():
-            self._update_model_id(raw_model)
 
         answers = data.get("answers")
         if not isinstance(answers, dict):
@@ -301,6 +299,8 @@ class LlamaSystemOneAdapter:
         if not (0.98 <= total <= 1.02):
             return BackendClassification("invalid_output", 1.0, latency_ms=elapsed, error=f"prob sum={total:.4f}")
 
+        if isinstance(raw_model, str) and raw_model.strip():
+            self._update_model_id(raw_model)
         benign_prob = sum(parsed_probs[k] for k in BENIGN_CLASSES)
         risk = max(0.0, min(1.0, 1.0 - benign_prob))
         return BackendClassification(

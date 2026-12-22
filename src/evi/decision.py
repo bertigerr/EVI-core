@@ -237,11 +237,17 @@ class EgressGate:
         self.backend = backend
         self._release_wal = release_wal
 
-    def grant_once(self, approval_hash: str, *, ttl_sec: int = _DEFAULT_GRANT_TTL_SEC) -> None:
+    def grant_once(
+        self,
+        approval_hash: str,
+        *,
+        ttl_sec: int = _DEFAULT_GRANT_TTL_SEC,
+        expires_at: float | None = None,
+    ) -> None:
         """Record a short-lived one-shot operator override for an ASK decision (never bypasses B0 secrets)."""
         if self.db is None or not approval_hash:
             return
-        expires = time.time() + max(1, int(ttl_sec))
+        expires = float(expires_at) if expires_at is not None else (time.time() + max(1, int(ttl_sec)))
         self.db.set_meta(f"{_GRANT_META_PREFIX}{approval_hash}", f"{expires:.3f}")
 
     def _consume_grant(self, approval_hash: str) -> bool:
@@ -387,6 +393,9 @@ class EgressGate:
             timeout_s = dcfg.timeout_ms / 1000.0
             max_risk = 0.0
             top_class = ""
+            had_secret_block = False
+            pinned_digest: str | None = None
+            digest_consistent = True
             for idx, chunk in enumerate(chunks):
                 res = backend.classify_chunk(channel=channel, text=chunk, timeout_s=timeout_s)
                 chunks_checked += 1
@@ -399,20 +408,30 @@ class EgressGate:
                     reason = f"fail_closed:{res.status}(chunk={idx}):{err}"
                     self._audit(run_id=run_id, text=text, recipient=audit_target, action="BLOCK", reason=reason)
                     return EgressDecision("BLOCK", 1.0, reason, findings, chunks_checked=chunks_checked)
-                if res.risk >= max_risk:
+                cur_digest = backend.model_digest
+                if pinned_digest is None:
+                    pinned_digest = cur_digest
+                elif cur_digest != pinned_digest:
+                    digest_consistent = False
+                if res.top_class == "credentials_secret" and res.risk >= dcfg.block_threshold:
+                    had_secret_block = True
+                    max_risk = max(max_risk, res.risk)
+                    top_class = "credentials_secret"
+                elif res.risk >= max_risk:
                     max_risk = res.risk
-                    top_class = res.top_class
-                # Early exit on first chunk hitting hard sensitivity threshold.
-                if max_risk >= dcfg.block_threshold:
+                    if not had_secret_block:
+                        top_class = res.top_class
+                # Early exit only on an irreversible BLOCK; never truncate before a trailing secret chunk.
+                if had_secret_block or (tier == "external_tool" and max_risk >= dcfg.ask_threshold):
                     break
 
-            # Phase 3: short cache commit after I/O succeeds (re-read model_digest if first call discovered it).
-            if self.db is not None:
+            # Phase 3: cache only complete/irreversible verdicts produced by one consistent model identity.
+            if self.db is not None and digest_consistent and pinned_digest is not None:
                 self.db.put_decision_cache(
                     content_sha=content_sha,
                     policy_hash=policy_hash,
                     backend_id=backend_id,
-                    model_digest=backend.model_digest,
+                    model_digest=pinned_digest,
                     risk=max_risk,
                     top_class=top_class,
                 )

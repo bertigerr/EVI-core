@@ -19,6 +19,7 @@ from evi.config import (
     WorkbenchManifest,
     add_broker_skill,
     atomic_write_text,
+    remove_broker_skills,
     render_index_md,
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
@@ -586,8 +587,12 @@ def approve_staged_skill(
 
     if broker and not _is_smoke_passed(staged_dir):
         raise ValueError(
-                f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before approving with --broker"
-            )
+            f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before approving with --broker"
+        )
+    skill_ref = f"{wb_id}/{slug}"
+    # Offline approval must never leave an existing broker authorization attached to newly promoted code.
+    if not broker and skill_ref in cfg.security.broker_skills:
+        remove_broker_skills(cfg.home, (skill_ref,))
 
     dest_dir = _installed_skill_dir(cfg, wb_id, slug)
     if dest_dir.exists():

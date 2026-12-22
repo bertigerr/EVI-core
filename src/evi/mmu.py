@@ -178,10 +178,21 @@ class EpochMMU:
         recipient = self.config.recipient()
         if proof != f"{self.epoch_id}:{recipient}" or self.db.current_epoch_id() != self.epoch_id:
             raise ValueError("Stale approval; inspect evi context again")
+        prev_floor = self.db.get_meta("history_floor")
+        prev_recipient = self.recipient
         last = self.db.recent_ui_log(1)
         self.db.set_meta("history_floor", str(last[-1].id if last else 0))
         self.recipient = recipient
-        self.rotate_epoch("", note="Local operator approved fresh context", reason="recipient")
+        try:
+            self.rotate_epoch("", note="Local operator approved fresh context", reason="recipient")
+        except Exception:
+            self.recipient = prev_recipient
+            if prev_floor is None:
+                with self.db.conn:
+                    self.db.conn.execute("DELETE FROM kernel_meta WHERE key = 'history_floor'")
+            else:
+                self.db.set_meta("history_floor", prev_floor)
+            raise
         self.db.set_meta("recipient", recipient)
 
     def _boot_fresh_epoch(self, epoch_id: int, *, now_ts: float | None = None) -> None:

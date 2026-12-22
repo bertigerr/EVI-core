@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -11,7 +12,8 @@ import shutil
 import stat
 import tempfile
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -558,16 +560,16 @@ def node_profile_home(profile: str) -> Path:
 
 
 def default_node_config_path() -> Path:
-    """Return the per-user file storing the remembered default node profile."""
+    """Return the per-user lexical path storing the remembered default node profile (never resolves leaf symlinks)."""
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
-    return (base / "evi" / "default_node").resolve()
+    base = (Path(xdg).expanduser() if xdg else (Path.home() / ".config")).resolve()
+    return base / "evi" / "default_node"
 
 
 def get_default_node() -> str:
     """Read the remembered default node profile ('personal' or 'work'), failing safe to 'personal'."""
     path = default_node_config_path()
-    if path.is_symlink() or not path.exists():
+    if path.parent.is_symlink() or path.is_symlink() or not path.exists():
         return "personal"
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -1042,18 +1044,25 @@ def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None)
     return "\n".join([*lines, "", "## Shared Toolbox", *(skills or ["- No shared skills installed."])]) + "\n"
 
 
-def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
-    """Safely add '<workbench>/<skill>' to [security].broker_skills in kernel.toml."""
-    cfg = KernelConfig.load(home)
-    if skill_ref in cfg.security.broker_skills:
-        return
-    cfg_path = cfg.home / "kernel.toml"
-    original = cfg_path.read_text(encoding="utf-8")
-    new_list = [*cfg.security.broker_skills, skill_ref]
-    entry = "broker_skills = " + json.dumps(new_list, ensure_ascii=False)
+@contextmanager
+def kernel_config_lock(home: Path | str | None) -> Iterator[Path]:
+    """Serialize read-modify-write mutations to kernel.toml and managed keys across threads and processes."""
+    resolved = resolve_evi_home(home)
+    lock_path = resolved / "runtime" / "kernel.toml.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with lock_path.open("a") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        try:
+            yield resolved
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _set_broker_skills_in_toml(raw_toml: str, new_list: Sequence[str]) -> str:
+    entry = "broker_skills = " + json.dumps(list(new_list), ensure_ascii=False)
     hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
     key_pat = re.compile(r"^\s*broker_skills\s*=")
-    lines = original.splitlines()
+    lines = raw_toml.splitlines()
     sec_idx, end_idx = None, -1
     for idx, line in enumerate(lines):
         if m := hdr_pat.match(line):
@@ -1072,7 +1081,6 @@ def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
         i = sec_idx + 1
         while i < end_idx:
             if key_pat.match(lines[i]):
-                # Handle single-line or multi-line array assignment cleanly.
                 j = i
                 bracket_balance = lines[j].count("[") - lines[j].count("]")
                 while bracket_balance > 0 and j + 1 < end_idx:
@@ -1084,12 +1092,42 @@ def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
             i += 1
         if not replaced:
             lines.insert(end_idx, entry)
-    updated = "\n".join(lines) + "\n"
-    parsed = tomllib.loads(updated)
-    if skill_ref not in _str_tuple(_as_table(parsed.get("security")).get("broker_skills")):
-        raise RuntimeError("TOML broker_skills update verification failed")
-    KernelConfig.from_dict(cfg.home, parsed)
-    atomic_write_text(cfg_path, updated, mode=0o600)
+    return "\n".join(lines) + "\n"
+
+
+def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
+    """Safely add '<workbench>/<skill>' to [security].broker_skills in kernel.toml."""
+    with kernel_config_lock(home) as locked_home:
+        cfg = KernelConfig.load(locked_home)
+        if skill_ref in cfg.security.broker_skills:
+            return
+        cfg_path = cfg.home / "kernel.toml"
+        new_list = [*cfg.security.broker_skills, skill_ref]
+        updated = _set_broker_skills_in_toml(cfg_path.read_text(encoding="utf-8"), new_list)
+        parsed = tomllib.loads(updated)
+        if skill_ref not in _str_tuple(_as_table(parsed.get("security")).get("broker_skills")):
+            raise RuntimeError("TOML broker_skills update verification failed")
+        KernelConfig.from_dict(cfg.home, parsed)
+        atomic_write_text(cfg_path, updated, mode=0o600)
+
+
+def remove_broker_skills(home: Path | str | None, skill_refs: Iterable[str]) -> tuple[str, ...]:
+    """Safely revoke one or more '<workbench>/<skill>' entries from [security].broker_skills."""
+    to_remove = {ref.strip() for ref in skill_refs if ref and ref.strip()}
+    if not to_remove:
+        return ()
+    with kernel_config_lock(home) as locked_home:
+        cfg = KernelConfig.load(locked_home)
+        removed = tuple(ref for ref in cfg.security.broker_skills if ref in to_remove)
+        if not removed:
+            return ()
+        remaining = [ref for ref in cfg.security.broker_skills if ref not in to_remove]
+        cfg_path = cfg.home / "kernel.toml"
+        updated = _set_broker_skills_in_toml(cfg_path.read_text(encoding="utf-8"), remaining)
+        parsed = tomllib.loads(updated)
+        KernelConfig.from_dict(cfg.home, parsed)
+        atomic_write_text(cfg_path, updated, mode=0o600)
+        return removed
 
 def _upsert_mount_in_toml(raw_toml: str, wb_id: str, wb_root: Path) -> str:
     entry = f"{json.dumps(wb_id)} = {json.dumps(str(wb_root))}"
@@ -1118,17 +1156,26 @@ def _upsert_mount_in_toml(raw_toml: str, wb_id: str, wb_root: Path) -> str:
     return "\n".join(lines) + "\n"
 
 def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> WorkbenchManifest:
-    cfg, mf = KernelConfig.load(home), WorkbenchManifest.load(workbench_path)
-    if mf.root == cfg.home or mf.root.is_relative_to(cfg.home) or cfg.home.is_relative_to(mf.root):
-        raise ValueError(f"Workbench {mf.root} must not overlap EVI_HOME {cfg.home}")
-    cfg_path = cfg.home / "kernel.toml"
-    updated = _upsert_mount_in_toml(cfg_path.read_text(encoding="utf-8"), mf.id, mf.root)
-    if Path(str(_as_table(tomllib.loads(updated).get("mounts")).get(mf.id, ""))).resolve() != mf.root:
-        raise RuntimeError("TOML mount update verification failed")
-    KernelConfig.from_dict(cfg.home, tomllib.loads(updated))
-    atomic_write_text(cfg_path, updated, mode=0o600)
-    atomic_write_text(cfg.home / "index.md", render_index_md(KernelConfig.load(cfg.home).mounts), mode=0o600)
-    return mf
+    with kernel_config_lock(home) as locked_home:
+        cfg, mf = KernelConfig.load(locked_home), WorkbenchManifest.load(workbench_path)
+        if mf.root == cfg.home or mf.root.is_relative_to(cfg.home) or cfg.home.is_relative_to(mf.root):
+            raise ValueError(f"Workbench {mf.root} must not overlap EVI_HOME {cfg.home}")
+        cfg_path = cfg.home / "kernel.toml"
+        updated = _upsert_mount_in_toml(cfg_path.read_text(encoding="utf-8"), mf.id, mf.root)
+        # Rebinding an existing workbench ID to a different directory must never inherit broker approvals.
+        prev_root = cfg.mounts.get(mf.id)
+        if prev_root is not None and prev_root.resolve() != mf.root.resolve():
+            prefix = f"{mf.id}/"
+            if any(ref.startswith(prefix) for ref in cfg.security.broker_skills):
+                remaining = [ref for ref in cfg.security.broker_skills if not ref.startswith(prefix)]
+                updated = _set_broker_skills_in_toml(updated, remaining)
+        parsed = tomllib.loads(updated)
+        if Path(str(_as_table(parsed.get("mounts")).get(mf.id, ""))).resolve() != mf.root:
+            raise RuntimeError("TOML mount update verification failed")
+        refreshed = KernelConfig.from_dict(cfg.home, parsed)
+        atomic_write_text(cfg_path, updated, mode=0o600)
+        atomic_write_text(cfg.home / "index.md", render_index_md(refreshed.mounts), mode=0o600)
+        return mf
 
 def init_evi_home(
     home: Path | str | None = None,
