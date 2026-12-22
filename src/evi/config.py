@@ -40,6 +40,14 @@ SUPPORTED_WB_SANDBOXES = frozenset({"local", "bwrap", "docker"})
 SUPPORTED_DECISION_MODES = frozenset({"off", "b0", "systemone"})
 SUPPORTED_RECIPIENT_TIERS = frozenset({"auto", "local", "trusted_zdr", "public_cloud"})
 SUPPORTED_BG_ASK_POLICIES = frozenset({"block", "local_only"})
+SUPPORTED_WB_ROLES = frozenset({"project", "toolbox"})
+SUPPORTED_SKILL_KINDS = frozenset({"tool", "connector", "document", "transform", "generate"})
+SUPPORTED_SKILL_MODES = frozenset({"read", "transform", "generate", "draft", "write"})
+SUPPORTED_SKILL_ARG_TYPES = frozenset({"string", "integer", "boolean", "enum", "file"})
+_EXT_RE = re.compile(r"^\.[a-z0-9]{1,12}$")
+_ARG_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
+_ARG_FLAG_RE = re.compile(r"^--?[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
+_MAX_SKILL_TOML_BYTES = 32_768
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _EGRESS_ENTRY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}(?::[0-9]{1,5})?$")
 _CRED_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -154,6 +162,7 @@ class WorkbenchManifest:
     egress_allowlist: tuple[str, ...] = ()
     expose_git_ro: bool = False
     skill_creds: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    role: str = "project"
 
     def creds_for_skill(self, skill_name: str) -> tuple[str, ...] | None:
         for key, files in self.skill_creds:
@@ -204,6 +213,9 @@ class WorkbenchManifest:
             raise ValueError("Expected a boolean security.expose_git_ro")
         egress = _parse_egress_allowlist(sec_tb.get("egress_allowlist"))
         skill_creds = _parse_skill_creds(sec_tb.get("skill_creds"), require_slash=False)
+        role = str(wb_tb.get("role", "project")).strip().lower() or "project"
+        if role not in SUPPORTED_WB_ROLES:
+            raise ValueError(f"Unsupported workbench.role={role!r}; expected {sorted(SUPPORTED_WB_ROLES)}")
         return cls(
             id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
             default_profile=str(wb_tb.get("default_profile", "surgical_code")).strip() or "surgical_code",
@@ -211,7 +223,7 @@ class WorkbenchManifest:
             declared_broker_skills=_str_tuple(tb_tb.get("broker_skills")),
             verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
             sandbox=sandbox, secrets_dir=secrets_rel, egress_allowlist=egress,
-            expose_git_ro=expose_git_ro, skill_creds=skill_creds,
+            expose_git_ro=expose_git_ro, skill_creds=skill_creds, role=role,
         )
 
 @dataclass(frozen=True, slots=True)
@@ -603,35 +615,242 @@ def _read_template(filename: str, fallback: str) -> str:
         cand = Path(__file__).resolve().parents[2] / "templates" / filename
     return cand.read_text(encoding="utf-8") if cand.is_file() else fallback
 
-def _skill_summary(skill_md: Path) -> str:
-    """Extract a concise one-line description from a workbench SKILL.md."""
+@dataclass(frozen=True, slots=True)
+class SkillArgSpec:
+    name: str
+    flag: str = ""
+    type: str = "string"
+    required: bool = False
+    default: str = ""
+    choices: tuple[str, ...] = ()
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name,
+            "type": self.type,
+            "required": self.required,
+        }
+        if self.flag:
+            out["flag"] = self.flag
+        if self.default:
+            out["default"] = self.default
+        if self.choices:
+            out["choices"] = list(self.choices)
+        if self.description:
+            out["description"] = self.description
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class SkillIOSpec:
+    accepts_files: tuple[str, ...] = ()
+    produces_files: bool = False
+    max_output_files: int = 8
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepts_files": list(self.accepts_files),
+            "produces_files": self.produces_files,
+            "max_output_files": self.max_output_files,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SkillManifest:
+    """Declarative skill metadata from SKILL.md + optional skill.toml. Never grants permissions."""
+
+    name: str
+    title: str
+    summary: str
+    kind: str = "tool"
+    mode: str = "read"
+    card_schema: str = ""
+    targets_workbench: bool = False
+    signal_exit_codes: frozenset[int] = frozenset()
+    io: SkillIOSpec = SkillIOSpec()
+    args: tuple[SkillArgSpec, ...] = ()
+    has_skill_toml: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "title": self.title,
+            "summary": self.summary,
+            "kind": self.kind,
+            "mode": self.mode,
+            "card_schema": self.card_schema,
+            "targets_workbench": self.targets_workbench,
+            "signal_exit_codes": sorted(self.signal_exit_codes),
+            "io": self.io.to_dict(),
+            "args": [a.to_dict() for a in self.args],
+            "has_skill_toml": self.has_skill_toml,
+        }
+
+
+def parse_skill_md_frontmatter(skill_md: Path) -> tuple[str, frozenset[int]]:
+    """Extract concise one-line description and optional signal_exit_codes from SKILL.md."""
     if skill_md.is_symlink() or not skill_md.is_file():
-        return ""
+        return "", frozenset()
     try:
         raw = skill_md.read_bytes()[:4096].decode("utf-8", errors="replace")
     except OSError:
-        return ""
+        return "", frozenset()
     lines = raw.splitlines()
+    desc = ""
+    codes: set[int] = set()
     if lines and lines[0].strip() == "---":
-        for line in lines[1:30]:
+        for line in lines[1:40]:
             stripped = line.strip()
             if stripped == "---":
                 break
-            if stripped.lower().startswith("description:"):
-                desc = stripped.partition(":")[2].strip().strip("'\"")
-                if desc:
-                    return desc[:120]
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped == "---" or stripped.startswith("```"):
-            continue
-        if stripped.startswith("#"):
-            heading = stripped.lstrip("#").strip()
-            if heading:
-                return heading[:120]
-            continue
-        return stripped[:120]
-    return ""
+            low = stripped.lower()
+            if low.startswith("description:") and not desc:
+                desc = stripped.partition(":")[2].strip().strip("'\"")[:160]
+            elif low.startswith("signal_exit_codes:"):
+                val = stripped.partition(":")[2].strip().strip("[]")
+                for part in val.replace(",", " ").split():
+                    if part.isdigit():
+                        num = int(part)
+                        if 1 <= num <= 125:
+                            codes.add(num)
+    if not desc:
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped == "---" or stripped.startswith("```"):
+                continue
+            if stripped.startswith("#"):
+                heading = stripped.lstrip("#").strip()
+                if heading:
+                    desc = heading[:160]
+                    break
+                continue
+            desc = stripped[:160]
+            break
+    return desc[:120], frozenset(codes)
+
+
+def _parse_skill_args(raw: Any) -> tuple[SkillArgSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("skill.toml [[args]] must be an array of tables")
+    out: list[SkillArgSpec] = []
+    seen_names: set[str] = set()
+    for item in raw[:32]:
+        tbl = _as_table(item)
+        name = str(tbl.get("name", "")).strip()
+        if not _ARG_NAME_RE.fullmatch(name) or name in seen_names:
+            raise ValueError(f"Invalid or duplicate skill.toml arg name: {name!r}")
+        seen_names.add(name)
+        flag = str(tbl.get("flag", "")).strip()
+        if flag and not _ARG_FLAG_RE.fullmatch(flag):
+            raise ValueError(f"Invalid skill.toml arg flag: {flag!r}")
+        arg_type = str(tbl.get("type", "string")).strip().lower() or "string"
+        if arg_type not in SUPPORTED_SKILL_ARG_TYPES:
+            raise ValueError(f"Unsupported skill.toml arg type {arg_type!r} for {name!r}")
+        required = tbl.get("required", False)
+        if type(required) is not bool:
+            raise ValueError(f"skill.toml arg {name!r}.required must be a boolean")
+        default = str(tbl.get("default", "")).strip()[:200]
+        choices = tuple(c[:80] for c in _str_tuple(tbl.get("choices"))[:32])
+        desc = str(tbl.get("description", "")).strip()[:200]
+        out.append(SkillArgSpec(name, flag, arg_type, required, default, choices, desc))
+    return tuple(out)
+
+
+def _parse_skill_io(raw: Any) -> SkillIOSpec:
+    tbl = _as_table(raw)
+    if not tbl:
+        return SkillIOSpec()
+    exts: list[str] = []
+    raw_exts = tbl.get("accepts_files")
+    if raw_exts is not None:
+        if not isinstance(raw_exts, list):
+            raise ValueError("skill.toml [io].accepts_files must be a list of extensions")
+        for item in raw_exts[:32]:
+            ext = str(item).strip().lower()
+            if not _EXT_RE.fullmatch(ext):
+                raise ValueError(f"Invalid extension {item!r} in skill.toml [io].accepts_files")
+            if ext not in exts:
+                exts.append(ext)
+    produces = tbl.get("produces_files", False)
+    if type(produces) is not bool:
+        raise ValueError("skill.toml [io].produces_files must be a boolean")
+    raw_max = tbl.get("max_output_files", 8)
+    if type(raw_max) is not int or not (1 <= raw_max <= 8):
+        raise ValueError("skill.toml [io].max_output_files must be an integer in 1..8")
+    return SkillIOSpec(tuple(exts), produces, raw_max)
+
+
+def load_skill_manifest(skill_dir: Path, skill_name: str, *, strict: bool = False) -> SkillManifest:
+    """Load declarative skill metadata from SKILL.md plus optional skill.toml."""
+    md_desc, md_codes = parse_skill_md_frontmatter(skill_dir / "SKILL.md")
+    base = SkillManifest(
+        name=skill_name,
+        title=skill_name,
+        summary=md_desc,
+        signal_exit_codes=md_codes,
+    )
+    toml_path = skill_dir / "skill.toml"
+    if toml_path.is_symlink():
+        if strict:
+            raise ValueError(f"Symlinked skill manifest: {toml_path}")
+        return base
+    if not toml_path.is_file():
+        return base
+    try:
+        raw_bytes = toml_path.read_bytes()
+        if len(raw_bytes) > _MAX_SKILL_TOML_BYTES:
+            raise ValueError(f"skill.toml exceeds {_MAX_SKILL_TOML_BYTES} bytes")
+        raw = tomllib.loads(raw_bytes.decode("utf-8"))
+        sk_tb = _as_table(raw.get("skill"))
+        title = str(sk_tb.get("title", skill_name)).strip()[:80] or skill_name
+        summary = str(sk_tb.get("summary", md_desc)).strip()[:160] or md_desc
+        kind = str(sk_tb.get("kind", "tool")).strip().lower() or "tool"
+        if kind not in SUPPORTED_SKILL_KINDS:
+            raise ValueError(f"Unsupported skill.kind={kind!r}")
+        mode = str(sk_tb.get("mode", "read")).strip().lower() or "read"
+        if mode not in SUPPORTED_SKILL_MODES:
+            raise ValueError(f"Unsupported skill.mode={mode!r}")
+        card_schema = str(sk_tb.get("card_schema", "")).strip()[:80]
+        targets_wb = sk_tb.get("targets_workbench", False)
+        if type(targets_wb) is not bool:
+            raise ValueError("skill.targets_workbench must be a boolean")
+        codes = set(md_codes)
+        raw_codes = sk_tb.get("signal_exit_codes")
+        if raw_codes is not None:
+            if not isinstance(raw_codes, list):
+                raise ValueError("skill.signal_exit_codes must be a list of integers")
+            for item in raw_codes[:16]:
+                if type(item) is not int or not (1 <= item <= 125):
+                    raise ValueError(f"Invalid signal_exit_code: {item!r}")
+                codes.add(item)
+        io_spec = _parse_skill_io(raw.get("io"))
+        args_spec = _parse_skill_args(raw.get("args"))
+        return SkillManifest(
+            name=skill_name,
+            title=title,
+            summary=summary,
+            kind=kind,
+            mode=mode,
+            card_schema=card_schema,
+            targets_workbench=targets_wb,
+            signal_exit_codes=frozenset(codes),
+            io=io_spec,
+            args=args_spec,
+            has_skill_toml=True,
+        )
+    except (OSError, UnicodeDecodeError, ValueError, tomllib.TOMLDecodeError):
+        if strict:
+            raise
+        return base
+
+
+def _skill_summary(skill_md: Path) -> str:
+    """Extract a concise one-line description from a workbench SKILL.md."""
+    desc, _ = parse_skill_md_frontmatter(skill_md)
+    return desc
 
 
 def _workbench_skill_lines(wb_path: Path) -> list[str]:
@@ -645,9 +864,22 @@ def _workbench_skill_lines(wb_path: Path) -> list[str]:
         skill_md = cand / "SKILL.md"
         if not skill_md.is_file() or skill_md.is_symlink():
             continue
-        summary = _skill_summary(skill_md)
-        suffix = f": {summary}" if summary else ""
-        entries.append(f"  - skill `{cand.name}`{suffix}")
+        mf = load_skill_manifest(cand, cand.name)
+        suffix = f": {mf.summary}" if mf.summary else ""
+        tags: list[str] = []
+        if mf.has_skill_toml:
+            if mf.kind != "tool":
+                tags.append(mf.kind)
+            if mf.targets_workbench:
+                tags.append("target_wb")
+            if mf.io.accepts_files and mf.io.produces_files:
+                tags.append("files:in/out")
+            elif mf.io.accepts_files:
+                tags.append("files:in")
+            elif mf.io.produces_files:
+                tags.append("files:out")
+        tag_str = f" [{', '.join(tags)}]" if tags else ""
+        entries.append(f"  - skill `{cand.name}`{suffix}{tag_str}")
     return entries
 
 
@@ -658,7 +890,10 @@ def render_index_md(mounts: Mapping[str, Path], toolbox_dir: Path | None = None)
             try:
                 mf = WorkbenchManifest.load_optional(wb_id, wb_path)
                 allow = ",".join(mf.toolbox_allow) or "none"
-                lines.append(f"- `{wb_id}` ({mf.name}) -> `{wb_path}` [profile={mf.default_profile}, toolbox={allow}]")
+                role_part = f", role={mf.role}" if mf.role != "project" else ""
+                lines.append(
+                    f"- `{wb_id}` ({mf.name}) -> `{wb_path}` [profile={mf.default_profile}{role_part}, toolbox={allow}]"
+                )
             except (OSError, ValueError, tomllib.TOMLDecodeError):
                 lines.append(f"- `{wb_id}` -> `{wb_path}`")
             lines.extend(_workbench_skill_lines(wb_path))

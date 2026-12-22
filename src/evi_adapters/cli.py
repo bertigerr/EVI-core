@@ -165,6 +165,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_mount.add_argument("--home", default=None)
     p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
     p_wb_list.add_argument("--home", default=None)
+    p_wb_init = wb_sub.add_parser("init", help="Scaffold a new external workbench cartridge")
+    p_wb_init.add_argument("path", help="Target directory for the new workbench")
+    p_wb_init.add_argument("--id", default="", help="Workbench slug ID (defaults to directory name)")
+    p_wb_init.add_argument("--name", default="", help="Human-readable workbench name")
+    p_wb_init.add_argument("--role", choices=("project", "toolbox"), default="project", help="Workbench role")
+    p_wb_init.add_argument("--with-sdk", action="store_true", help="Copy evi_tool.py into the workbench root")
+    p_wb_snew = wb_sub.add_parser("skill-new", help="Scaffold a new deterministic skill inside a workbench")
+    p_wb_snew.add_argument("path", help="Path to existing workbench directory")
+    p_wb_snew.add_argument("slug", help="Skill slug (alphanumeric, -, _)")
+    p_wb_snew.add_argument(
+        "--kind",
+        choices=("tool", "connector", "document", "transform", "generate"),
+        default="tool",
+        help="Declarative skill kind for skill.toml",
+    )
+    p_wb_snew.add_argument("--title", default="", help="Human-readable skill title")
+    p_wb_snew.add_argument("--summary", default="", help="One-line skill summary")
+    p_wb_chk = wb_sub.add_parser("check", help="Validate workbench.toml, skills, AST safety, and bwrap smoke cases")
+    p_wb_chk.add_argument("path", nargs="?", default=".", help="Path to workbench directory (default: .)")
+    p_wb_chk.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke execution")
+    p_wb_chk.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON report")
+    p_wb_sdk = wb_sub.add_parser("export-sdk", help="Copy single-file stdlib evi_tool.py Micro-SDK to a target path")
+    p_wb_sdk.add_argument("dest", help="Destination file or directory")
     watch = sub.add_parser("watch", help="Return once when a local text file changes")
     watch.add_argument("--home")
     actions = watch.add_subparsers(dest="action", required=True)
@@ -262,6 +285,13 @@ def build_parser() -> argparse.ArgumentParser:
     sk_no = sk_sub.add_parser("reject", help="Delete a quarantined skill draft")
     sk_no.add_argument("ref", help="<workbench>/<skill>")
     sk_no.add_argument("--home", default=argparse.SUPPRESS)
+
+    p_caps = sub.add_parser("capabilities", help="Inspect node capabilities, mounted workbenches, and installed skills")
+    p_caps.add_argument("--home", default=None)
+    caps_sub = p_caps.add_subparsers(dest="caps_action", required=True)
+    caps_ls = caps_sub.add_parser("list", help="List available node capabilities and mounted workbench skills")
+    caps_ls.add_argument("--json", dest="as_json", action="store_true", help="Print machine-readable JSON output")
+    caps_ls.add_argument("--home", default=argparse.SUPPRESS)
 
     for command, help_text in COMMANDS.items():
         client = sub.add_parser(command, help=help_text)
@@ -613,7 +643,59 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
                 mf = WorkbenchManifest.load_optional(wb_id, wb_path)
                 stdout.write(f"{wb_id}\t{mf.default_profile}\t{wb_path}\n")
             return 0
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        if args.wb_command == "init":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.init_workbench(
+                args.path,
+                wb_id=args.id,
+                name=args.name,
+                role=args.role,
+                with_sdk=args.with_sdk,
+            )
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if args.wb_command == "skill-new":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.create_skill(
+                args.path,
+                args.slug,
+                kind=args.kind,
+                title=args.title,
+                summary=args.summary,
+            )
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if args.wb_command == "check":
+            from evi_adapters import workbench_sdk
+
+            report = workbench_sdk.check_workbench(args.path, run_bwrap=not args.no_bwrap)
+            if args.as_json:
+                stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            else:
+                wb_info = report.get("workbench")
+                if wb_info:
+                    stdout.write(
+                        f"Workbench {wb_info['id']} ({wb_info['name']}) [role={wb_info['role']}] — "
+                        f"{'OK' if report['ok'] else 'FAILED'}\n"
+                    )
+                for sk in report["skills"]:
+                    mode = "broker" if sk["broker"] else "sandbox"
+                    st = "OK" if sk["ok"] else "FAIL"
+                    stdout.write(f"  - {sk['skill']} [{mode}, smoke={sk['smoke_status']}]: {st}\n")
+                for warn in report["warnings"]:
+                    stdout.write(f"Warning: {warn}\n")
+                for err in report["errors"]:
+                    stderr.write(f"Error: {err}\n")
+            return 0 if report["ok"] else 1
+        if args.wb_command == "export-sdk":
+            from evi_adapters import workbench_sdk
+
+            dest = workbench_sdk.export_sdk(args.dest)
+            stdout.write(f"Exported evi_tool.py to {dest}\n")
+            return 0
+    except (FileExistsError, FileNotFoundError, ValueError, RuntimeError) as exc:
         stderr.write(f"Error: {exc}\n")
         return 1
     return 1
@@ -1221,6 +1303,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return _cmd_diff(args, stdout=sys.stdout)
     if args.command == "skill":
         return _cmd_skill(args, stdout=sys.stdout)
+    if args.command == "capabilities":
+        return _cmd_capabilities(args, stdout=sys.stdout)
     parser.error(f"Unknown command: {args.command}")
 
 
@@ -1480,6 +1564,49 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
         stdout.write(json.dumps(skills.reject_staged_skill(cfg, args.ref), ensure_ascii=False, indent=2) + "\n")
         return 0
     raise ValueError(f"Unknown skill action: {action}")
+
+
+def _cmd_capabilities(args: argparse.Namespace, *, stdout: TextIO) -> int:
+    from evi_adapters import capabilities
+
+    cfg = KernelConfig.load(args.home)
+    if args.caps_action != "list":
+        raise ValueError(f"Unknown capabilities action: {args.caps_action}")
+    snapshot = capabilities.collect_capabilities(cfg)
+    if args.as_json:
+        stdout.write(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    stdout.write("Node capabilities:\n")
+    for key, state in sorted(snapshot["node"].items()):
+        stdout.write(f"  - {key}: {state}\n")
+    stdout.write("Mounted workbenches:\n")
+    if not snapshot["workbenches"]:
+        stdout.write("  - (none)\n")
+    for wb in snapshot["workbenches"]:
+        stdout.write(
+            f"  - {wb['id']} ({wb['name']}) [role={wb['role']}, skills={wb['skill_count']}, "
+            f"broker={wb['broker_skill_count']}]\n"
+        )
+    stdout.write("Installed skills:\n")
+    if not snapshot["skills"]:
+        stdout.write("  - (none)\n")
+    for sk in snapshot["skills"]:
+        mode = "broker" if sk["broker"] else "sandbox"
+        io = sk["io"]
+        has_in, has_out = bool(io.get("accepts_files")), bool(io.get("produces_files"))
+        if has_in and has_out:
+            io_tag = ", files=in/out"
+        elif has_in:
+            io_tag = ", files=in"
+        elif has_out:
+            io_tag = ", files=out"
+        else:
+            io_tag = ""
+        summary = f" — {sk['summary']}" if sk.get("summary") else ""
+        stdout.write(
+            f"  - {sk['ref']} [{sk['kind']}, {mode}, policy={sk['policy']}, status={sk['status']}{io_tag}]{summary}\n"
+        )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

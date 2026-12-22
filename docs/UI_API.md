@@ -25,7 +25,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 3. **Browser token storage:** Keep the session token in client memory only (never `localStorage` or `sessionStorage`).
 4. **Strict Origin / CORS:** Loopback HTTP origins (`http://127.0.0.1:*`, `http://localhost:*`) and explicit `--ui-origin` values are allowed; all other `Origin` headers return `403`. Wildcard `*` is never sent.
 5. **Default headers:** Every response sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, and `Permissions-Policy: camera=(), microphone=(), geolocation=()`.
-6. **Method allowlist & bounds:** Only `GET`, `POST`, and `OPTIONS` are accepted (`405` otherwise). JSON request bodies are capped at 256 KiB (`413`). Per-client rate limits apply (`429`).
+6. **Method allowlist & bounds:** Only `GET`, `POST`, and `OPTIONS` are accepted (`405` otherwise). JSON request bodies are capped at 256 KiB (`413`); binary file uploads to `POST /api/v1/attachments` are capped at 16 MiB (`413`) with `X-EVI-Filename` allowed in CORS headers. Per-client rate limits apply (`429`).
 
 ---
 
@@ -35,12 +35,12 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 
 | Method & Path | Body / Query | Response | Purpose |
 | --- | --- | --- | --- |
-| `GET /api/v1/state` | — | `200` state object | Thin status bar (`provider`, `model`, `epoch_id`, `ctx_pct`, `kv_hit_pct`, `soft_rotate_due`, `hard_oom_active`, `mounts`, `telegram_enabled`, `busy`) |
+| `GET /api/v1/state` | — | `200` state object | Thin status bar (`provider`, `model`, `epoch_id`, `ctx_pct`, `kv_hit_pct`, `cached_tokens`, `reasoning_tokens`, `soft_rotate_due`, `hard_oom_active`, `mounts`, `telegram_enabled`, `busy`) |
 | `GET /api/v1/messages` | `?limit=50` (1..200) | `200 {messages: [...]}` | Chronological scrubbed chat history (`id, ts, role, channel, epoch_id, event_id, text`) |
-| `POST /api/v1/chat` | `{"text": "..."}` | `202 {event_id, queued}` | Enqueue user message (non-blocking; stream tokens from `/api/v1/events`) |
+| `POST /api/v1/chat` | `{"text": "...", "attachments"?: ["att_..."]}` | `202 {event_id, queued}` | Enqueue user message with optional validated attachment IDs (non-blocking; stream tokens from `/api/v1/events`) |
 | `POST /api/v1/chat/cancel` | `{}` | `200 {cancelled: bool}` | Cooperatively abort an in-flight streaming LLM turn |
 | `POST /api/v1/rotate` | `{"note": "..."}` | `202 {event_id, queued}` | Trigger clean epoch rotation (`hot_rotate`) |
-| `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `turn_done`, `turn_error`, `: ping`) |
+| `GET /api/v1/events` | — | `200 text/event-stream` | Live SSE stream (`snapshot`, `turn_start`, `thinking_delta`, `text_delta`, `tool_start`, `tool_end`, `epoch_rotated`, `model_switched`, `turn_done`, `turn_error`, `: ping`) |
 | `GET /api/v1/setup` | — | `200` setup snapshot | Read-only provider/auth readiness and onboarding state |
 | `GET /api/v1/models` | `?refresh=1` (optional) | `200 {active, models, catalog_error, profiles, harnesses}` | Active ROOT LLM config, live provider/LiteLLM model catalog (60s cache), and worker profile/harness roster |
 | `POST /api/v1/models/probe` | `{"provider"?, "base_url"?, "api_key"?}` | `200 {ok, protocol, base_url, models, error?}` | Probe a provider or Custom API gateway (`/models`, or auto-detect when `provider="custom"`) without mutating `kernel.toml` (never sends a stored key to a different `base_url`) |
@@ -55,8 +55,13 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | `GET /api/v1/diffs/<id>` | — | `200` diff detail | Full unified patch and metadata for one pending diff |
 | `POST /api/v1/diffs/<id>/approve` | `{"confirm_soul"?: true}` | `200` apply receipt | Base-hash verified atomic diff apply (`identity/SOUL.md` requires `confirm_soul: true`) |
 | `POST /api/v1/diffs/<id>/reject` | `{}` | `200` reject receipt | Discard pending diff |
-| `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (`broker` flag) and quarantined staged skills |
-| `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, duration_ms, output, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; brokered `.creds/` or offline `bwrap` with scrubbed output) |
+| `GET /api/v1/capabilities` | — | `200 {node, bwrap_detail, workbenches, skills}` | Live capability discovery across node surfaces, mounted workbenches (`role`: `project`\|`toolbox`), and installed skills (`skill.toml` schema, policy, status, IO) |
+| `GET /api/v1/skills` | — | `200 {installed, staged}` | Installed workbench skills (enriched with `workbench_role`, `policy`, `status`, `title`, `summary`, `kind`, `mode`, `card_schema`, `targets_workbench`, `io`, `args`) and quarantined staged skills |
+| `POST /api/v1/skills/run` | `{"workbench", "skill", "args"?, "target_workbench"?, "attachments"?, "timeout_sec"?}` | `200 {workbench, skill, broker, exit_code, ok, duration_ms, output, artifacts, target_workbench?, json?}` | Execute an installed deterministic workbench skill directly (`~0` LLM tokens; supports cross-workbench `target_workbench`, RO `/inbox` attachments, and validated `/outbox` artifacts) |
+| `GET /api/v1/attachments` | `?limit=50` | `200 {attachments: [...]}` | List Pilot-uploaded attachments available for chat and `/inbox` skill runs |
+| `POST /api/v1/attachments` | Raw binary + `X-EVI-Filename` (<=16 MiB) or JSON `{"filename", "content_base64", "mime"?}` | `201 {attachment: {id, kind, name, size, sha256, mime, source, created_at}}` | Store a validated attachment (`0600`) for read-only `/inbox` mounting |
+| `GET /api/v1/artifacts` | `?limit=50` | `200 {artifacts: [...]}` | List validated files emitted by skills into `/outbox` |
+| `GET /api/v1/artifacts/<id>` | — | `200` binary stream (`Content-Disposition: attachment`) | Download a SHA-256-verified skill artifact (`nosniff`, `CSP: default-src 'none'`) |
 
 ### Sidebar Tabs (Tasks, Pilot Log, Memory)
 
@@ -86,12 +91,13 @@ Each frame follows standard SSE (`event: <name>\ndata: <json>\n\n`), with `: pin
 
 - `snapshot`: initial `GET /api/v1/state` payload immediately upon connect.
 - `turn_start`: `{"event_id": 12, "epoch_id": 3, "channel": "cli"}`
+- `thinking_delta`: `{"text": "reasoning chunk..."}` *(scrubbed live chain-of-thought / reasoning summary delta when emitted by the provider; never triggers tool calls)*
 - `text_delta`: `{"text": "chunk..."}` *(scrubbed preview delta; never triggers tool calls)*
 - `tool_start`: `{"event_id": 12, "call_id": "c1", "name": "fs_read"}`
 - `tool_end`: `{"event_id": 12, "call_id": "c1", "name": "fs_read", "is_error": false, "output_preview": "..."}`
 - `epoch_rotated`: `{"closed_epoch_id": 3, "new_epoch_id": 4}` *(followed by an updated `snapshot`)*
 - `model_switched`: `{"provider": "anthropic", "model": "claude-opus-4-5", "epoch_id": 4}` *(followed by an updated `snapshot`)*
-- `turn_done`: `{"event_id": 12, "epoch_id": 3, "status": "completed", "reply_text": "...", "ctx_pct": 14.2, "kv_hit_pct": 88.5, "rotated_to_epoch": null}`
+- `turn_done`: `{"event_id": 12, "epoch_id": 3, "status": "completed", "reply_text": "...", "ctx_pct": 14.2, "kv_hit_pct": 88.5, "cached_tokens": 10800, "reasoning_tokens": 420, "rotated_to_epoch": null}`
 - `turn_error`: `{"event_id": 12, "error": "cancelled" | "<ExceptionClass>"}`
 
 Error responses use a uniform schema without stack traces or SQL internals:

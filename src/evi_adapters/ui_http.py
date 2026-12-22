@@ -11,6 +11,7 @@ Security contract:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -18,6 +19,7 @@ import re
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import deque
@@ -26,14 +28,15 @@ from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from evi import __version__, memory, meter
+from evi import __version__, memory, meter, skill_io
 from evi.config import (
     KernelConfig,
     WorkbenchManifest,
     atomic_write_text,
     collect_node_secrets,
+    load_skill_manifest,
     resolve_secret_ref,
 )
 from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint, run_brokered_skill, run_sandboxed_skill
@@ -41,7 +44,7 @@ from evi.daemon import KernelRuntime
 from evi.db import KernelDB
 from evi.model import StreamEvent, TransportFn
 from evi.sandbox import SandboxViolationError, resolve_workbench_secrets_dir
-from evi_adapters import http, pilot_log, reflect, setup_flow, skills, tasks
+from evi_adapters import capabilities, http, pilot_log, reflect, setup_flow, skills, tasks
 from evi_adapters.operator import node_scrubber
 
 DEFAULT_UI_PORT = 7700
@@ -68,6 +71,7 @@ _PID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _DIFF_ACTION_RE = re.compile(r"^/api/v1/diffs/([^/]+)/(approve|reject)$")
 _DIFF_SHOW_RE = re.compile(r"^/api/v1/diffs/([^/]+)$")
 _WORKER_ACTION_RE = re.compile(r"^/api/v1/workers/([^/]+)/action$")
+_ARTIFACT_GET_RE = re.compile(r"^/api/v1/artifacts/([^/]+)$")
 
 
 def _is_loopback_origin(origin: str) -> bool:
@@ -207,6 +211,8 @@ class UIBackend:
             "auth": "chatgpt_plan" if cfg.root.provider == "chatgpt" else "api_key",
             "ctx_pct": mmu.last_ctx_pct,
             "kv_hit_pct": mmu.last_kv_hit_pct,
+            "cached_tokens": mmu.last_cached_tokens,
+            "reasoning_tokens": mmu.last_reasoning_tokens,
             "soft_rotate_due": mmu.soft_rotate_due,
             "hard_oom_active": mmu.hard_oom_active,
             "mounts": sorted(cfg.mounts),
@@ -376,24 +382,40 @@ class UIBackend:
             return reflect.reject_diff(cfg, diff_id)
         raise ValueError(f"Unsupported diff action: {action!r}")
 
+    def get_capabilities(self) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        return capabilities.collect_capabilities(cfg)
+
+    def get_attachments(self, *, limit: int = 50) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = node_scrubber(cfg)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            items = skill_io.list_files(db, kind="attachment", limit=limit)
+        return {"attachments": [item.to_dict() for item in items]}
+
+    def upload_attachment(self, *, filename: str, data: bytes, mime: str = "") -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = node_scrubber(cfg)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            rec = skill_io.store_attachment(self.home, db, filename=filename, data=data, mime=mime, source="ui")
+        return {"attachment": rec.to_dict()}
+
+    def get_artifacts(self, *, limit: int = 50) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = node_scrubber(cfg)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            items = skill_io.list_files(db, kind="artifact", limit=limit)
+        return {"artifacts": [item.to_dict() for item in items]}
+
+    def download_artifact(self, artifact_id: str) -> tuple[skill_io.SkillFileRecord, bytes]:
+        cfg = self._load_cfg()
+        scrubber = node_scrubber(cfg)
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            return skill_io.read_artifact_bytes(self.home, db, artifact_id)
+
     def get_skills(self) -> dict[str, Any]:
         cfg = self._load_cfg()
-        installed: list[dict[str, Any]] = []
-        broker_set = set(cfg.security.broker_skills)
-        for wb_id, wb_root in sorted(cfg.mounts.items()):
-            sdir = wb_root / "skills"
-            if not sdir.is_dir() or sdir.is_symlink():
-                continue
-            for cand in sorted(sdir.iterdir()):
-                if cand.is_dir() and not cand.is_symlink() and (cand / "SKILL.md").is_file():
-                    ref = f"{wb_id}/{cand.name}"
-                    installed.append({
-                        "ref": ref,
-                        "workbench": wb_id,
-                        "name": cand.name,
-                        "broker": ref in broker_set,
-                    })
-        return {"installed": installed, "staged": skills.list_staged_skills(cfg)}
+        return {"installed": capabilities.list_installed_skills(cfg), "staged": skills.list_staged_skills(cfg)}
 
     def run_skill(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Run an installed deterministic workbench skill directly (~0 LLM tokens, scrubbed output)."""
@@ -404,6 +426,20 @@ class UIBackend:
         if not isinstance(skill_raw, str) or not skill_raw.strip():
             raise ValueError("skill must be a non-empty string")
         wb_id, skill_name = wb_raw.strip(), skill_raw.strip()
+
+        raw_target = body.get("target_workbench")
+        target_wb_id = ""
+        if raw_target is not None:
+            if not isinstance(raw_target, str):
+                raise ValueError("target_workbench must be a string")
+            target_wb_id = raw_target.strip()
+
+        raw_atts = body.get("attachments")
+        att_ids: list[str] = []
+        if raw_atts is not None:
+            if not isinstance(raw_atts, list) or not all(isinstance(a, str) for a in raw_atts):
+                raise ValueError("attachments must be a list of file IDs")
+            att_ids = [a.strip() for a in raw_atts if a.strip()]
 
         raw_args = body.get("args", [])
         if raw_args is None:
@@ -426,8 +462,16 @@ class UIBackend:
             raise FileNotFoundError(f"Workbench {wb_id!r} is not mounted")
 
         manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
+        target_manifest: WorkbenchManifest | None = None
+        if target_wb_id and target_wb_id != wb_id:
+            target_root = cfg.mounts.get(target_wb_id)
+            if target_root is None:
+                raise FileNotFoundError(f"Target workbench {target_wb_id!r} is not mounted")
+            target_manifest = WorkbenchManifest.load_optional(target_wb_id, target_root)
+
         skill_dir, is_wb_local = resolve_skill_dir(manifest, skill_name)
         entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
+        skill_mf = load_skill_manifest(skill_dir, skill_name)
         skill_ref = f"{wb_id}/{skill_name}"
         is_brokered = skill_ref in cfg.security.broker_skills
         policy = cfg.security.policy_for_skill(skill_ref)
@@ -438,7 +482,11 @@ class UIBackend:
 
         if not is_brokered:
             skill_md = skill_dir / "SKILL.md"
-            if not is_wb_local or not skill_md.is_file() or skill_md.is_symlink():
+            if (
+                not skill_md.is_file()
+                or skill_md.is_symlink()
+                or (not is_wb_local and skill_name not in manifest.toolbox_allow)
+            ):
                 raise SandboxViolationError(f"Skill {wb_id}/{skill_name} is not an approved workbench skill")
 
         if not self._skill_sem.acquire(blocking=False):
@@ -446,13 +494,24 @@ class UIBackend:
         t0 = time.monotonic()
         op_id: int | None = None
         run_id: int | None = None
+        saved_artifacts: list[skill_io.SkillFileRecord] = []
         try:
             with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                inbox_files = skill_io.resolve_input_files(self.home, db, att_ids) if att_ids else ()
                 run_id = db.start_run(f"ui-skill:{skill_ref}")
                 op_id = db.intent(
                     run_id,
                     "ui_skill_run",
-                    json.dumps({"workbench": wb_id, "skill": skill_name, "args": skill_args}, ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "workbench": wb_id,
+                            "skill": skill_name,
+                            "target_workbench": target_wb_id or wb_id,
+                            "args": skill_args,
+                            "attachments": att_ids,
+                        },
+                        ensure_ascii=False,
+                    ),
                     f"skill:{skill_ref}",
                     "ui",
                 )
@@ -465,43 +524,64 @@ class UIBackend:
                     bounded=not is_brokered,
                 )
                 meter.dispatch(db, op_id)
-            if is_brokered:
-                base_secrets = collect_node_secrets(cfg, extra=(self.token,))
-                scoped_creds = cfg.security.creds_for_skill(skill_ref)
-                if scoped_creds is None:
-                    scoped_creds = manifest.creds_for_skill(skill_name)
-                rc, raw_out = run_brokered_skill(
-                    workbench=manifest,
-                    entrypoint=entrypoint,
-                    skill_args=skill_args,
-                    scratch_home=scratch,
-                    base_secrets=base_secrets,
-                    timeout_sec=timeout_sec,
-                    broker_sandbox=cfg.security.broker_sandbox,
-                    allowed_cred_files=scoped_creds,
-                    egress_allowlist=manifest.egress_allowlist,
-                )
-            else:
-                hidden_secrets = [resolve_workbench_secrets_dir(p) for p in cfg.mounts.values()]
-                rc, raw_out = run_sandboxed_skill(
-                    workbench=manifest,
-                    entrypoint=entrypoint,
-                    skill_args=skill_args,
-                    evi_home=self.home,
-                    scratch_home=scratch,
-                    scrubber=scrubber,
-                    hidden_secret_dirs=hidden_secrets,
-                    timeout_sec=timeout_sec,
-                )
-            with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-                if op_id is not None:
-                    if is_brokered and rc != 0:
-                        meter.uncertain(db, op_id)
-                    else:
-                        meter.settle(db, op_id, units=1, unit="skills")
-                        db.outcome(op_id, "failed" if rc != 0 else "confirmed", scrubber.scrub(raw_out))
-                if run_id is not None:
-                    db.finish_run(run_id, "failed" if rc != 0 else "completed", scrubber.scrub(raw_out))
+            hidden_secrets = [resolve_workbench_secrets_dir(p) for p in cfg.mounts.values()]
+            with tempfile.TemporaryDirectory(dir=self.home / "runtime") as out_tmp:
+                outbox_dir = Path(out_tmp) / "outbox"
+                outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if is_brokered:
+                    base_secrets = collect_node_secrets(cfg, extra=(self.token,))
+                    scoped_creds = cfg.security.creds_for_skill(skill_ref)
+                    if scoped_creds is None:
+                        scoped_creds = manifest.creds_for_skill(skill_name)
+                    rc, raw_out = run_brokered_skill(
+                        workbench=manifest,
+                        entrypoint=entrypoint,
+                        skill_args=skill_args,
+                        scratch_home=scratch,
+                        base_secrets=base_secrets,
+                        timeout_sec=timeout_sec,
+                        broker_sandbox=cfg.security.broker_sandbox,
+                        allowed_cred_files=scoped_creds,
+                        egress_allowlist=manifest.egress_allowlist,
+                        target_workbench=target_manifest,
+                        evi_home=self.home,
+                        hidden_secret_dirs=hidden_secrets,
+                        inbox_files=inbox_files,
+                        outbox_dir=outbox_dir,
+                    )
+                else:
+                    rc, raw_out = run_sandboxed_skill(
+                        workbench=manifest,
+                        entrypoint=entrypoint,
+                        skill_args=skill_args,
+                        evi_home=self.home,
+                        scratch_home=scratch,
+                        scrubber=scrubber,
+                        hidden_secret_dirs=hidden_secrets,
+                        timeout_sec=timeout_sec,
+                        skill_dir=skill_dir,
+                        target_workbench=target_manifest,
+                        inbox_files=inbox_files,
+                        outbox_dir=outbox_dir,
+                    )
+                with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+                    if rc == 0 or rc in skill_mf.signal_exit_codes:
+                        saved_artifacts = skill_io.collect_outbox(
+                            self.home,
+                            db,
+                            outbox_dir,
+                            source=f"ui-skill:{skill_ref}",
+                            scrubber=scrubber,
+                            max_files=skill_mf.io.max_output_files,
+                        )
+                    if op_id is not None:
+                        if is_brokered and rc != 0:
+                            meter.uncertain(db, op_id)
+                        else:
+                            meter.settle(db, op_id, units=1, unit="skills")
+                            db.outcome(op_id, "failed" if rc != 0 else "confirmed", scrubber.scrub(raw_out))
+                    if run_id is not None:
+                        db.finish_run(run_id, "failed" if rc != 0 else "completed", scrubber.scrub(raw_out))
         except BaseException:
             if op_id is not None or run_id is not None:
                 with suppress(Exception), KernelDB(
@@ -531,7 +611,10 @@ class UIBackend:
             "ok": rc == 0,
             "duration_ms": duration_ms,
             "output": output,
+            "artifacts": [a.to_dict() for a in saved_artifacts],
         }
+        if target_wb_id:
+            result["target_workbench"] = target_wb_id
         if parsed_json is not None:
             result["json"] = parsed_json
         return result
@@ -759,14 +842,27 @@ class UIBackend:
 
     # ---- Write / control endpoints (durable inbox_queue IPC) ----
 
-    def enqueue_chat(self, text: str) -> dict[str, Any]:
+    def enqueue_chat(self, text: str, *, attachments: Sequence[str] = ()) -> dict[str, Any]:
         cleaned = text.strip()
         if not cleaned or len(cleaned) > MAX_CHAT_CHARS:
             raise ValueError("Message text must be 1..32768 characters")
         cfg = self._load_cfg()
         scrubber = node_scrubber(cfg)
-        payload = json.dumps({"channel": "cli", "text": scrubber.scrub(cleaned)}, ensure_ascii=False)
+        msg_payload: dict[str, Any] = {"channel": "cli", "text": scrubber.scrub(cleaned)}
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            if attachments:
+                att_meta: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for raw_id in attachments[: skill_io.MAX_INBOX_FILES]:
+                    fid = str(raw_id).strip()
+                    if not fid or fid in seen_ids:
+                        continue
+                    seen_ids.add(fid)
+                    rec, _ = skill_io.get_file(self.home, db, fid)
+                    att_meta.append({"id": rec.id, "name": rec.name, "size": rec.size, "mime": rec.mime})
+                if att_meta:
+                    msg_payload["attachments"] = att_meta
+            payload = json.dumps(msg_payload, ensure_ascii=False)
             eid = db.enqueue_inbox(priority=1, source="operator", event_type="message", payload=payload)
         return {"event_id": eid, "queued": True}
 
@@ -829,8 +925,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-EVI-Filename")
             self.send_header("Access-Control-Max-Age", "600")
+
+    def _send_bytes(
+        self, status: int, data: bytes, *, content_type: str, filename: str, origin: str = ""
+    ) -> None:
+        self.send_response(status)
+        self._send_security_headers(origin)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _send_json(self, status: int, payload: Mapping[str, Any], *, origin: str = "") -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -956,6 +1063,23 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/skills":
                 self._send_json(200, backend.get_skills(), origin=origin)
                 return
+            if path == "/api/v1/capabilities":
+                self._send_json(200, backend.get_capabilities(), origin=origin)
+                return
+            if path == "/api/v1/attachments":
+                lim_raw = (query.get("limit") or ["50"])[0]
+                limit = int(lim_raw) if lim_raw.isdigit() else 50
+                self._send_json(200, backend.get_attachments(limit=limit), origin=origin)
+                return
+            if path == "/api/v1/artifacts":
+                lim_raw = (query.get("limit") or ["50"])[0]
+                limit = int(lim_raw) if lim_raw.isdigit() else 50
+                self._send_json(200, backend.get_artifacts(limit=limit), origin=origin)
+                return
+            if (m := _ARTIFACT_GET_RE.fullmatch(path)) is not None:
+                rec, raw_bytes = backend.download_artifact(m.group(1))
+                self._send_bytes(200, raw_bytes, content_type=rec.mime, filename=rec.name, origin=origin)
+                return
             if path == "/api/v1/models":
                 refresh = (query.get("refresh") or ["0"])[0] in {"1", "true", "yes"}
                 self._send_json(200, backend.get_models(refresh=refresh), origin=origin)
@@ -971,23 +1095,86 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
 
+    def _handle_upload_attachment(self, origin: str) -> None:
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        if not raw_len.isdigit():
+            self._send_json(400, {"error": "invalid_length", "message": "Invalid Content-Length"}, origin=origin)
+            return
+        length = int(raw_len)
+        ctype = str(self.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+        header_name = str(self.headers.get("X-EVI-Filename", "")).strip()
+        if ctype == "application/json" and not header_name:
+            if length > MAX_JSON_BODY_BYTES:
+                self._send_json(413, {"error": "payload_too_large", "message": "Payload too large"}, origin=origin)
+                return
+            body = self._read_json_body(origin)
+            if body is None:
+                return
+            filename = body.get("filename")
+            b64 = body.get("content_base64")
+            mime = str(body.get("mime") or "")
+            if not isinstance(filename, str) or not isinstance(b64, str):
+                self._send_json(
+                    400,
+                    {"error": "invalid_request", "message": "Expected filename and content_base64"},
+                    origin=origin,
+                )
+                return
+            try:
+                data = base64.b64decode(b64.encode("ascii"), validate=True)
+            except (UnicodeEncodeError, ValueError):
+                self._send_json(400, {"error": "invalid_request", "message": "Invalid base64 payload"}, origin=origin)
+                return
+        else:
+            if not header_name:
+                self._send_json(
+                    400,
+                    {"error": "invalid_request", "message": "X-EVI-Filename header required for binary upload"},
+                    origin=origin,
+                )
+                return
+            if length <= 0 or length > skill_io.MAX_ATTACHMENT_BYTES:
+                status = 413 if length > skill_io.MAX_ATTACHMENT_BYTES else 400
+                err = "payload_too_large" if status == 413 else "invalid_request"
+                self._send_json(status, {"error": err, "message": "Attachment size out of bounds"}, origin=origin)
+                return
+            filename = unquote(header_name)
+            mime = ctype
+            data = self.rfile.read(length)
+        try:
+            res = self.server.backend.upload_attachment(filename=filename, data=data, mime=mime)
+            self._send_json(201, res, origin=origin)
+        except (ValueError, SandboxViolationError):
+            self._send_json(400, {"error": "invalid_request", "message": "Invalid attachment"}, origin=origin)
+        except Exception:
+            self._send_json(500, {"error": "internal_error", "message": "Internal server error"}, origin=origin)
+
     def do_POST(self) -> None:
         parsed = urlsplit(self.path)
         query = parse_qs(parsed.query, keep_blank_values=False)
         ok, origin = self._check_origin_and_auth(query)
         if not ok:
             return
+        path = parsed.path.rstrip("/") or "/"
+        if path == "/api/v1/attachments":
+            self._handle_upload_attachment(origin)
+            return
         body = self._read_json_body(origin)
         if body is None:
             return
-        path = parsed.path.rstrip("/") or "/"
         backend = self.server.backend
         try:
             if path == "/api/v1/chat":
                 text = body.get("text")
                 if not isinstance(text, str):
                     raise ValueError("text must be a string")
-                self._send_json(202, backend.enqueue_chat(text), origin=origin)
+                raw_atts = body.get("attachments")
+                att_ids: list[str] = []
+                if raw_atts is not None:
+                    if not isinstance(raw_atts, list) or not all(isinstance(x, str) for x in raw_atts):
+                        raise ValueError("attachments must be a list of file IDs")
+                    att_ids = [x.strip() for x in raw_atts if x.strip()]
+                self._send_json(202, backend.enqueue_chat(text, attachments=att_ids), origin=origin)
                 return
             if path == "/api/v1/chat/cancel":
                 self._send_json(200, backend.cancel_chat(), origin=origin)

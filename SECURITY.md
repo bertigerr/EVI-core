@@ -13,9 +13,10 @@ EVI Core is designed for **one trusted operator** running a local Linux/WSL2 nod
   - `POST /api/v1/models/probe` never sends a stored API key to a different `base_url`.
   - Loopback UI API uses an ephemeral `0600` Bearer token kept in browser RAM only (`POST /api/v1/session/rotate` revokes immediately), strict `Origin` allowlisting, explicit `confirm_soul` for `identity/SOUL.md` diffs, and audited `operations` records for direct skill runs.
 - **Information-flow & prompt-injection guards:**
+  - Local pre-egress **Decision Resolver** (`B0` deterministic secret/PII detector + optional local `llama-server` System One classifier) inspects outbound requests before external LLM dispatch.
   - Private recall (`mem_search` on private history or `pilot_log_search`) locks `web_search` and outbound mutating/draft brokered skills until `session_rotate`.
   - External workstation responses (`evi.workstation.v1`) are framed as `<untrusted_external_data>`.
-  - Quarantined distilled skills undergo AST stdlib/builtin validation and require passing `evi skill test` before `--broker` promotion.
+  - Offline skills run with separated `/tool` (RO code), `/work` (RO target data), `/inbox` (RO attachments), and `/outbox` (fail-closed validated artifact collection); quarantined distilled skills undergo AST stdlib/builtin validation and require passing `evi skill test` before `--broker` promotion.
 - **Self-audit:** run `evi security check` to verify permissions, orphan keys, live `bwrap` namespace support, and active policy relaxations.
 
 ## Explicit Non-Goals (Out of Scope)

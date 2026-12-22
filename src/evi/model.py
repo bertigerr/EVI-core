@@ -9,6 +9,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 Role = Literal["user", "assistant", "tool"]
 StreamEventKind = Literal[
     "turn_start",
+    "thinking_delta",
     "text_delta",
     "tool_start",
     "tool_end",
@@ -104,6 +105,7 @@ class LLMResponse:
     tool_calls: tuple[ToolCall, ...]
     usage: UsageStats
     stop_reason: str = ""
+    thinking: str = ""
 
 class LLMClient(Protocol):
     def complete(self, request: LLMRequest) -> LLMResponse: ...
@@ -125,5 +127,17 @@ class StreamingLLMClient(Protocol):
         request: LLMRequest,
         *,
         on_text: Callable[[str], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> LLMResponse: ...
+
+
+@runtime_checkable
+class ThinkingStreamingLLMClient(Protocol):
+    def complete_stream(
+        self,
+        request: LLMRequest,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
         cancel: threading.Event | None = None,
     ) -> LLMResponse: ...

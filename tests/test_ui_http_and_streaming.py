@@ -713,3 +713,122 @@ def test_ui_http_custom_api_probe_and_hot_gateway_switch(tmp_path: Path, monkeyp
         assert roster["active"]["model"] == "gpt-5"
         assert roster["active"]["base_url"] == "https://litellm.example/v1"
         assert [m["id"] for m in roster["models"]] == ["gpt-5", "gemini-2.5-pro"]
+
+
+def test_http_client_streams_thinking_and_preserves_kv_cache_usage() -> None:
+    # 1. Anthropic: thinking_delta + trailing message_delta sending null/zero input/cache counters
+    anth_sse = (
+        b'event: message_start\n'
+        b'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900}}}\n\n'
+        b'event: content_block_start\n'
+        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Plan: "}}\n\n'
+        b'event: content_block_delta\n'
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"thinking_delta","thinking":"check cache."}}\n\n'
+        b'event: content_block_start\n'
+        b'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n'
+        b'event: content_block_delta\n'
+        b'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}}\n\n'
+        b'event: message_delta\n'
+        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+        b'"usage":{"input_tokens":0,"cache_read_input_tokens":null,"output_tokens":15}}\n\n'
+    )
+    anth_thoughts: list[str] = []
+    anth_texts: list[str] = []
+    res_a = HttpLLMClient(
+        RootConfig(provider="anthropic", model="claude-sonnet-4-5"),
+        api_key="test-key",
+        transport=lambda *_a: (200, anth_sse),
+    ).complete_stream(_sample_req(), on_text=anth_texts.append, on_thinking=anth_thoughts.append)
+    assert "".join(anth_thoughts) == "Plan: check cache."
+    assert res_a.thinking == "Plan: check cache."
+    assert "".join(anth_texts) == "Done."
+    assert res_a.usage.cached_tokens == 900 and res_a.usage.input_tokens == 1000 and res_a.usage.kv_hit_pct == 90.0
+
+    # 2. OpenAI-compat: reasoning_content + cache_read_input_tokens gateway fallback
+    oai_sse = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"Step 1. "}}]}\n\n'
+        b'data: {"choices":[{"delta":{"reasoning_content":"Step 2."}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"Answer"},"finish_reason":"stop"}]}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":10,"cache_read_input_tokens":150}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    oai_thoughts: list[str] = []
+    res_o = HttpLLMClient(
+        RootConfig(provider="openai_compat", model="deepseek-r1"),
+        api_key="test-key",
+        transport=lambda *_a: (200, oai_sse),
+    ).complete_stream(_sample_req(), on_thinking=oai_thoughts.append)
+    assert "".join(oai_thoughts) == "Step 1. Step 2."
+    assert res_o.text == "Answer" and res_o.usage.cached_tokens == 150 and res_o.usage.kv_hit_pct == 75.0
+
+    # 3. Gemini: thought=true parts emit on_thinking without leaking into visible text
+    gem_sse = (
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Reasoning ","thought":true}]}}]}\n\n'
+        b'data: {"candidates":[{"content":{"parts":[{"text":"trace","thought":true},{"text":"Visible"}]}}],'
+        b'"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":5,"cachedContentTokenCount":80}}\n\n'
+    )
+    gem_thoughts: list[str] = []
+    gem_texts: list[str] = []
+    res_g = HttpLLMClient(
+        RootConfig(provider="gemini", model="gemini-2.5-pro"),
+        api_key="test-key",
+        transport=lambda *_a: (200, gem_sse),
+    ).complete_stream(_sample_req(), on_text=gem_texts.append, on_thinking=gem_thoughts.append)
+    assert "".join(gem_thoughts) == "Reasoning trace"
+    assert "".join(gem_texts) == "Visible"
+    assert res_g.text == "Visible" and res_g.usage.cached_tokens == 80 and res_g.usage.kv_hit_pct == 80.0
+
+
+def test_kernel_emits_scrubbed_thinking_delta_and_kv_counters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "sk-cot-secret-0123456789abcdef012345"
+    monkeypatch.setenv("EVI_ROOT_API_KEY", secret)
+    home = init_evi_home(tmp_path / "node").home
+
+    class _ThinkingLLM:
+        def complete(self, request: LLMRequest) -> LLMResponse:
+            return LLMResponse("ok", (), USAGE)
+
+        def complete_stream(
+            self,
+            request: LLMRequest,
+            *,
+            on_text: Callable[[str], None] | None = None,
+            on_thinking: Callable[[str], None] | None = None,
+            cancel: threading.Event | None = None,
+        ) -> LLMResponse:
+            if on_thinking is not None:
+                on_thinking(f"Checking secret {secret} and state.")
+            if on_text is not None:
+                on_text("Reply text")
+            return LLMResponse("Reply text", (), USAGE, "end_turn", f"Checking secret {secret} and state.")
+
+    seen: list[StreamEvent] = []
+    with open_runtime(home, llm=_ThinkingLLM(), owner="service") as rt, serve_ui(rt, port=0) as (
+        port, token_path, tick
+    ):
+        orig = rt.event_sink
+
+        def tap(ev: StreamEvent) -> None:
+            seen.append(ev)
+            if orig is not None:
+                orig(ev)
+
+        rt.event_sink = tap
+        token = token_path.read_text(encoding="utf-8").strip()
+        st, _, _ = _http_json(port, "POST", "/api/v1/chat", token=token, body={"text": "Think"})
+        assert st == 202
+        rt.pump()
+        tick()
+
+        thoughts = [ev.data["text"] for ev in seen if ev.kind == "thinking_delta"]
+        assert len(thoughts) == 1
+        assert secret not in thoughts[0]
+        assert "Checking secret" in thoughts[0]
+
+        st, _, state = _http_json(port, "GET", "/api/v1/state", token=token)
+        assert st == 200
+        assert "cached_tokens" in state and "reasoning_tokens" in state
+

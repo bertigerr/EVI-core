@@ -298,9 +298,10 @@ class HttpLLMClient:
         request: LLMRequest,
         *,
         on_text: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
         cancel: threading.Event | None = None,
     ) -> LLMResponse:
-        """Stream provider SSE text deltas via on_text; commit and return only the completed response."""
+        """Stream provider SSE text & thinking deltas; commit and return only the completed response."""
         if cancel is not None and cancel.is_set():
             raise TurnCancelledError("Turn cancelled by operator")
         request = self._normalize_request(request)
@@ -308,26 +309,38 @@ class HttpLLMClient:
             validate_endpoint_url(self.config.base_url, allow_insecure_http=self.config.allow_insecure_http)
         if self.config.provider == "chatgpt":
             return _complete_plan_stream(
-                self.config, request, self._transport, self._timeout_sec, on_text=on_text, cancel=cancel
+                self.config,
+                request,
+                self._transport,
+                self._timeout_sec,
+                on_text=on_text,
+                on_thinking=on_thinking,
+                cancel=cancel,
             )
         key = self._key if self._key is not None else resolve_secret_ref(self.config.api_key_ref)
         if self.config.provider == "anthropic":
             url, headers, payload = self._build_anthropic(request, key)
             headers["accept"] = "text/event-stream"
             payload["stream"] = True
-            return self._stream_anthropic(url, headers, payload, on_text=on_text, cancel=cancel)
+            return self._stream_anthropic(
+                url, headers, payload, on_text=on_text, on_thinking=on_thinking, cancel=cancel
+            )
         if self.config.provider == "openai_compat":
             url, headers, payload = self._build_openai_compat(request, key)
             headers["accept"] = "text/event-stream"
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
-            return self._stream_openai_compat(url, headers, payload, on_text=on_text, cancel=cancel)
+            return self._stream_openai_compat(
+                url, headers, payload, on_text=on_text, on_thinking=on_thinking, cancel=cancel
+            )
         if self.config.provider == "gemini":
             url, headers, payload = self._build_gemini(request, key)
             if url.endswith(":generateContent"):
                 url = url.removesuffix(":generateContent") + ":streamGenerateContent?alt=sse"
             headers["accept"] = "text/event-stream"
-            return self._stream_gemini(url, headers, payload, on_text=on_text, cancel=cancel)
+            return self._stream_gemini(
+                url, headers, payload, on_text=on_text, on_thinking=on_thinking, cancel=cancel
+            )
         raise LLMError(f"Unsupported provider: {self.config.provider!r}")
 
     def _run_stream(
@@ -388,9 +401,11 @@ class HttpLLMClient:
         payload: Mapping[str, Any],
         *,
         on_text: Callable[[str], None] | None,
+        on_thinking: Callable[[str], None] | None,
         cancel: threading.Event | None,
     ) -> LLMResponse:
         texts: list[str] = []
+        thoughts: list[str] = []
         blocks: dict[int, dict[str, Any]] = {}
         usage_raw: dict[str, Any] = {}
         stop_reason = ""
@@ -405,7 +420,7 @@ class HttpLLMClient:
                 stream_error.append(str(err.get("message") or err.get("type") or "stream error"))
             elif kind == "message_start":
                 msg = _as_map(ev.get("message"))
-                usage_raw.update(_as_map(msg.get("usage")))
+                _merge_usage(usage_raw, _as_map(msg.get("usage")))
             elif kind == "content_block_start":
                 idx = int(ev.get("index", len(blocks)))
                 blk = _as_map(ev.get("content_block"))
@@ -423,6 +438,12 @@ class HttpLLMClient:
                         texts.append(initial)
                         if on_text is not None:
                             on_text(initial)
+                elif btype == "thinking":
+                    initial = str(blk.get("thinking", ""))
+                    if initial:
+                        thoughts.append(initial)
+                        if on_thinking is not None:
+                            on_thinking(initial)
             elif kind == "content_block_delta":
                 idx = int(ev.get("index", 0))
                 delta = _as_map(ev.get("delta"))
@@ -433,13 +454,19 @@ class HttpLLMClient:
                         texts.append(piece)
                         if on_text is not None:
                             on_text(piece)
+                elif dtype == "thinking_delta":
+                    piece = str(delta.get("thinking", ""))
+                    if piece:
+                        thoughts.append(piece)
+                        if on_thinking is not None:
+                            on_thinking(piece)
                 elif dtype == "input_json_delta" and idx in blocks:
                     blocks[idx]["parts"].append(str(delta.get("partial_json", "")))
             elif kind == "message_delta":
                 delta = _as_map(ev.get("delta"))
                 if delta.get("stop_reason"):
                     stop_reason = str(delta["stop_reason"])
-                usage_raw.update(_as_map(ev.get("usage")))
+                _merge_usage(usage_raw, _as_map(ev.get("usage")))
 
         acc = _SSEBlockAccumulator(on_event)
         status, ctype, raw = self._run_stream(url, headers, payload, on_line=acc.feed, cancel=cancel)
@@ -447,6 +474,8 @@ class HttpLLMClient:
             _raise_http_error("anthropic", status, raw)
         if ctype.startswith("application/json") or raw.lstrip().startswith(b"{"):
             res = self._parse_anthropic(self._parse_json_object(raw, "anthropic"))
+            if res.thinking and on_thinking is not None:
+                on_thinking(res.thinking)
             if res.text and on_text is not None:
                 on_text(res.text)
             return res
@@ -469,7 +498,7 @@ class HttpLLMClient:
             output_tokens=int(usage_raw.get("output_tokens", 0) or 0),
             context_window_tokens=self.config.context_window_tokens,
         )
-        return LLMResponse("".join(texts), tuple(calls), usage, stop_reason)
+        return LLMResponse("".join(texts), tuple(calls), usage, stop_reason, "".join(thoughts))
 
     def _stream_openai_compat(
         self,
@@ -478,9 +507,11 @@ class HttpLLMClient:
         payload: Mapping[str, Any],
         *,
         on_text: Callable[[str], None] | None,
+        on_thinking: Callable[[str], None] | None,
         cancel: threading.Event | None,
     ) -> LLMResponse:
         texts: list[str] = []
+        thoughts: list[str] = []
         tool_acc: dict[int, dict[str, Any]] = {}
         usage_raw: dict[str, Any] = {}
         finish_reason = ""
@@ -489,7 +520,7 @@ class HttpLLMClient:
             nonlocal finish_reason
             ev = _parse_sse_json(raw_data, "openai_compat")
             if isinstance(ev.get("usage"), Mapping):
-                usage_raw.update(_as_map(ev.get("usage")))
+                _merge_usage(usage_raw, _as_map(ev.get("usage")))
             choices = _as_list(ev.get("choices"))
             if not choices or not isinstance(choices[0], Mapping):
                 return
@@ -497,6 +528,11 @@ class HttpLLMClient:
             if first.get("finish_reason"):
                 finish_reason = str(first["finish_reason"])
             delta = _as_map(first.get("delta"))
+            thought = _extract_reasoning_text(delta)
+            if thought:
+                thoughts.append(thought)
+                if on_thinking is not None:
+                    on_thinking(thought)
             content = delta.get("content")
             if isinstance(content, str) and content:
                 texts.append(content)
@@ -521,6 +557,8 @@ class HttpLLMClient:
             _raise_http_error("openai_compat", status, raw)
         if ctype.startswith("application/json") or raw.lstrip().startswith(b"{"):
             res = self._parse_openai_compat(self._parse_json_object(raw, "openai_compat"))
+            if res.thinking and on_thinking is not None:
+                on_thinking(res.thinking)
             if res.text and on_text is not None:
                 on_text(res.text)
             return res
@@ -530,21 +568,21 @@ class HttpLLMClient:
             for _, slot in sorted(tool_acc.items())
             if slot["name"]
         ]
-        cached = _counter(_as_map(usage_raw.get("prompt_tokens_details")).get("cached_tokens"))
-        if cached is None:
-            cached = _counter(usage_raw.get("prompt_cache_hit_tokens"))
+        cached = _extract_openai_cached(usage_raw)
         prompt_tok = int(
-            usage_raw.get("prompt_tokens") or ((cached or 0) + int(usage_raw.get("prompt_cache_miss_tokens") or 0))
+            usage_raw.get("prompt_tokens")
+            or usage_raw.get("input_tokens")
+            or ((cached or 0) + int(usage_raw.get("prompt_cache_miss_tokens") or 0))
         )
         usage = UsageStats.compute(
             reported=bool(usage_raw),
             reasoning_tokens=_counter(_as_map(usage_raw.get("completion_tokens_details")).get("reasoning_tokens")),
             input_tokens=prompt_tok,
             cached_tokens=cached,
-            output_tokens=int(usage_raw.get("completion_tokens", 0) or 0),
+            output_tokens=int(usage_raw.get("completion_tokens", 0) or usage_raw.get("output_tokens", 0) or 0),
             context_window_tokens=self.config.context_window_tokens,
         )
-        return LLMResponse("".join(texts), tuple(calls), usage, finish_reason)
+        return LLMResponse("".join(texts), tuple(calls), usage, finish_reason, "".join(thoughts))
 
     def _stream_gemini(
         self,
@@ -553,9 +591,11 @@ class HttpLLMClient:
         payload: Mapping[str, Any],
         *,
         on_text: Callable[[str], None] | None,
+        on_thinking: Callable[[str], None] | None,
         cancel: threading.Event | None,
     ) -> LLMResponse:
         texts: list[str] = []
+        thoughts: list[str] = []
         calls: list[ToolCall] = []
         meta: dict[str, Any] = {}
         finish_reason = ""
@@ -564,7 +604,7 @@ class HttpLLMClient:
             nonlocal finish_reason
             ev = _parse_sse_json(raw_data, "gemini")
             if isinstance(ev.get("usageMetadata"), Mapping):
-                meta.update(_as_map(ev.get("usageMetadata")))
+                _merge_usage(meta, _as_map(ev.get("usageMetadata")))
             cands = _as_list(ev.get("candidates"))
             if not cands or not isinstance(cands[0], Mapping):
                 return
@@ -574,12 +614,17 @@ class HttpLLMClient:
             for part in _as_list(_as_map(first.get("content")).get("parts")):
                 if not isinstance(part, Mapping):
                     continue
-                if "text" in part and not part.get("thought"):
+                if "text" in part:
                     piece = str(part["text"])
                     if piece:
-                        texts.append(piece)
-                        if on_text is not None:
-                            on_text(piece)
+                        if part.get("thought"):
+                            thoughts.append(piece)
+                            if on_thinking is not None:
+                                on_thinking(piece)
+                        else:
+                            texts.append(piece)
+                            if on_text is not None:
+                                on_text(piece)
                 fc = part.get("functionCall")
                 if isinstance(fc, Mapping):
                     calls.append(
@@ -597,6 +642,8 @@ class HttpLLMClient:
             _raise_http_error("gemini", status, raw)
         if ctype.startswith("application/json") or raw.lstrip().startswith(b"{"):
             res = self._parse_gemini(self._parse_json_object(raw, "gemini"))
+            if res.thinking and on_thinking is not None:
+                on_thinking(res.thinking)
             if res.text and on_text is not None:
                 on_text(res.text)
             return res
@@ -609,7 +656,7 @@ class HttpLLMClient:
             output_tokens=int(meta.get("candidatesTokenCount", 0) or 0),
             context_window_tokens=self.config.context_window_tokens,
         )
-        return LLMResponse("".join(texts), tuple(calls), usage, finish_reason)
+        return LLMResponse("".join(texts), tuple(calls), usage, finish_reason, "".join(thoughts))
 
     def _parse_json_object(self, raw: bytes, provider: str) -> Mapping[str, Any]:
         text = raw.decode("utf-8", errors="replace")
@@ -691,12 +738,14 @@ class HttpLLMClient:
         return url, headers, payload
 
     def _parse_anthropic(self, data: Mapping[str, Any]) -> LLMResponse:
-        texts, calls = [], []
+        texts, thoughts, calls = [], [], []
         for blk in _as_list(data.get("content")):
             if not isinstance(blk, Mapping):
                 continue
             if blk.get("type") == "text":
                 texts.append(str(blk.get("text", "")))
+            elif blk.get("type") == "thinking":
+                thoughts.append(str(blk.get("thinking", "")))
             elif blk.get("type") == "tool_use":
                 calls.append(
                     ToolCall(str(blk.get("id", "")), str(blk.get("name", "")), dict(_as_map(blk.get("input")))))
@@ -709,7 +758,13 @@ class HttpLLMClient:
             input_tokens=uncached + (c_write or 0) + (c_read or 0), cached_tokens=c_read, cache_write_tokens=c_write,
             output_tokens=int(u.get("output_tokens", 0) or 0), context_window_tokens=self.config.context_window_tokens
         )
-        return LLMResponse("\n".join(p for p in texts if p), tuple(calls), usage, str(data.get("stop_reason", "")))
+        return LLMResponse(
+            "\n".join(p for p in texts if p),
+            tuple(calls),
+            usage,
+            str(data.get("stop_reason", "")),
+            "\n".join(p for p in thoughts if p),
+        )
 
     def _build_openai_compat(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
         b = (self.config.base_url or "https://api.openai.com/v1").rstrip("/")
@@ -756,6 +811,7 @@ class HttpLLMClient:
         first = _as_map(choices[0]) if choices else {}
         msg = _as_map(first.get("message"))
         text = str(msg["content"]) if msg.get("content") is not None else ""
+        thought = _extract_reasoning_text(msg)
         calls: list[ToolCall] = []
         for idx, item in enumerate(_as_list(msg.get("tool_calls"))):
             if not isinstance(item, Mapping):
@@ -765,16 +821,19 @@ class HttpLLMClient:
             args = dict(raw_args) if isinstance(raw_args, Mapping) else _safe_json_obj(raw_args)
             calls.append(ToolCall(str(item.get("id") or f"call_{idx}"), str(fn.get("name", "")), args))
         u = _as_map(data.get("usage"))
-        cached = _counter(_as_map(u.get("prompt_tokens_details")).get("cached_tokens"))
-        if cached is None:
-            cached = _counter(u.get("prompt_cache_hit_tokens"))
-        prompt_tok = int(u.get("prompt_tokens") or ((cached or 0) + int(u.get("prompt_cache_miss_tokens") or 0)))
+        cached = _extract_openai_cached(u)
+        prompt_tok = int(
+            u.get("prompt_tokens")
+            or u.get("input_tokens")
+            or ((cached or 0) + int(u.get("prompt_cache_miss_tokens") or 0))
+        )
         usage = UsageStats.compute(
             reported=bool(u),
             reasoning_tokens=_counter(_as_map(u.get("completion_tokens_details")).get("reasoning_tokens")),
-            input_tokens=prompt_tok, cached_tokens=cached, output_tokens=int(u.get("completion_tokens", 0) or 0),
+            input_tokens=prompt_tok, cached_tokens=cached,
+            output_tokens=int(u.get("completion_tokens", 0) or u.get("output_tokens", 0) or 0),
             context_window_tokens=self.config.context_window_tokens)
-        return LLMResponse(text, tuple(calls), usage, str(first.get("finish_reason", "")))
+        return LLMResponse(text, tuple(calls), usage, str(first.get("finish_reason", "")), thought)
 
     def _build_gemini(self, req: LLMRequest, api_key: str) -> tuple[str, dict[str, str], dict[str, Any]]:
         b, mid = (
@@ -818,12 +877,15 @@ class HttpLLMClient:
     def _parse_gemini(self, data: Mapping[str, Any]) -> LLMResponse:
         cands = _as_list(data.get("candidates"))
         first = _as_map(cands[0]) if cands else {}
-        texts, calls = [], []
+        texts, thoughts, calls = [], [], []
         for idx, part in enumerate(_as_list(_as_map(first.get("content")).get("parts"))):
             if not isinstance(part, Mapping):
                 continue
-            if "text" in part and not part.get("thought"):
-                texts.append(str(part["text"]))
+            if "text" in part:
+                if part.get("thought"):
+                    thoughts.append(str(part["text"]))
+                else:
+                    texts.append(str(part["text"]))
             fc = part.get("functionCall")
             if isinstance(fc, Mapping):
                 calls.append(
@@ -838,7 +900,13 @@ class HttpLLMClient:
             reasoning_tokens=_counter(meta.get("thoughtsTokenCount")),
             output_tokens=int(meta.get("candidatesTokenCount", 0) or 0),
             context_window_tokens=self.config.context_window_tokens)
-        return LLMResponse("\n".join(p for p in texts if p), tuple(calls), usage, str(first.get("finishReason", "")))
+        return LLMResponse(
+            "\n".join(p for p in texts if p),
+            tuple(calls),
+            usage,
+            str(first.get("finishReason", "")),
+            "\n".join(p for p in thoughts if p),
+        )
 
 def _append_gemini_user_parts(contents: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
     if contents and contents[-1]["role"] == "user":
@@ -1085,6 +1153,7 @@ def _completed(raw: bytes) -> dict[str, Any]:
 
 def _plan_response(data: dict[str, Any], window: int) -> LLMResponse:
     texts: list[str] = []
+    thoughts: list[str] = []
     calls: list[ToolCall] = []
     signature = ""
     for item in data["output"]:
@@ -1096,6 +1165,9 @@ def _plan_response(data: dict[str, Any], window: int) -> LLMResponse:
                     texts.append(part["refusal"])
         elif item["type"] == "reasoning":
             signature = item.get("encrypted_content") or ""
+            for part in _as_list(item.get("summary")):
+                if isinstance(part, Mapping) and isinstance(part.get("text"), str) and part["text"]:
+                    thoughts.append(part["text"])
         elif item["type"] == "function_call":
             args = json.loads(item["arguments"])
             if (item.get("namespace", "evi") != "evi" or not isinstance(args, dict)
@@ -1115,11 +1187,11 @@ def _plan_response(data: dict[str, Any], window: int) -> LLMResponse:
         context_window_tokens=window,
         reported=usage.get("input_tokens") is not None and usage.get("output_tokens") is not None,
     )
-    return LLMResponse("\n".join(texts), tuple(calls), stats, "completed")
+    return LLMResponse("\n".join(texts), tuple(calls), stats, "completed", "\n\n".join(thoughts))
 
 
 def _complete_plan(config: RootConfig, request: LLMRequest, send: TransportFn, timeout: float) -> LLMResponse:
-    return _complete_plan_stream(config, request, send, timeout, on_text=None, cancel=None)
+    return _complete_plan_stream(config, request, send, timeout, on_text=None, on_thinking=None, cancel=None)
 
 
 def _complete_plan_stream(
@@ -1129,6 +1201,7 @@ def _complete_plan_stream(
     timeout: float,
     *,
     on_text: Callable[[str], None] | None,
+    on_thinking: Callable[[str], None] | None,
     cancel: threading.Event | None,
 ) -> LLMResponse:
     if cancel is not None and cancel.is_set():
@@ -1146,14 +1219,24 @@ def _complete_plan_stream(
     payload = json.dumps(body, ensure_ascii=False).encode()
     completed: list[dict[str, Any]] = []
     plan_err: list[LLMError] = []
+    saw_thinking = False
 
     def on_event(raw_data: bytes) -> None:
+        nonlocal saw_thinking
         event = json.loads(raw_data)
         kind = event.get("type")
         if kind == "response.output_text.delta":
             delta = event.get("delta")
             if isinstance(delta, str) and delta and on_text is not None:
                 on_text(delta)
+        elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            delta = event.get("delta")
+            if isinstance(delta, str) and delta and on_thinking is not None:
+                saw_thinking = True
+                on_thinking(delta)
+        elif kind == "response.reasoning_summary_part.added":
+            if saw_thinking and on_thinking is not None:
+                on_thinking("\n\n")
         elif kind in ("response.failed", "response.incomplete", "error"):
             error = event.get("response", event).get("error") or event
             plan_err.append(_plan_error(200, error.get("code", "")))
@@ -1168,7 +1251,7 @@ def _complete_plan_stream(
     if (
         send is _DEFAULT_TRANSPORT
         and stdlib_http_transport is _DEFAULT_TRANSPORT
-        and (on_text is not None or cancel is not None)
+        and (on_text is not None or on_thinking is not None or cancel is not None)
     ):
         status, _, raw = stdlib_http_stream(
             "POST", RESOURCE + "/responses", headers, payload, timeout, on_line=acc.feed, cancel=cancel
@@ -1191,12 +1274,87 @@ def _complete_plan_stream(
         if plan_err:
             raise plan_err[0]
         if not completed:
-            return _plan_response(_completed(raw), config.context_window_tokens)
-        return _plan_response(completed[-1], config.context_window_tokens)
+            res = _plan_response(_completed(raw), config.context_window_tokens)
+        else:
+            res = _plan_response(completed[-1], config.context_window_tokens)
+        if not saw_thinking and res.thinking and on_thinking is not None:
+            on_thinking(res.thinking)
+        return res
     except LLMError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         raise LLMError("Invalid ChatGPT response") from None
+
+
+_PRESERVE_POSITIVE_USAGE_KEYS = frozenset({
+    "input_tokens",
+    "prompt_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "cached_tokens",
+    "prompt_cache_hit_tokens",
+    "cachedContentTokenCount",
+    "promptTokenCount",
+})
+
+
+def _merge_usage(dst: dict[str, Any], src: Mapping[str, Any]) -> None:
+    """Merge incremental SSE usage objects without letting trailing nulls/zeros clobber earlier counters."""
+    for key, val in src.items():
+        if val is None:
+            continue
+        if isinstance(val, Mapping):
+            existing = dst.get(key)
+            if isinstance(existing, dict):
+                _merge_usage(existing, val)
+            else:
+                nested: dict[str, Any] = {}
+                _merge_usage(nested, val)
+                if nested:
+                    dst[key] = nested
+            continue
+        if (
+            key in _PRESERVE_POSITIVE_USAGE_KEYS
+            and type(val) is int
+            and val == 0
+            and type(dst.get(key)) is int
+            and dst[key] > 0
+        ):
+            continue
+        dst[key] = val
+
+
+def _extract_openai_cached(usage_raw: Mapping[str, Any]) -> int | None:
+    for candidate in (
+        _as_map(usage_raw.get("prompt_tokens_details")).get("cached_tokens"),
+        _as_map(usage_raw.get("input_tokens_details")).get("cached_tokens"),
+        usage_raw.get("prompt_cache_hit_tokens"),
+        usage_raw.get("cache_read_input_tokens"),
+    ):
+        val = _counter(candidate)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_reasoning_text(container: Mapping[str, Any]) -> str:
+    for key in ("reasoning_content", "reasoning"):
+        val = container.get(key)
+        if isinstance(val, str) and val:
+            return val
+    details = container.get("reasoning_details")
+    if isinstance(details, list):
+        parts: list[str] = []
+        for item in details:
+            if not isinstance(item, Mapping):
+                continue
+            for field in ("text", "summary"):
+                piece = item.get(field)
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+        if parts:
+            return "".join(parts)
+    return ""
 
 
 def _counter(value: object) -> int | None:

@@ -12,7 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -490,7 +490,38 @@ def diagnose_harness_binary(cmd0: str) -> str:
     return "available (bwrap-ready)" if resolved else "installed on host (unusable in bwrap)"
 
 
-def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: Path | None) -> list[str]:
+def evi_sdk_dir() -> Path | None:
+    """Return the read-only directory holding the single-file stdlib evi_tool Micro-SDK."""
+    cand = Path(__file__).resolve().parent / "sdk"
+    if cand.is_dir() and not cand.is_symlink() and (cand / "evi_tool.py").is_file():
+        return cand
+    return None
+
+
+def _bwrap_sdk_site_dirs() -> tuple[str, ...]:
+    """Return existing /usr/local Python site/dist-packages dirs visible to `python3 -I`."""
+    base = Path("/usr/local/lib")
+    if not base.is_dir():
+        return ()
+    found: list[str] = []
+    for pat in ("python3.*/dist-packages", "python3.*/site-packages"):
+        for cand in sorted(base.glob(pat)):
+            if cand.is_dir() and not cand.is_symlink():
+                found.append(str(cand))
+    return tuple(found)
+
+
+def worker_command(
+    argv: list[str],
+    work: Path,
+    env: dict[str, str],
+    *,
+    socket: Path | None,
+    tool_dir: Path | None = None,
+    sdk_dir: Path | None = None,
+    inbox_files: Sequence[tuple[Path, str]] = (),
+    outbox_dir: Path | None = None,
+) -> list[str]:
     """Minimal Linux root. No host home, host /tmp, network or parent processes."""
     binary = shutil.which("bwrap")
     if not binary:
@@ -510,6 +541,40 @@ def worker_command(argv: list[str], work: Path, env: dict[str, str], *, socket: 
         WORKBENCH_RUNTIME="/scratch",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    if tool_dir is not None:
+        tool_res = tool_dir.resolve()
+        if tool_dir.is_symlink() or not tool_res.is_dir():
+            raise SandboxViolationError("Invalid tool directory for sandbox bind")
+        args.extend(["--ro-bind", str(tool_res), "/tool"])
+        env["EVI_TOOL_DIR"] = "/tool"
+    if sdk_dir is not None:
+        sdk_res = sdk_dir.resolve()
+        if sdk_dir.is_symlink() or not sdk_res.is_dir():
+            raise SandboxViolationError("Invalid SDK directory for sandbox bind")
+        args.extend(["--ro-bind", str(sdk_res), "/opt/evi-sdk"])
+        env["EVI_SDK_DIR"] = "/opt/evi-sdk"
+        sdk_mod = sdk_res / "evi_tool.py"
+        if sdk_mod.is_file() and not sdk_mod.is_symlink():
+            for site_dir in _bwrap_sdk_site_dirs():
+                args.extend([
+                    "--tmpfs", site_dir,
+                    "--ro-bind", str(sdk_mod), f"{site_dir}/evi_tool.py",
+                    "--remount-ro", site_dir,
+                ])
+    if inbox_files:
+        args.extend(["--tmpfs", "/inbox"])
+        for src_path, inbox_name in inbox_files:
+            src_res = src_path.resolve()
+            if src_path.is_symlink() or not src_res.is_file():
+                raise SandboxViolationError(f"Invalid inbox file: {inbox_name!r}")
+            args.extend(["--ro-bind", str(src_res), f"/inbox/{inbox_name}"])
+        env["EVI_INBOX"] = "/inbox"
+    if outbox_dir is not None:
+        out_res = outbox_dir.resolve()
+        if outbox_dir.is_symlink() or not out_res.is_dir():
+            raise SandboxViolationError("Invalid outbox directory for sandbox bind")
+        args.extend(["--bind", str(out_res), "/outbox"])
+        env["EVI_OUTBOX"] = "/outbox"
     effective_argv = list(argv)
     if effective_argv:
         mapped_cmd, extra_binds = resolve_bwrap_executable(effective_argv[0])
@@ -549,6 +614,10 @@ def broker_bwrap_command(
     env: dict[str, str],
     allowed_cred_files: Iterable[str] | None = None,
     extra_ro_paths: Iterable[Path] = (),
+    sdk_dir: Path | None = None,
+    target_work: Path | None = None,
+    inbox_files: Sequence[tuple[Path, str]] = (),
+    outbox_dir: Path | None = None,
 ) -> list[str]:
     """Networked-but-FS-jailed bwrap for brokered skills: no host $HOME, ~/.ssh, or $EVI_HOME."""
     binary = shutil.which("bwrap")
@@ -588,15 +657,50 @@ def broker_bwrap_command(
         if extra_p.exists() and not extra_p.is_symlink():
             res = extra_p.resolve()
             args.extend(["--ro-bind", str(res), str(res)])
-    # Also bind Python virtualenv/interpreter prefix RO when running inside a venv outside /usr.
+    if sdk_dir is not None:
+        sdk_res = sdk_dir.resolve()
+        if sdk_dir.is_symlink() or not sdk_res.is_dir():
+            raise SandboxViolationError("Invalid SDK directory for broker bind")
+        args.extend(["--ro-bind", str(sdk_res), "/opt/evi-sdk"])
+        existing_pp = env.get("PYTHONPATH", "").strip()
+        env["PYTHONPATH"] = f"{existing_pp}:/opt/evi-sdk" if existing_pp else "/opt/evi-sdk"
+    if target_work is not None:
+        tw_res = target_work.resolve()
+        if target_work.is_symlink() or not tw_res.is_dir():
+            raise SandboxViolationError("Invalid target workbench copy for broker bind")
+        args.extend(["--ro-bind", str(tw_res), "/work"])
+        env["EVI_WORK"] = "/work"
+    if inbox_files:
+        args.extend(["--tmpfs", "/inbox"])
+        for src_path, inbox_name in inbox_files:
+            src_res = src_path.resolve()
+            if src_path.is_symlink() or not src_res.is_file():
+                raise SandboxViolationError(f"Invalid inbox file: {inbox_name!r}")
+            args.extend(["--ro-bind", str(src_res), f"/inbox/{inbox_name}"])
+        env["EVI_INBOX"] = "/inbox"
+    if outbox_dir is not None:
+        out_res = outbox_dir.resolve()
+        if outbox_dir.is_symlink() or not out_res.is_dir():
+            raise SandboxViolationError("Invalid outbox directory for broker bind")
+        args.extend(["--bind", str(out_res), "/outbox"])
+        env["EVI_OUTBOX"] = "/outbox"
+    # Also bind Python virtualenv and non-system interpreter prefix RO so brokered scripts execute in bwrap.
     if argv:
-        runner_res = Path(argv[0]).resolve() if Path(argv[0]).exists() else None
-        if runner_res is not None and not _in_bwrap_system_roots(runner_res):
-            venv_root = runner_res.parent.parent
-            if (venv_root / "pyvenv.cfg").is_file() and venv_root.is_dir():
-                args.extend(["--ro-bind", str(venv_root), str(venv_root)])
-            else:
-                args.extend(["--ro-bind", str(runner_res), str(runner_res)])
+        runner_raw = Path(argv[0])
+        if runner_raw.exists():
+            venv_root = runner_raw.parent.parent
+            if (venv_root / "pyvenv.cfg").is_file() and venv_root.is_dir() and not _in_bwrap_system_roots(venv_root):
+                venv_res = venv_root.resolve()
+                args.extend(["--ro-bind", str(venv_res), str(venv_res)])
+                if str(venv_root) != str(venv_res):
+                    args.extend(["--ro-bind", str(venv_res), str(venv_root)])
+            runner_res = runner_raw.resolve()
+            if not _in_bwrap_system_roots(runner_res):
+                interp_prefix = runner_res.parent.parent
+                if (interp_prefix / "lib").is_dir() and interp_prefix.is_dir():
+                    args.extend(["--ro-bind", str(interp_prefix), str(interp_prefix)])
+                else:
+                    args.extend(["--ro-bind", str(runner_res), str(runner_res)])
     args.extend(["--chdir", str(entry_res.parent)])
     env.update(HOME=str(scratch_res), TMPDIR="/scratch", WORKBENCH_RUNTIME=str(rt_res))
     return [*args, "--", *argv]

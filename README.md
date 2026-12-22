@@ -117,6 +117,7 @@ EVI is designed for **one trusted user**. It requires SQLite 3.35+ with FTS5 and
 - **[Operations & Diagnostics](docs/OPERATIONS.md)** — offline wheel install, ChatGPT plan auth, Telegram bridge, bug/crash reports, `--verbose` pilot diagnostics, watches, context authorization and budget ledger.
 - **[Workers, Sandboxing & Contracts](docs/WORKERS.md)** — first workbench task, worker profiles, `bwrap` isolation & operating boundaries, approval table, and local task/output contracts.
 - **[Local HTTP+SSE UI API](docs/UI_API.md)** — `evi up --ui` streaming API on `127.0.0.1` for custom UIs and clients.
+- **[Workbench Micro-SDK (`evi_tool`)](docs/WORKBENCH_SDK.md)** — `evi workbench init / skill-new / check`, declarative `skill.toml`, `/tool` vs `/work` & `/inbox`↔`/outbox` contracts, and the single-file `evi_tool.py` helper.
 - **[Tools, Skills & MCP](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md)** — custom tools, Agent Skills, broker permissions and local MCP stdio examples.
 - **[Workstation & Document Toolbox (`EVI-workstation`)](https://github.com/bertigerr/EVI-workstation)** — official multi-account, self-hosted-ready workbench for email, messengers, issue trackers, wikis, source code hosting, plus offline `pdf-reader` / `doc-reader` skills.
 - **[Web client (`EVI-ui`)](https://github.com/bertigerr/EVI-ui)** — zero-build Vector Holo-HUD browser/PWA client for chat, tasks, models and Workstation cards. Start the API with `evi up --ui`.

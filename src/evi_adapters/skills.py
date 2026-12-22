@@ -40,6 +40,7 @@ _MAX_SKILL_MD_BYTES = 32_000
 _MAX_SCRIPT_BYTES = 64_000
 _BANNED_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
 _BANNED_IMPORTS = frozenset({"ctypes", "_ctypes", "importlib", "pty", "marshal", "pickle", "shelve", "builtins"})
+_ALLOWED_SDK_IMPORTS = frozenset({"evi_tool"})
 _NET_IMPORTS = frozenset({"urllib", "http", "socket", "ssl", "imaplib", "smtplib", "ftplib", "poplib", "xmlrpc"})
 _FS_WRITE_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "replace", "rename"})
 
@@ -63,7 +64,8 @@ Return STRICT JSON only (no prose outside the JSON object) with this exact schem
 }
 
 Hard rules:
-1. script_py MUST use Python 3.12 standard library ONLY (zero third-party imports).
+1. script_py MUST use Python 3.12 standard library ONLY (plus optional `import evi_tool` Micro-SDK helpers
+   `resolve_input`, `write_outbox_text`, `card_item`, `emit_card`, `fail`, `signal`; zero third-party imports).
 2. Parse explicit sys.argv arguments cleanly. NEVER use shell=True, os.system, os.popen, eval, or exec.
 3. Keep output concise, deterministic, and secret-free. Exit 0 on success and non-zero with clear stderr on error.
 4. SKILL.md MUST start with YAML frontmatter containing `name:` and a concise single-line `description:`,
@@ -190,13 +192,13 @@ def _validate_script_py(script_py: str, scrubber: SecretScrubber) -> str:
                 top = alias.name.split(".")[0]
                 if top in _BANNED_IMPORTS:
                     raise ValueError(f"Disallowed module import in compiled skill: {top!r}")
-                if top not in stdlib_mods:
+                if top not in stdlib_mods and top not in _ALLOWED_SDK_IMPORTS:
                     raise ValueError(f"Non-stdlib import rejected in compiled skill: {top!r}")
         elif isinstance(node, ast.ImportFrom) and node.module:
             top = node.module.split(".")[0]
             if top in _BANNED_IMPORTS:
                 raise ValueError(f"Disallowed module import in compiled skill: {top!r}")
-            if node.level == 0 and top not in stdlib_mods:
+            if node.level == 0 and top not in stdlib_mods and top not in _ALLOWED_SDK_IMPORTS:
                 raise ValueError(f"Non-stdlib import rejected in compiled skill: {top!r}")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BANNED_BUILTINS:

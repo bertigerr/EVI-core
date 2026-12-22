@@ -28,6 +28,7 @@ from evi.sandbox import (
     build_sanitized_env,
     copy_workspace,
     ensure_within_directory,
+    evi_sdk_dir,
     load_workbench_credentials,
     probe_bwrap_namespaces,
     resolve_workbench_secrets_dir,
@@ -112,6 +113,11 @@ def run_brokered_skill(
     broker_sandbox: str = "auto",
     allowed_cred_files: Sequence[str] | None = None,
     egress_allowlist: Sequence[str] = (),
+    target_workbench: WorkbenchManifest | None = None,
+    evi_home: Path | None = None,
+    hidden_secret_dirs: Iterable[Path] = (),
+    inbox_files: Sequence[tuple[Path, str]] = (),
+    outbox_dir: Path | None = None,
 ) -> tuple[int, str]:
     """Execute a broker-authorized skill out-of-process with scoped .creds, optional bwrap FS jail, and egress proxy."""
     secrets_dir = resolve_workbench_secrets_dir(workbench.root)
@@ -148,6 +154,21 @@ def run_brokered_skill(
         raise SandboxViolationError(f"Unsupported broker_sandbox mode: {broker_sandbox!r}")
 
     with contextlib.ExitStack() as stack:
+        target_work: Path | None = None
+        if target_workbench is not None:
+            tmp_parent = (evi_home / "runtime") if evi_home is not None else scratch_home
+            tmp_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=tmp_parent)))
+            target_work = tmp_dir / "work"
+            hidden = set(hidden_secret_dirs)
+            if evi_home is not None:
+                hidden.add(evi_home)
+            copy_workspace(
+                target_workbench.root,
+                target_work,
+                hidden,
+                include_git_ro=target_workbench.expose_git_ro,
+            )
         if egress_allowlist:
             proxy = stack.enter_context(EgressAllowlistProxy(egress_allowlist))
             extra_secrets.append(proxy.auth_secret)
@@ -157,6 +178,7 @@ def run_brokered_skill(
             child_env["http_proxy"] = proxy.proxy_url
             child_env["NO_PROXY"] = ""
             child_env["no_proxy"] = ""
+        sdk_path = evi_sdk_dir()
         if use_bwrap:
             cmd_argv = broker_bwrap_command(
                 cmd_argv,
@@ -168,7 +190,27 @@ def run_brokered_skill(
                 env=child_env,
                 allowed_cred_files=allowed_cred_files,
                 extra_ro_paths=_extra_tls_ro_paths(child_env),
+                sdk_dir=sdk_path,
+                target_work=target_work,
+                inbox_files=inbox_files,
+                outbox_dir=outbox_dir,
             )
+        else:
+            if sdk_path is not None:
+                existing_pp = child_env.get("PYTHONPATH", "").strip()
+                child_env["PYTHONPATH"] = f"{existing_pp}:{sdk_path}" if existing_pp else str(sdk_path)
+            if target_work is not None:
+                child_env["EVI_WORK"] = str(target_work)
+            if inbox_files:
+                tmp_in = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_home))) / "inbox"
+                tmp_in.mkdir(parents=True, exist_ok=True, mode=0o700)
+                for src_path, inbox_name in inbox_files:
+                    dst = tmp_in / inbox_name
+                    shutil.copyfile(src_path, dst)
+                    os.chmod(dst, 0o400)
+                child_env["EVI_INBOX"] = str(tmp_in)
+            if outbox_dir is not None:
+                child_env["EVI_OUTBOX"] = str(outbox_dir.resolve())
         scrubber = SecretScrubber(extra_secrets)
 
         def execute() -> tuple[int, str]:
@@ -193,22 +235,32 @@ def run_sandboxed_skill(
     hidden_secret_dirs: Iterable[Path] = (),
     timeout_sec: int = 60,
     staged_override: tuple[str, Path] | None = None,
+    skill_dir: Path | None = None,
+    target_workbench: WorkbenchManifest | None = None,
+    inbox_files: Sequence[tuple[Path, str]] = (),
+    outbox_dir: Path | None = None,
 ) -> tuple[int, str]:
-    """Execute a deterministic workbench skill offline inside Linux bwrap without .creds."""
+    """Execute a deterministic workbench skill offline inside Linux bwrap without .creds.
+
+    Separates read-only tool code (/tool) from the target workbench copy (/work), read-only
+    attachments (/inbox), and bounded writable artifact output (/outbox).
+    """
     if not shutil.which("bwrap"):
         raise SandboxViolationError("bwrap unavailable for sandboxed skill execution; refusing host fallback.")
     scratch_home.mkdir(parents=True, exist_ok=True, mode=0o700)
     clamped = max(1, min(int(timeout_sec), 120))
     args_list = [str(a) for a in skill_args][:64]
     env = build_sanitized_env(scratch_home)
+    effective_target = target_workbench or workbench
     with tempfile.TemporaryDirectory(dir=evi_home / "runtime") as directory:
         work = Path(directory) / "work"
         copy_workspace(
-            workbench.root,
+            effective_target.root,
             work,
             {*hidden_secret_dirs, evi_home},
-            include_git_ro=workbench.expose_git_ro,
+            include_git_ro=effective_target.expose_git_ro,
         )
+        tool_mount: Path | None = None
         if staged_override is not None:
             slug, staged_dir = staged_override
             dest_skill = work / "skills" / slug
@@ -217,14 +269,35 @@ def run_sandboxed_skill(
             dest_skill.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             copy_workspace(staged_dir, dest_skill, set())
             rel_entry = Path("skills") / slug / entrypoint.resolve().relative_to(staged_dir.resolve())
-        else:
+            sandbox_entry = f"/work/{rel_entry.as_posix()}"
+        elif target_workbench is None and entrypoint.resolve().is_relative_to(workbench.root.resolve()):
             rel_entry = entrypoint.resolve().relative_to(workbench.root.resolve())
-        sandbox_entry = f"/work/{rel_entry.as_posix()}"
+            sandbox_entry = f"/work/{rel_entry.as_posix()}"
+            if skill_dir is not None and skill_dir.is_dir() and not skill_dir.is_symlink():
+                tool_mount = skill_dir
+        else:
+            tool_root = (skill_dir or entrypoint.parent).resolve()
+            if (skill_dir is not None and skill_dir.is_symlink()) or not tool_root.is_dir():
+                raise SandboxViolationError("Invalid skill directory for cross-workbench execution")
+            resolved_entry = ensure_within_directory(entrypoint.resolve(), tool_root)
+            rel_entry = resolved_entry.relative_to(tool_root)
+            tool_mount = tool_root
+            sandbox_entry = f"/tool/{rel_entry.as_posix()}"
+        sdk_path = evi_sdk_dir()
         if entrypoint.suffix == ".py":
             cmd = ["/usr/bin/python3", "-I", "-B", sandbox_entry, *args_list]
         else:
             cmd = ["/bin/bash", sandbox_entry, *args_list]
-        argv = worker_command(cmd, work, env, socket=None)
+        argv = worker_command(
+            cmd,
+            work,
+            env,
+            socket=None,
+            tool_dir=tool_mount,
+            sdk_dir=sdk_path,
+            inbox_files=inbox_files,
+            outbox_dir=outbox_dir,
+        )
         rc, output = capture(argv, work, env, clamped)
     scrubbed = scrubber.scrub(output)
     if rc and scrubbed.startswith("bwrap:"):

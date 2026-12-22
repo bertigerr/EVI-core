@@ -110,6 +110,12 @@ CREATE TRIGGER IF NOT EXISTS memory_chunks_au AFTER UPDATE ON memory_chunks BEGI
     VALUES ('delete', old.chunk_id, old.content, old.workbench);
     INSERT INTO memory_fts(rowid, content, workbench) VALUES (new.chunk_id, new.content, new.workbench);
 END;
+CREATE TABLE IF NOT EXISTS skill_files (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL, sha256 TEXT NOT NULL, mime TEXT NOT NULL, source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_files_kind_at ON skill_files(kind, created_at);
 CREATE TABLE IF NOT EXISTS decision_cache (
     content_sha TEXT NOT NULL,
     policy_hash TEXT NOT NULL,
