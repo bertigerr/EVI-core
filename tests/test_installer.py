@@ -124,6 +124,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         assert evi_agent_bin.is_file()
         assert evi_app_agent.is_file()
         assert (fake_home / ".local" / "share" / "evi" / "agent.example.toml").is_file()
+        assert (fake_home / ".local" / "share" / "evi" / "AGENTS.example.md").is_file()
         ver_res = subprocess.run([str(evi_agent_bin), "--version"], env=env, capture_output=True, text=True, timeout=15)
         assert ver_res.returncode == 0 and "evi-agent" in ver_res.stdout
         lenv_res = subprocess.run(

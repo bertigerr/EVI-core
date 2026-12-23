@@ -96,6 +96,9 @@ done
 if [ -f "$bundle_tmp/agent.example.toml" ]; then
     export EVI_AGENT_EXAMPLE_TOML="$bundle_tmp/agent.example.toml"
 fi
+if [ -f "$bundle_tmp/AGENTS.example.md" ]; then
+    export EVI_AGENT_EXAMPLE_AGENTS_MD="$bundle_tmp/AGENTS.example.md"
+fi
 export EVI_UI_ARCHIVE="$bundle_tmp/evi-ui.tar.gz"
 if [ -f "$bundle_tmp/evi-workstation.tar.gz" ]; then
     export EVI_WORKSTATION_ARCHIVE="$bundle_tmp/evi-workstation.tar.gz"
@@ -219,10 +222,14 @@ def build_bundle(
     ui_tar = _pack_ui_archive(ui_dir)
     ws_tar = _pack_workstation_archive(workstation_dir) if workstation_dir is not None else None
     agent_example_bytes: bytes | None = None
+    agent_agents_md_bytes: bytes | None = None
     if agent_dir is not None:
         example_path = agent_dir / "examples" / "agent.example.toml"
         if example_path.is_file() and not example_path.is_symlink():
             agent_example_bytes = example_path.read_bytes()
+        agents_md_path = agent_dir / "examples" / "AGENTS.example.md"
+        if agents_md_path.is_file() and not agents_md_path.is_symlink():
+            agent_agents_md_bytes = agents_md_path.read_bytes()
 
     agent_wheel_name: str | None = None
     agent_wheel_bytes: bytes | None = None
@@ -251,6 +258,8 @@ def build_bundle(
         checksum_lines.append(f"{_sha256_bytes(agent_wheel_bytes)}  {agent_wheel_name}")
     if agent_example_bytes is not None:
         checksum_lines.append(f"{_sha256_bytes(agent_example_bytes)}  agent.example.toml")
+    if agent_agents_md_bytes is not None:
+        checksum_lines.append(f"{_sha256_bytes(agent_agents_md_bytes)}  AGENTS.example.md")
     checksum_lines.append(f"{_sha256_bytes(ui_tar)}  evi-ui.tar.gz")
     if ws_tar is not None:
         checksum_lines.append(f"{_sha256_bytes(ws_tar)}  evi-workstation.tar.gz")
@@ -265,6 +274,8 @@ def build_bundle(
         members.append((agent_wheel_name, agent_wheel_bytes, 0o644))
     if agent_example_bytes is not None:
         members.append(("agent.example.toml", agent_example_bytes, 0o644))
+    if agent_agents_md_bytes is not None:
+        members.append(("AGENTS.example.md", agent_agents_md_bytes, 0o644))
     members.append(("evi-ui.tar.gz", ui_tar, 0o644))
     if ws_tar is not None:
         members.append(("evi-workstation.tar.gz", ws_tar, 0o644))

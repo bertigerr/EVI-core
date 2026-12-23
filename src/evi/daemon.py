@@ -228,6 +228,7 @@ class KernelExtensions:
     llm_factory: Callable[[RootConfig], LLMClient] | None = None
     on_epoch_rotated: Callable[[KernelRuntime, RotationRecord], Any] | None = None
     footer_fields: Callable[[KernelRuntime], tuple[str, ...]] | None = None
+    extra_zone_a: Callable[[KernelRuntime], tuple[str, ...]] | None = None
     decision_backend: DecisionBackend | None = None
     decision_backend_factory: Callable[[KernelConfig], DecisionBackend | None] | None = None
 
@@ -385,7 +386,15 @@ class KernelRuntime:
             self.run_id = 0
             footer_cb = self.extensions.footer_fields
             extra_footer = (lambda: footer_cb(self)) if footer_cb is not None else None
-            self.mmu = mmu or EpochMMU(config, db, scrubber=self.scrubber, extra_footer_fn=extra_footer)
+            zone_a_cb = self.extensions.extra_zone_a
+            extra_zone_a = (lambda: zone_a_cb(self)) if zone_a_cb is not None else None
+            self.mmu = mmu or EpochMMU(
+                config,
+                db,
+                scrubber=self.scrubber,
+                extra_footer_fn=extra_footer,
+                extra_zone_a_fn=extra_zone_a,
+            )
             if not self.db.get_meta("memory_build") and memory.has_indexable_sources(config):
                 memory.reindex(config, self.db, self.scrubber)
             self.route = config.recipient()

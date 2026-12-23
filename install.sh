@@ -874,6 +874,11 @@ install_evi() {
         cp "$EVI_AGENT_EXAMPLE_TOML" "$HOME/.local/share/evi/agent.example.toml"
         chmod 644 "$HOME/.local/share/evi/agent.example.toml"
     fi
+    if [ "${EVI_SKIP_AGENT:-0}" != "1" ] && [ -n "${EVI_AGENT_EXAMPLE_AGENTS_MD:-}" ] && [ -f "$EVI_AGENT_EXAMPLE_AGENTS_MD" ]; then
+        mkdir -p "$HOME/.local/share/evi"
+        cp "$EVI_AGENT_EXAMPLE_AGENTS_MD" "$HOME/.local/share/evi/AGENTS.example.md"
+        chmod 644 "$HOME/.local/share/evi/AGENTS.example.md"
+    fi
 
     bin=$("$uv_cmd" tool dir --bin)
     install_ui "$tmp_dir"

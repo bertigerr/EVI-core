@@ -81,10 +81,12 @@ class EpochMMU:
         idle_tail_token_threshold: int = DEFAULT_IDLE_TAIL_TOKENS, now_fn: Any = time.time,
         scrubber: SecretScrubber | None = None,
         extra_footer_fn: Callable[[], Sequence[str]] | None = None,
+        extra_zone_a_fn: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.config, self.db = config, db
         self._scrubber = scrubber
         self._extra_footer_fn = extra_footer_fn
+        self._extra_zone_a_fn = extra_zone_a_fn
         self._tz: tzinfo = self._resolve_timezone()
         self.idle_tail_token_threshold, self._now_fn = idle_tail_token_threshold, now_fn
         self._active_snapshot_path = self.config.home / "runtime" / "active_epoch.json"
@@ -155,12 +157,20 @@ class EpochMMU:
 
     def _assemble_zone_a(self) -> str:
         idx = self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
-        return "\n\n".join((
+        parts = [
             KERNEL_SYSTEM_CONSTITUTION.strip(),
             f"<soul>\n{self._read_opt('identity/SOUL.md')}\n</soul>",
             f"<pilot>\n{self._read_opt('identity/USER.md')}\n</pilot>",
             f"<node_index>\n{idx}\n</node_index>",
-        ))
+        ]
+        if self._extra_zone_a_fn is not None:
+            for block in self._extra_zone_a_fn():
+                if isinstance(block, str) and block.strip():
+                    text = block.strip()
+                    if self._scrubber is not None:
+                        text = self._scrubber.scrub(text)
+                    parts.append(text)
+        return "\n\n".join(parts)
 
     def _assemble_zone_b(self, epoch_id: int) -> str:
         entries = self.db.recent_ui_log(limit=self.config.root.ui_tail_messages)

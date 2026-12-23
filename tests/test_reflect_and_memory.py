@@ -304,3 +304,45 @@ def test_auto_reflect_triggers_on_epoch_cadence_and_exposes_read_only_tools(
             for msg in rt.mmu.zone_c
             for tr in msg.tool_results
         )
+
+
+def test_reflect_supports_identity_agents_md_staging_and_history_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _ = _setup_node_with_wb(tmp_path, monkeypatch)
+    agents_path = home / "identity" / "AGENTS.md"
+    agents_path.write_text("# AGENTS\n- Always run tests.\n", encoding="utf-8")
+
+    rotate = ToolCall("r1", "session_rotate", {"new_global_state_md": "# Global State\n- Done.\n", "note": "e1"})
+    with open_runtime(home, llm=_ScriptedLLM([LLMResponse("ok", (rotate,), USAGE)])) as rt:
+        rt.handle_user_message("Log rule about bwrap verification")
+
+    llm_payload = {
+        "summary": "Add bwrap rule to identity/AGENTS.md.",
+        "proposals": [
+            {
+                "target": "identity/AGENTS.md",
+                "category": "pilot_contract",
+                "rationale": "Verified code edits should run in bwrap.",
+                "evidence": ["epoch:1"],
+                "new_content": "# AGENTS\n- Always run tests.\n- Verify code edits inside bwrap.\n",
+            }
+        ],
+        "skill_candidates": [],
+    }
+    scripted = _ScriptedLLM([LLMResponse(json.dumps(llm_payload), (), USAGE)])
+    cfg = KernelConfig.load(home)
+    report = reflect.run_reflection(cfg, epochs=2, llm=scripted)
+
+    # Current identity/AGENTS.md was supplied in baselines and NOT mutated before approval.
+    assert "identity/AGENTS.md" in scripted.requests[0].messages[0].content
+    assert "Verify code edits inside bwrap." not in agents_path.read_text(encoding="utf-8")
+    assert len(report["staged_diffs"]) == 1
+    diff_id = report["staged_diffs"][0]["id"]
+    assert report["staged_diffs"][0]["target"] == "identity/AGENTS.md"
+
+    approved = reflect.approve_diff(cfg, diff_id)
+    assert approved["approved"] is True
+    assert "Verify code edits inside bwrap." in agents_path.read_text(encoding="utf-8")
+    history_files = list((home / "identity" / "history").glob("*-AGENTS.md"))
+    assert len(history_files) == 2

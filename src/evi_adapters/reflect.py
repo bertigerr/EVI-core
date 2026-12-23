@@ -44,7 +44,11 @@ _EPOCH_NUM_RE = re.compile(r"^epoch_(\d+)\.jsonl$")
 _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _MAX_FILE_BYTES = 32_000
 _MAX_SOUL_LINES = 35
-_IDENTITY_LABELS = {"identity/SOUL.md": "SOUL", "identity/USER.md": "PILOT"}
+_IDENTITY_LABELS = {
+    "identity/SOUL.md": "SOUL",
+    "identity/USER.md": "PILOT",
+    "identity/AGENTS.md": "AGENTS",
+}
 
 _REFLECT_SYSTEM_PROMPT = """You are the offline cold-reflection analyst for an EVI personal AI node.
 You analyze scrubbed cold logs (--verbose traces, closed epoch archives, and optional Pilot eval-inbox notes)
@@ -55,7 +59,7 @@ Return STRICT JSON only (no prose outside the JSON object) with this exact schem
   "summary": "Concise synthesis of what worked, what failed, and what was missed.",
   "proposals": [
     {
-      "target": "global/state.md | identity/USER.md | workbench/<wb_id>/state.md | workbench/<wb_id>/AGENTS.md",
+      "target": "global/state.md | identity/USER.md | identity/AGENTS.md | workbench/<wb_id>/(state|AGENTS).md",
       "category": "forgotten_state | anti_pattern | pilot_contract | workbench_fact",
       "rationale": "Specific reason citing observed evidence.",
       "evidence": ["event:34", "epoch:2"],
@@ -75,7 +79,8 @@ Return STRICT JSON only (no prose outside the JSON object) with this exact schem
 Rules:
 1. Extract:
    - Forgotten status/decision updates for global/state.md (<120 lines) or workbench/<wb_id>/state.md.
-   - Anti-patterns, style corrections, or working contracts for identity/USER.md or workbench/<wb_id>/AGENTS.md.
+   - Anti-patterns, style corrections, or working contracts for identity/USER.md,
+     identity/AGENTS.md (when present in current_files), or workbench/<wb_id>/AGENTS.md.
    - Repeated multi-step workflows (2+ occurrences) as skill_candidates.
 2. Only propose a diff when grounded in concrete evidence from the supplied logs. Keep proposals minimal
    and preserve existing accurate content.
@@ -105,7 +110,7 @@ def resolve_diff_target(cfg: KernelConfig, target: str) -> Path:
         if dest.is_symlink():
             raise SandboxViolationError("Refusing to target symlinked global/state.md")
         return ensure_within_directory(dest, cfg.home)
-    if clean in ("identity/USER.md", "identity/SOUL.md"):
+    if clean in ("identity/USER.md", "identity/SOUL.md", "identity/AGENTS.md"):
         dest = cfg.home / clean
         if dest.is_symlink():
             raise SandboxViolationError(f"Refusing to target symlinked {clean}")
@@ -387,7 +392,7 @@ def _read_closed_epochs(
 
 def _collect_baselines(cfg: KernelConfig, scrubber: SecretScrubber) -> dict[str, str]:
     baselines: dict[str, str] = {}
-    for logical in ("global/state.md", "identity/USER.md"):
+    for logical in ("global/state.md", "identity/USER.md", "identity/AGENTS.md"):
         path = cfg.home / logical
         if path.is_file() and not path.is_symlink():
             baselines[logical] = scrubber.scrub(path.read_text(encoding="utf-8", errors="replace"))[:12000]

@@ -268,3 +268,36 @@ def test_footer_injects_timezone_date_without_mutating_zones_a_or_b(tmp_path: Pa
         assert mmu.zone_a == za_before and mmu.zone_b == zb_before
     finally:
         db.close()
+
+
+def test_extra_zone_a_hook_is_scrubbed_frozen_per_epoch_and_refreshed_on_rotate(tmp_path: Path) -> None:
+    from evi.sandbox import REDACTED, SecretScrubber
+
+    home = tmp_path / "extra-zone-a-home"
+    init_evi_home(home)
+    cfg = KernelConfig.load(home)
+    db = KernelDB(home / "runtime" / "kernel.sqlite", ui_log_jsonl_path=home / "logs" / "ui_log.jsonl")
+    scrubber = SecretScrubber(["super-secret-zone-a-token-42"])
+    version = ["<agent_instructions>v1 with super-secret-zone-a-token-42</agent_instructions>"]
+    mmu = EpochMMU(cfg, db, scrubber=scrubber, extra_zone_a_fn=lambda: tuple(version))
+    try:
+        assert "<agent_instructions>" in mmu.zone_a
+        assert "v1 with" in mmu.zone_a
+        assert "super-secret-zone-a-token-42" not in mmu.zone_a
+        assert REDACTED in mmu.zone_a
+
+        frozen = mmu.zone_a
+        version[0] = "<agent_instructions>v2 updated on disk</agent_instructions>"
+        mmu.append_user_turn("Keep prefix immutable")
+        assert mmu.zone_a == frozen
+
+        # Reloading active epoch preserves frozen Zone A without calling extra_zone_a_fn.
+        mmu_reloaded = EpochMMU(cfg, db, scrubber=scrubber, extra_zone_a_fn=lambda: tuple(version))
+        assert mmu_reloaded.zone_a == frozen
+
+        # Rotating epoch picks up v2 cleanly.
+        mmu_reloaded.rotate_epoch("# Global State\n- Rotated.\n", note="refresh")
+        assert "v2 updated on disk" in mmu_reloaded.zone_a
+        assert "v1 with" not in mmu_reloaded.zone_a
+    finally:
+        db.close()
