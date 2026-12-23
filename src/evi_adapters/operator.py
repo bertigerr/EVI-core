@@ -76,7 +76,8 @@ def node_scrubber(cfg: KernelConfig) -> SecretScrubber:
 
 
 def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: TextIO, *,
-            trace: Callable[[int], None] | None = None) -> int:
+            trace: Callable[[int], None] | None = None,
+            timeout_sec: float = 180.0, active_timeout_sec: float = 600.0) -> int:
     if not service_owner(cfg):
         raise RuntimeBusyError("Start evi up for background work")
     scrubber = node_scrubber(cfg)
@@ -90,8 +91,10 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
         )
         if trace is not None:
             trace(eid)
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
+        started = time.monotonic()
+        deadline = started + max(0.1, float(timeout_sec))
+        hard_deadline = started + max(float(timeout_sec), float(active_timeout_sec), 0.1)
+        while True:
             row = db.conn.execute("SELECT body FROM deliveries WHERE event_id=? AND target='cli'", (eid,)).fetchone()
             if row:
                 body = str(row[0])
@@ -100,6 +103,15 @@ def request(cfg: KernelConfig, command: str, payload: dict[str, str], stdout: Te
                 with db.conn:
                     db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?", (utc_now_iso(), eid))
                 return int(body.startswith(("Error:", "[kernel: temporary", "Turn interrupted")))
+            now = time.monotonic()
+            if now >= hard_deadline:
+                break
+            if now >= deadline:
+                # Keep waiting cleanly while the live service is still actively dispatching this turn
+                # (e.g. long synchronous native CLI/worker runs); fail fast if stuck PENDING or owner exited.
+                ev_row = db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (eid,)).fetchone()
+                if not ev_row or str(ev_row[0]) not in {"PROCESSING", "DISPATCHING"} or not service_owner(cfg):
+                    break
             time.sleep(0.1)
     raise TimeoutError(f"Request {eid} still pending. Check evi inbox before retrying.")
 

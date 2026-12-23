@@ -289,7 +289,7 @@ class HttpLLMClient:
 
     def __init__(
         self, config: RootConfig, *, api_key: str | None = None, transport: TransportFn = stdlib_http_transport,
-        timeout_sec: float = 120.0, max_retries: int = 2, retry_base_sec: float = 0.5,
+        timeout_sec: float = 180.0, max_retries: int = 2, retry_base_sec: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.config, self._key = config, api_key

@@ -200,3 +200,51 @@ def test_attached_chat_uses_existing_owner_and_cli_request_id(tmp_path: Path) ->
         assert "connected" in model.requests[0].messages[-1].content
         receipt = rt.db.conn.execute("SELECT delivered_at FROM deliveries").fetchone()
         assert receipt[0]
+
+
+def test_operator_request_waits_past_idle_timeout_while_dispatching_and_fails_when_pending(tmp_path: Path) -> None:
+    import io
+    import threading
+
+    from evi.config import KernelConfig
+    from evi_adapters import operator
+
+    home = service_home(tmp_path)
+    cfg = KernelConfig.load(home)
+
+    class SlowModel(Offline):
+        def complete(self, request: LLMRequest) -> LLMResponse:
+            time.sleep(0.45)
+            return LLMResponse("finished after slow tool", (), USAGE)
+
+    with KernelRuntime.open(home, llm=SlowModel(), owner="service") as rt:
+        # 1. Stuck PENDING (service not pumping) must fail promptly at timeout_sec.
+        buf = io.StringIO()
+        with pytest.raises(TimeoutError, match="still pending"):
+            operator.request(cfg, "message", {"text": "stuck"}, buf, timeout_sec=0.25, active_timeout_sec=2.0)
+
+        # Drain the timed-out event cleanly.
+        rt.pump()
+
+        # 2. Active PROCESSING/DISPATCHING must extend beyond timeout_sec up to active_timeout_sec and deliver.
+        out = io.StringIO()
+        client_result: dict[str, object] = {}
+
+        def _client() -> None:
+            try:
+                client_result["rc"] = operator.request(
+                    cfg, "message", {"text": "slow turn"}, out, timeout_sec=0.2, active_timeout_sec=3.0,
+                )
+            except Exception as exc:  # pragma: no cover
+                client_result["err"] = exc
+
+        t = threading.Thread(target=_client, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 3.0
+        while t.is_alive() and time.monotonic() < deadline:
+            rt.pump()
+            time.sleep(0.03)
+        t.join(timeout=3.0)
+        assert "err" not in client_result, client_result.get("err")
+        assert client_result.get("rc") == 0
+        assert out.getvalue().strip() == "finished after slow tool"
