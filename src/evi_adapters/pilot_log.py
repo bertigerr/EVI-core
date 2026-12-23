@@ -34,7 +34,7 @@ _META_PREFIX = "<!-- evi-pilot-log: "
 _META_SUFFIX = " -->"
 _META_LINE = re.compile(rf"^{re.escape(_META_PREFIX)}(.+){re.escape(_META_SUFFIX)}$", re.MULTILINE)
 _ID_RE = re.compile(r"^pl-[0-9a-f]{8,16}$")
-_SCOPE_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,64}$")
+_SCOPE_RE = re.compile(r"^[\w._:/ -]{1,64}\Z", re.UNICODE)
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -117,7 +117,7 @@ def _normalize_kind(kind: str) -> str:
 
 def _normalize_scope(scope: str | None) -> str:
     clean = (scope or "personal").strip() or "personal"
-    if not _SCOPE_RE.match(clean) or ".." in clean:
+    if not _SCOPE_RE.fullmatch(clean) or ".." in clean:
         raise ValueError("Invalid PILOT LOG scope")
     return clean
 

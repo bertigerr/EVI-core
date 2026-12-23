@@ -69,10 +69,18 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         pytest.skip("Sibling EVI-ui checkout not present")
     ws_candidate = ROOT.parent / "EVI-workstation"
     ws_dir: Path | None = ws_candidate if (ws_candidate / "workbench.toml").is_file() else None
+    agent_candidate = ROOT.parent / "EVI-agent"
+    agent_dir: Path | None = agent_candidate if (agent_candidate / "pyproject.toml").is_file() else None
 
     # Use /var/tmp so bwrap tests or long temp paths never conflict, and isolate HOME completely.
     bundle = tmp_path / "evi-installer.sh"
-    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
+    build_installer_bundle.build_bundle(
+        core_dir=ROOT,
+        ui_dir=ui_dir,
+        workstation_dir=ws_dir,
+        agent_dir=agent_dir,
+        out_path=bundle,
+    )
     assert bundle.is_file()
     # Verify syntax on the generated bundle itself.
     sh = _sh_bin()
@@ -110,6 +118,28 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
     ui_installed = fake_home / ".local" / "share" / "evi" / "ui"
     assert evi_bin.is_file()
     assert evi_app.is_file()
+    if agent_dir is not None:
+        evi_agent_bin = bin_dir / "evi-agent"
+        evi_app_agent = bin_dir / "evi-app-agent"
+        assert evi_agent_bin.is_file()
+        assert evi_app_agent.is_file()
+        assert (fake_home / ".local" / "share" / "evi" / "agent.example.toml").is_file()
+        ver_res = subprocess.run([str(evi_agent_bin), "--version"], env=env, capture_output=True, text=True, timeout=15)
+        assert ver_res.returncode == 0 and "evi-agent" in ver_res.stdout
+        lenv_res = subprocess.run(
+            [str(evi_agent_bin), "launcher-env"], env=env, capture_output=True, text=True, timeout=15
+        )
+        assert lenv_res.returncode == 0
+        assert "export EVI_BIN=" in lenv_res.stdout and "evi-app-agent" in lenv_res.stdout
+        bad_ws = subprocess.run(
+            [str(evi_app), "--workspace", str(tmp_path / "ws"), "--no-open"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert bad_ws.returncode == 2
+        assert "--workspace requires --agent" in bad_ws.stderr
     assert (ui_installed / "serve.py").is_file()
     assert (ui_installed / "index.html").is_file()
     assert not (ui_installed / ".git").exists()
@@ -199,6 +229,56 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             assert s.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} still open after evi-app stop"
 
+    # When EVI-agent is bundled, `evi-app --agent --workspace ...` launches Agent + UI and stops cleanly.
+    if agent_dir is not None:
+        agent_ws = tmp_path / "agent-ws"
+        agent_ws.mkdir()
+        agent_api_port = _free_port()
+        agent_ui_port = _free_port()
+        agent_proc = subprocess.Popen(
+            [
+                str(evi_app),
+                "--agent",
+                "--workspace",
+                str(agent_ws),
+                "--no-open",
+                "--api-port",
+                str(agent_api_port),
+                "--ui-port",
+                str(agent_ui_port),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _wait_for_ports(agent_api_port, agent_ui_port, agent_proc)
+            st = subprocess.run(
+                [str(evi_app), "status", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert st.returncode == 0, st.stdout + st.stderr
+            stop_agent = subprocess.run(
+                [str(evi_app), "stop", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert stop_agent.returncode == 0, stop_agent.stdout + stop_agent.stderr
+            agent_proc.wait(timeout=10)
+        finally:
+            if agent_proc.poll() is None:
+                agent_proc.kill()
+                agent_proc.wait(timeout=5)
+        for port in (agent_api_port, agent_ui_port):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                assert s.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} leaked after evi-app --agent stop"
+
 
 def _wait_for_ports(api_port: int, ui_port: int, proc: subprocess.Popen[str], timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
@@ -229,9 +309,13 @@ def test_evi_app_handles_sighup_relaunch_stop_and_paused_session(tmp_path: Path)
         pytest.skip("Sibling EVI-ui checkout not present")
     ws_candidate = ROOT.parent / "EVI-workstation"
     ws_dir: Path | None = ws_candidate if (ws_candidate / "workbench.toml").is_file() else None
+    agent_candidate = ROOT.parent / "EVI-agent"
+    agent_dir: Path | None = agent_candidate if (agent_candidate / "pyproject.toml").is_file() else None
 
     bundle = tmp_path / "evi-installer.sh"
-    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
+    build_installer_bundle.build_bundle(
+        core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, agent_dir=agent_dir, out_path=bundle
+    )
 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
@@ -372,7 +456,9 @@ def test_workstation_upgrade_preserves_creds_isolates_work_and_respects_unmount(
         pytest.skip("Sibling EVI-ui and EVI-workstation checkouts required")
 
     bundle = tmp_path / "evi-installer.sh"
-    build_installer_bundle.build_bundle(core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, out_path=bundle)
+    build_installer_bundle.build_bundle(
+        core_dir=ROOT, ui_dir=ui_dir, workstation_dir=ws_dir, agent_dir=None, out_path=bundle
+    )
 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
@@ -391,6 +477,7 @@ def test_workstation_upgrade_preserves_creds_isolates_work_and_respects_unmount(
     sh = _sh_bin()
     res = subprocess.run([sh, str(bundle), "--no-sudo"], env=env, capture_output=True, text=True, timeout=90)
     assert res.returncode == 0, res.stderr
+    assert not (fake_home / ".local" / "bin" / "evi-agent").exists()
 
     ws_personal = fake_home / ".local" / "share" / "evi" / "workstation"
     ws_work = fake_home / ".local" / "share" / "evi" / "workstation-work"

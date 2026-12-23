@@ -280,3 +280,34 @@ def test_pilot_log_tool_search_paginates_and_reports_truncation(tmp_path: Path) 
     ids1 = {e["id"] for e in page1["pilot_log_entries"]}
     ids2 = {e["id"] for e in page2["pilot_log_entries"]}
     assert ids1.isdisjoint(ids2)
+
+
+def test_pilot_log_accepts_unicode_scope_and_rejects_traversal(tmp_path: Path) -> None:
+    home = tmp_path / "pl-unicode-scope"
+    init_evi_home(home)
+
+    saved = json.loads(
+        pilot_log.tool_append(
+            home,
+            {
+                "kind": "note",
+                "title": "График студии",
+                "body": "Воскресенье всегда выходной.",
+                "scope": "студия/правила",
+            },
+            event_id=1,
+            scrubber=SecretScrubber([]),
+        )
+    )
+    assert saved["saved"] is True
+    assert saved["scope"] == "студия/правила"
+
+    # Rebuild SQLite index from Markdown to verify round-trip preservation of Unicode scope.
+    pilot_log.index_db_path(home).unlink(missing_ok=True)
+    res = json.loads(pilot_log.tool_search(home, {"scope": "студия/правила"}))
+    assert [entry["id"] for entry in res["pilot_log_entries"]] == [saved["id"]]
+    assert res["pilot_log_entries"][0]["scope"] == "студия/правила"
+
+    for bad_scope in ("../escape", "bad\nscope", "a" * 65, "<script>"):
+        with pytest.raises(ValueError, match="Invalid PILOT LOG scope"):
+            pilot_log.append_entry(home, kind="note", title="Bad", body="Body", scope=bad_scope)

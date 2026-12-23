@@ -52,6 +52,8 @@ set -eu
 action="start"
 profile_flag=""
 home_dir=""
+workspace_dir=""
+agent_mode=""
 api_port=""
 explicit_api_port=""
 ui_port=""
@@ -66,9 +68,13 @@ while [ $# -gt 0 ]; do
         --status) action="status"; shift ;;
         --personal) profile_flag="--personal"; shift ;;
         --work) profile_flag="--work"; shift ;;
+        --agent) agent_mode=1; shift ;;
         --home)
             [ $# -ge 2 ] || { echo "Missing value for --home" >&2; exit 2; }
             home_dir=$2; shift 2 ;;
+        --workspace)
+            [ $# -ge 2 ] || { echo "Missing value for --workspace" >&2; exit 2; }
+            workspace_dir=$2; shift 2 ;;
         --api-port)
             [ $# -ge 2 ] || { echo "Missing value for --api-port" >&2; exit 2; }
             api_port=$2; explicit_api_port=1; shift 2 ;;
@@ -80,12 +86,14 @@ while [ $# -gt 0 ]; do
         -h|--help)
             cat <<'EOF'
 Usage: evi-app [start|stop|restart|status] [--personal | --work | --home DIR]
-               [--api-port PORT] [--ui-port PORT] [--no-open] [--verbose]
+               [--agent] [--workspace DIR] [--api-port PORT] [--ui-port PORT]
+               [--no-open] [--verbose]
 
-Starts the local EVI core daemon (`evi up --ui`) and the Active Space web UI together,
-opens the browser automatically (including Windows browser from WSL2), and stops both
-cleanly on Ctrl+C or terminal close (SIGHUP). Re-running `evi-app` safely replaces any
-previous background EVI service or paused (Ctrl+Z) session for the same profile.
+Starts the local EVI core daemon (`evi up --ui`, or `evi-app-agent up --ui` with --agent)
+and the Active Space web UI together, opens the browser automatically (including Windows
+browser from WSL2), and stops both cleanly on Ctrl+C or terminal close (SIGHUP). Re-running
+`evi-app` safely replaces any previous background EVI service or paused (Ctrl+Z) session
+for the same profile.
 EOF
             exit 0 ;;
         *)
@@ -95,17 +103,35 @@ EOF
 done
 
 bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-evi_bin="${EVI_BIN:-$bin_dir/evi}"
+if [ -n "$agent_mode" ]; then
+    evi_bin="${EVI_BIN:-$bin_dir/evi-app-agent}"
+    if [ ! -x "$evi_bin" ]; then
+        evi_bin=$(command -v evi-app-agent || true)
+    fi
+    if [ -z "$evi_bin" ] || [ ! -x "$evi_bin" ]; then
+        echo "Error: evi-app-agent not found. Re-run the installer without --skip-agent." >&2
+        exit 1
+    fi
+else
+    evi_bin="${EVI_BIN:-$bin_dir/evi}"
+    if [ ! -x "$evi_bin" ]; then
+        evi_bin=$(command -v evi || true)
+    fi
+    if [ -z "$evi_bin" ] || [ ! -x "$evi_bin" ]; then
+        echo "Error: evi binary not found. Re-run the installer." >&2
+        exit 1
+    fi
+fi
+if [ -n "$workspace_dir" ] && [ -z "$agent_mode" ]; then
+    case "$(basename -- "$evi_bin")" in
+        *agent*) ;;
+        *)
+            echo "Error: --workspace requires --agent (or EVI_BIN pointing to evi-app-agent)." >&2
+            exit 2 ;;
+    esac
+fi
 evi_py="${EVI_PYTHON:-$HOME/.local/share/evi/tools/evi-core/bin/python}"
 ui_dir="${EVI_UI_DIR:-$HOME/.local/share/evi/ui}"
-
-if [ ! -x "$evi_bin" ]; then
-    evi_bin=$(command -v evi || true)
-fi
-if [ -z "$evi_bin" ] || [ ! -x "$evi_bin" ]; then
-    echo "Error: evi binary not found. Re-run the installer." >&2
-    exit 1
-fi
 if [ ! -x "$evi_py" ]; then
     evi_py=$(command -v python3 || true)
 fi
@@ -191,11 +217,11 @@ def _proc_info(pid: int) -> tuple[str, list[str]] | None:
 
 def _is_evi_cmd(parts: list[str]) -> bool:
     joined = " ".join(parts)
-    if "evi-app" in joined or "evi_adapters" in joined:
+    if "evi-app" in joined or "evi-agent" in joined or "evi_agent" in joined or "evi_adapters" in joined:
         return True
     if parts and "evi-core" in parts[0]:
         return True
-    if any(Path(p).name in {"evi", "evi-app"} for p in parts[:2]):
+    if any(Path(p).name in {"evi", "evi-app", "evi-agent", "evi-app-agent"} for p in parts[:2]):
         return True
     if "serve.py" in joined and ("evi" in joined or "EVI-ui" in joined):
         return True
@@ -508,11 +534,12 @@ with os.fdopen(fd, "w", encoding="utf-8") as fh:
     fh.write("1\n")
 PY
 
-# Start EVI-core HTTP+SSE UI API.
+# Start EVI-core (or EVI-agent) HTTP+SSE UI API.
 set --
 if [ -n "$profile_flag" ]; then set -- "$@" "$profile_flag"; fi
 set -- "$@" up --ui --ui-port "$api_port"
 if [ -n "$home_dir" ]; then set -- "$@" --home "$home_dir"; fi
+if [ -n "$workspace_dir" ]; then set -- "$@" --workspace "$workspace_dir"; fi
 if [ -n "$verbose_flag" ]; then set -- "$@" "$verbose_flag"; fi
 "$evi_bin" "$@" &
 core_pid=$!
@@ -805,14 +832,47 @@ install_evi() {
     export UV_TOOL_DIR="$HOME/.local/share/evi/tools"
 
     if [ -n "${EVI_CORE_WHEEL:-}" ]; then
-        echo 'Installing EVI-core from local bundle...'
-        "$uv_cmd" tool install --no-config --python 3.12 --reinstall "$EVI_CORE_WHEEL"
+        wheel_dir=$(dirname "$EVI_CORE_WHEEL")
+        if [ "${EVI_SKIP_AGENT:-0}" != "1" ] && [ -n "${EVI_AGENT_WHEEL:-}" ] && [ -f "$EVI_AGENT_WHEEL" ]; then
+            echo 'Installing EVI-core + EVI-agent from local bundle...'
+            "$uv_cmd" tool install --no-config --python 3.12 --reinstall --no-index \
+                --find-links "$wheel_dir" \
+                --with "$EVI_AGENT_WHEEL" --with-executables-from evi-agent \
+                "$EVI_CORE_WHEEL"
+        else
+            echo 'Installing EVI-core from local bundle...'
+            "$uv_cmd" tool install --no-config --python 3.12 --reinstall --no-index \
+                --find-links "$wheel_dir" \
+                "$EVI_CORE_WHEEL"
+        fi
     else
         core_url="${EVI_CORE_URL:-https://github.com/bertigerr/EVI-core/archive/refs/heads/main.zip}"
         core_zip="$tmp_dir/evi-core.zip"
         echo 'Downloading EVI-core...'
         download_file "$core_url" "$core_zip"
-        "$uv_cmd" tool install --no-config --python 3.12 --reinstall "evi-core @ file://$core_zip"
+        agent_zip=""
+        if [ "${EVI_SKIP_AGENT:-0}" != "1" ]; then
+            agent_url="${EVI_AGENT_URL:-https://github.com/bertigerr/EVI-agent/archive/refs/heads/main.zip}"
+            echo 'Downloading EVI-agent...'
+            if download_file "$agent_url" "$tmp_dir/evi-agent.zip"; then
+                agent_zip="$tmp_dir/evi-agent.zip"
+            else
+                printf 'Warning: could not download EVI-agent (%s). Continuing with EVI-core only.\n' "$agent_url" >&2
+            fi
+        fi
+        if [ -n "$agent_zip" ]; then
+            "$uv_cmd" tool install --no-config --python 3.12 --reinstall \
+                --with "evi-agent @ file://$agent_zip" --with-executables-from evi-agent \
+                "evi-core @ file://$core_zip"
+        else
+            "$uv_cmd" tool install --no-config --python 3.12 --reinstall "evi-core @ file://$core_zip"
+        fi
+    fi
+
+    if [ "${EVI_SKIP_AGENT:-0}" != "1" ] && [ -n "${EVI_AGENT_EXAMPLE_TOML:-}" ] && [ -f "$EVI_AGENT_EXAMPLE_TOML" ]; then
+        mkdir -p "$HOME/.local/share/evi"
+        cp "$EVI_AGENT_EXAMPLE_TOML" "$HOME/.local/share/evi/agent.example.toml"
+        chmod 644 "$HOME/.local/share/evi/agent.example.toml"
     fi
 
     bin=$("$uv_cmd" tool dir --bin)
@@ -824,19 +884,31 @@ install_evi() {
     fi
 
     ver=$("$bin/evi" --version)
+    agent_ver=""
+    if [ -x "$bin/evi-agent" ]; then
+        agent_ver=$("$bin/evi-agent" --version 2>/dev/null || true)
+    fi
     case ":$PATH:" in
         *":$bin:"*) ;;
         *) "$uv_cmd" tool update-shell || true ;;
     esac
 
-    printf '\nInstalled %s!\n' "$ver"
+    if [ -n "$agent_ver" ]; then
+        printf '\nInstalled %s + %s!\n' "$ver" "$agent_ver"
+    else
+        printf '\nInstalled %s!\n' "$ver"
+    fi
     if [ -f "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}/workbench.toml" ]; then
         printf 'Bundled workstation: %s (pdf-reader & doc-reader ready; connectors need config + broker approval)\n' \
             "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}"
     fi
     if [ -x "$bin/evi-app" ]; then
         printf 'Start/restart Web UI now:  "%s/evi-app"\n' "$bin"
-        printf 'Commands:  evi-app  |  evi-app stop  |  evi-app status  |  evi (terminal)\n'
+        if [ -x "$bin/evi-agent" ]; then
+            printf 'Commands:  evi-app  |  evi-app --agent  |  evi-app stop  |  evi-app status  |  evi  |  evi-agent\n'
+        else
+            printf 'Commands:  evi-app  |  evi-app stop  |  evi-app status  |  evi (terminal)\n'
+        fi
     else
         printf 'Open a new terminal and run: evi\nOr start now: "%s/evi"\n' "$bin"
     fi
