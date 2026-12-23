@@ -84,7 +84,8 @@ def test_terminal_host_opt_in_pty_echo_resize_and_rotation_kill(tmp_path: Path) 
         try:
             ws.send_text(json.dumps({"type": "auth", "ticket": ticket}))
             ws.send_text(json.dumps({"type": "resize", "cols": 110, "rows": 32}))
-            ws.send_bytes(b"echo EVI_PTY_OK_7711\n")
+            # A PTY can echo input before the shell executes it. Only output may contain the marker.
+            ws.send_bytes(b"printf 'EVI_PTY_%s\\n' OK_7711\n")
             collected = b""
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline and b"EVI_PTY_OK_7711" not in collected:
@@ -142,7 +143,8 @@ def test_terminal_workbench_bwrap_hides_creds(tmp_path: Path) -> None:
         ws = connect_loopback_websocket(f"ws://127.0.0.1:{port}/api/v1/ws/terminal/{created['session_id']}")
         try:
             ws.send_text(json.dumps({"type": "auth", "ticket": created["ws_ticket"]}))
-            ws.send_bytes(b"cat hello.txt; test -e .creds && echo LEAKED || echo CREDS_HIDDEN_OK\n")
+            # Keep the success marker out of the echoed command, even across WS frame boundaries.
+            ws.send_bytes(b"cat hello.txt; test ! -e .creds && printf 'CREDS_%s\\n' HIDDEN_OK\n")
             collected = b""
             deadline = time.monotonic() + 6.0
             while time.monotonic() < deadline and b"CREDS_HIDDEN_OK" not in collected:

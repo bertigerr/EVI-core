@@ -40,9 +40,11 @@ _UI_INCLUDE_EXTENSIONS = frozenset({
     ".md",
 })
 _UI_INCLUDE_NAMES = frozenset({"LICENSE", "README.md", "serve.py", "manifest.webmanifest"})
-_UI_EXCLUDE_DIRS = frozenset({
-    ".git", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules", ".venv", "scripts",
+_COMMON_EXCLUDE_DIRS = frozenset({
+    ".git", "__pycache__", ".ruff_cache", ".pytest_cache", "node_modules", ".venv",
 })
+# UI scripts are development helpers; Workstation skills need scripts/run.py at runtime.
+_UI_EXCLUDE_DIRS = _COMMON_EXCLUDE_DIRS | {"scripts"}
 _WS_TOP_FILES = frozenset({"workbench.toml", "workstation.example.toml", "README.md", "LICENSE"})
 _WS_INCLUDE_ROOTS = frozenset({"skills", "src", "docs"})
 _WS_INCLUDE_EXTENSIONS = frozenset({".py", ".toml", ".md", ".json"})
@@ -140,7 +142,7 @@ def _pack_workstation_archive(ws_dir: Path) -> bytes:
     files: list[Path] = []
     for path in sorted(ws_dir.rglob("*")):
         rel = path.relative_to(ws_dir)
-        if any(part in _UI_EXCLUDE_DIRS or part.startswith(".") for part in rel.parts):
+        if any(part in _COMMON_EXCLUDE_DIRS or part.startswith(".") for part in rel.parts):
             continue
         if not path.is_file() or path.is_symlink():
             continue

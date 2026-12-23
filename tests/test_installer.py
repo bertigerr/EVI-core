@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 from pathlib import Path
@@ -34,6 +36,26 @@ def _sh_bin() -> str:
 def test_install_sh_syntax() -> None:
     res = subprocess.run([_sh_bin(), "-n", str(ROOT / "install.sh")], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+def test_bundle_keeps_skill_entrypoints_but_excludes_ui_dev_scripts(tmp_path: Path) -> None:
+    """Exercise both packers even in CI without sibling repositories."""
+    ui = tmp_path / "ui"
+    ws = tmp_path / "workstation"
+    entry = "skills/demo/scripts/run.py"
+    for name in ("serve.py", "index.html", "scripts/fetch_vendor.py", "vendor/MANIFEST.json", "vendor/demo.mjs"):
+        path = ui / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    (ws / entry).parent.mkdir(parents=True)
+    (ws / entry).touch()
+    (ws / "workbench.toml").touch()
+
+    with tarfile.open(fileobj=io.BytesIO(build_installer_bundle._pack_ui_archive(ui))) as archive:
+        assert "scripts/fetch_vendor.py" not in archive.getnames()
+        assert {"vendor/MANIFEST.json", "vendor/demo.mjs"} <= set(archive.getnames())
+    with tarfile.open(fileobj=io.BytesIO(build_installer_bundle._pack_workstation_archive(ws))) as archive:
+        assert archive.getmember(entry).mode == 0o755
 
 
 def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
