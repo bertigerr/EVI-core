@@ -16,7 +16,7 @@ import stat
 import tempfile
 import threading
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -231,6 +231,8 @@ class KernelExtensions:
     extra_zone_a: Callable[[KernelRuntime], tuple[str, ...]] | None = None
     decision_backend: DecisionBackend | None = None
     decision_backend_factory: Callable[[KernelConfig], DecisionBackend | None] | None = None
+    security_inspect: Callable[[KernelConfig], dict[str, Any]] | None = None
+    security_update: Callable[[KernelConfig, Mapping[str, Any]], dict[str, Any]] | None = None
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive EVI_HOME lock."""
@@ -747,6 +749,7 @@ class KernelRuntime:
             min_priority=0, max_priority=0, limit=32, exclude_event_types=deferred
         ):
             payload = _parse_json_dict(ev.payload)
+            suppress_ui_log = False
             if ev.event_type in {"kill", "approve", "review", "resume", "reconcile"}:
                 try:
                     if ev.event_type != "kill" and ev.source != "operator":
@@ -1219,6 +1222,7 @@ class KernelRuntime:
                 try:
                     if ev.source != "operator":
                         raise ValueError("Only local operator requests are accepted")
+                    prev_decision = self.config.decision
                     new_cfg = KernelConfig.load(self.config.home)
                     extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
                     new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
@@ -1231,8 +1235,17 @@ class KernelRuntime:
                     self.procmgr.scrubber = new_scrubber
                     self.procmgr._base_secrets = tuple(extra)
                     self.egress_gate.config = new_cfg
+                    if new_cfg.decision != prev_decision:
+                        backend = self.extensions.decision_backend
+                        if backend is None and self.extensions.decision_backend_factory is not None:
+                            backend = self.extensions.decision_backend_factory(new_cfg)
+                        self.decision_backend = backend
+                        self.egress_gate.backend = backend
+                        self._egress_cleared.clear()
                     self._emit("config_reloaded", mounts=sorted(new_cfg.mounts))
                     notice = f"[P0 interrupt] Reloaded node config ({len(new_cfg.mounts)} mount(s))"
+                    if payload.get("silent") is True:
+                        suppress_ui_log = True
                 except (ValueError, KeyError, OSError) as exc:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
             elif ev.event_type == "egress_grant":
@@ -1255,7 +1268,13 @@ class KernelRuntime:
                     notice = f"Error: {self.scrubber.scrub(str(exc))}"
             else:
                 notice = f"[P0 interrupt] Processed {ev.event_type} from {ev.source}"
-            self.db.append_ui_log(sender="system_notice", channel="kernel", epoch_id=self.mmu.epoch_id, content=notice)
+            if not suppress_ui_log:
+                self.db.append_ui_log(
+                    sender="system_notice",
+                    channel="kernel",
+                    epoch_id=self.mmu.epoch_id,
+                    content=notice,
+                )
             if ev.source == "operator":
                 self.db.queue_delivery(ev.id, "cli", notice)
             else:

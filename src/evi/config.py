@@ -160,6 +160,7 @@ class SecurityConfig:
     trusted_local_workers: tuple[str, ...] = ()
     broker_skills: tuple[str, ...] = ()
     skill_policies: tuple[tuple[str, str], ...] = ()
+    lock_ui_relaxations: bool = False
 
     def policy_for_skill(self, ref: str) -> str:
         for key, policy in self.skill_policies:
@@ -303,6 +304,9 @@ class KernelConfig:
         _check_legacy_broker_settings(sec_tb)
         if (bash_mode := str(sec_tb.get("bash_mode", "disabled"))) not in SUPPORTED_BASH_MODES:
             raise ValueError(f"Unsupported security.bash_mode={bash_mode!r}; expected {sorted(SUPPORTED_BASH_MODES)}")
+        lock_ui_relaxations = sec_tb.get("lock_ui_relaxations", False)
+        if type(lock_ui_relaxations) is not bool:
+            raise ValueError("security.lock_ui_relaxations must be a boolean")
         skill_policies = _parse_skill_policies(sec_tb.get("skill_policies"))
         if (provider := str(root_tb.get("provider", "anthropic"))) not in SUPPORTED_ROOT_PROVIDERS:
             raise ValueError(f"Unsupported root.provider={provider!r}; expected {sorted(SUPPORTED_ROOT_PROVIDERS)}")
@@ -406,7 +410,7 @@ class KernelConfig:
                                         int(sup_tb.get("max_spawn_depth", 1))),
             harnesses=harnesses, profiles=profiles, mounts=mounts, security=SecurityConfig(
                 bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), _str_tuple(sec_tb.get("broker_skills")),
-                skill_policies,
+                skill_policies, lock_ui_relaxations,
             ),
             decision=_parse_decision_config(raw.get("decision")),
             ui=_parse_ui_config(raw.get("ui")),
@@ -1098,6 +1102,390 @@ def kernel_config_lock(home: Path | str | None) -> Iterator[Path]:
             yield resolved
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite TOML float: {value!r}")
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    raise ValueError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _consume_toml_value_lines(lines: list[str], start: int, end_idx: int) -> int:
+    """Return the inclusive end index of a possibly multi-line TOML key=value entry."""
+    j = start
+    sq_bal = 0
+    cur_bal = 0
+    in_str = False
+    escaped = False
+    while j < end_idx:
+        for ch in lines[j]:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == "#":
+                break
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                sq_bal += 1
+            elif ch == "]":
+                sq_bal = max(0, sq_bal - 1)
+            elif ch == "{":
+                cur_bal += 1
+            elif ch == "}":
+                cur_bal = max(0, cur_bal - 1)
+        if sq_bal == 0 and cur_bal == 0 and not in_str:
+            return j
+        j += 1
+    return min(j, end_idx - 1)
+
+
+def _set_toml_table_keys(
+    raw_toml: str,
+    table_name: str,
+    values: Mapping[str, Any],
+    *,
+    remove_keys: Iterable[str] = (),
+    quote_keys: bool = False,
+) -> str:
+    """Update/remove keys inside a single [table_name] section without rewriting unrelated TOML."""
+    remove_set = {k.strip() for k in remove_keys if k and k.strip()}
+    if not values and not remove_set:
+        return raw_toml
+    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    lines = raw_toml.splitlines()
+    sec_idx: int | None = None
+    end_idx = -1
+    for idx, line in enumerate(lines):
+        if m := hdr_pat.match(line):
+            if m.group(1).strip() == table_name:
+                sec_idx = idx
+            elif sec_idx is not None:
+                end_idx = idx
+                break
+    end_idx = len(lines) if end_idx < 0 else end_idx
+
+    def _entry_line(key: str, val: Any) -> str:
+        lhs = json.dumps(key, ensure_ascii=False) if quote_keys else key
+        return f"{lhs} = {_format_toml_value(val)}"
+
+    def _match_key(line: str, candidates: set[str]) -> str | None:
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            return None
+        raw_lhs = stripped.partition("=")[0].strip()
+        if raw_lhs in candidates:
+            return raw_lhs
+        if len(raw_lhs) >= 2 and raw_lhs[0] == '"' and raw_lhs[-1] == '"':
+            try:
+                unquoted = json.loads(raw_lhs)
+                if isinstance(unquoted, str) and unquoted in candidates:
+                    return unquoted
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    if sec_idx is None:
+        if not values:
+            return "\n".join(lines) + "\n"
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"[{table_name}]")
+        for key, val in values.items():
+            lines.append(_entry_line(key, val))
+        return "\n".join(lines) + "\n"
+
+    all_targets = set(values.keys()) | remove_set
+    replaced: set[str] = set()
+    new_section: list[str] = []
+    i = sec_idx + 1
+    while i < end_idx:
+        matched = _match_key(lines[i], all_targets)
+        if matched is not None:
+            j = _consume_toml_value_lines(lines, i, end_idx)
+            if matched in values and matched not in replaced:
+                new_section.append(_entry_line(matched, values[matched]))
+                replaced.add(matched)
+            i = j + 1
+            continue
+        new_section.append(lines[i])
+        i += 1
+    missing_entries = [_entry_line(k, v) for k, v in values.items() if k not in replaced]
+    if missing_entries:
+        insert_at = len(new_section)
+        while insert_at > 0 and not new_section[insert_at - 1].strip():
+            insert_at -= 1
+        new_section[insert_at:insert_at] = missing_entries
+    lines[sec_idx + 1 : end_idx] = new_section
+    return "\n".join(lines) + "\n"
+
+
+def _replace_toml_table(raw_toml: str, table_name: str, entries: Mapping[str, Any], *, quote_keys: bool = True) -> str:
+    """Replace an entire simple [table_name] section (or delete it when entries is empty)."""
+    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    lines = raw_toml.splitlines()
+    sec_idx: int | None = None
+    end_idx = -1
+    for idx, line in enumerate(lines):
+        if m := hdr_pat.match(line):
+            if m.group(1).strip() == table_name:
+                sec_idx = idx
+            elif sec_idx is not None:
+                end_idx = idx
+                break
+    end_idx = len(lines) if end_idx < 0 else end_idx
+
+    block: list[str] = []
+    if entries:
+        block.append(f"[{table_name}]")
+        for key in sorted(entries):
+            lhs = json.dumps(key, ensure_ascii=False) if quote_keys else key
+            block.append(f"{lhs} = {_format_toml_value(entries[key])}")
+
+    if sec_idx is not None:
+        if block:
+            if end_idx < len(lines):
+                block.append("")
+            lines[sec_idx:end_idx] = block
+        else:
+            del lines[sec_idx:end_idx]
+    elif block:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(block)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def update_security_settings(
+    home: Path | str | None,
+    *,
+    bash_mode: str | None = None,
+    trusted_local_workers: Sequence[str] | None = None,
+    broker_skills: Sequence[str] | None = None,
+    skill_policies_patch: Mapping[str, str] | None = None,
+    clear_skill_policies: bool = False,
+    lock_ui_relaxations: bool | None = None,
+    terminal_mode: str | None = None,
+    decision_mode: str | None = None,
+    decision_endpoint: str | None = None,
+    decision_recipient_tier: str | None = None,
+    decision_allow_b0_pii_redact: bool | None = None,
+    decision_on_ask_background: str | None = None,
+    allow_insecure_http: bool | None = None,
+    auto_reflect_every_epochs: int | None = None,
+    telegram_enabled: bool | None = None,
+    telegram_allowed_user_id: int | None = None,
+    telegram_bot_token_ref: str | None = None,
+) -> KernelConfig:
+    """Atomically validate and update security/access/protection knobs in kernel.toml."""
+    with kernel_config_lock(home) as locked_home:
+        cfg = KernelConfig.load(locked_home)
+        cfg_path = cfg.home / "kernel.toml"
+        updated = cfg_path.read_text(encoding="utf-8")
+
+        sec_updates: dict[str, Any] = {}
+        if bash_mode is not None:
+            clean_bash = bash_mode.strip()
+            if clean_bash not in SUPPORTED_BASH_MODES:
+                raise ValueError(
+                    f"Unsupported security.bash_mode={clean_bash!r}; expected {sorted(SUPPORTED_BASH_MODES)}"
+                )
+            sec_updates["bash_mode"] = clean_bash
+
+        if trusted_local_workers is not None:
+            clean_workers: list[str] = []
+            for raw_wb in trusted_local_workers:
+                wb_id = str(raw_wb).strip()
+                if not wb_id:
+                    continue
+                if not WB_ID_RE.fullmatch(wb_id):
+                    raise ValueError(f"Invalid trusted_local_workers workbench ID: {wb_id!r}")
+                if wb_id not in cfg.mounts and wb_id not in cfg.security.trusted_local_workers:
+                    raise ValueError(f"Workbench {wb_id!r} is not mounted")
+                if wb_id not in clean_workers:
+                    clean_workers.append(wb_id)
+            sec_updates["trusted_local_workers"] = clean_workers
+
+        if broker_skills is not None:
+            clean_brokers: list[str] = []
+            for raw_ref in broker_skills:
+                ref = str(raw_ref).strip()
+                if not ref:
+                    continue
+                wb, sep, skill = ref.partition("/")
+                if not sep or not WB_ID_RE.fullmatch(wb) or not skill or "/" in skill:
+                    raise ValueError(f"Invalid broker skill reference: {ref!r}")
+                if ref not in clean_brokers:
+                    clean_brokers.append(ref)
+            sec_updates["broker_skills"] = clean_brokers
+
+        if lock_ui_relaxations is not None:
+            if type(lock_ui_relaxations) is not bool:
+                raise ValueError("security.lock_ui_relaxations must be a boolean")
+            sec_updates["lock_ui_relaxations"] = lock_ui_relaxations
+
+        remove_sec_keys: list[str] = []
+        new_policies: dict[str, str] | None = None
+        if clear_skill_policies or skill_policies_patch is not None:
+            merged_policies = {} if clear_skill_policies else dict(cfg.security.skill_policies)
+            if skill_policies_patch is not None:
+                for raw_key, raw_pol in skill_policies_patch.items():
+                    key = str(raw_key).strip()
+                    pol = str(raw_pol).strip()
+                    wb, sep, skill = key.partition("/")
+                    if not sep or not WB_ID_RE.fullmatch(wb) or not skill or "/" in skill:
+                        raise ValueError(f"Invalid skill_policies key: {raw_key!r}")
+                    if pol not in SUPPORTED_SKILL_POLICIES:
+                        raise ValueError(f"Unsupported skill policy {pol!r} for {key!r}")
+                    if pol == "allow":
+                        merged_policies.pop(key, None)
+                    else:
+                        merged_policies[key] = pol
+            new_policies = merged_policies
+            remove_sec_keys.append("skill_policies")
+
+        if sec_updates or remove_sec_keys:
+            updated = _set_toml_table_keys(updated, "security", sec_updates, remove_keys=remove_sec_keys)
+        if new_policies is not None:
+            updated = _replace_toml_table(updated, "security.skill_policies", new_policies, quote_keys=True)
+
+        ui_updates: dict[str, Any] = {}
+        if terminal_mode is not None:
+            clean_term = terminal_mode.strip().lower()
+            if clean_term not in SUPPORTED_UI_TERMINAL_MODES:
+                raise ValueError(
+                    f"Unsupported ui.terminal_mode={clean_term!r}; expected {sorted(SUPPORTED_UI_TERMINAL_MODES)}"
+                )
+            ui_updates["terminal_mode"] = clean_term
+        if ui_updates:
+            updated = _set_toml_table_keys(updated, "ui", ui_updates)
+
+        dec_updates: dict[str, Any] = {}
+        if decision_mode is not None:
+            clean_dm = decision_mode.strip().lower()
+            if clean_dm not in SUPPORTED_DECISION_MODES:
+                raise ValueError(
+                    f"Unsupported decision.mode={clean_dm!r}; expected {sorted(SUPPORTED_DECISION_MODES)}"
+                )
+            dec_updates["mode"] = clean_dm
+        if decision_endpoint is not None:
+            dec_updates["endpoint"] = validate_loopback_endpoint(decision_endpoint)
+        if decision_recipient_tier is not None:
+            clean_tier = decision_recipient_tier.strip().lower()
+            if clean_tier not in SUPPORTED_RECIPIENT_TIERS:
+                raise ValueError(
+                    f"Unsupported decision.recipient_tier={clean_tier!r}; expected {sorted(SUPPORTED_RECIPIENT_TIERS)}"
+                )
+            dec_updates["recipient_tier"] = clean_tier
+        if decision_allow_b0_pii_redact is not None:
+            if type(decision_allow_b0_pii_redact) is not bool:
+                raise ValueError("decision.allow_b0_pii_redact must be a boolean")
+            dec_updates["allow_b0_pii_redact"] = decision_allow_b0_pii_redact
+        if decision_on_ask_background is not None:
+            clean_bg = decision_on_ask_background.strip().lower()
+            if clean_bg not in SUPPORTED_BG_ASK_POLICIES:
+                raise ValueError(
+                    f"Unsupported decision.on_ask_background={clean_bg!r}; expected {sorted(SUPPORTED_BG_ASK_POLICIES)}"
+                )
+            dec_updates["on_ask_background"] = clean_bg
+        if dec_updates:
+            updated = _set_toml_table_keys(updated, "decision", dec_updates)
+
+        root_updates: dict[str, Any] = {}
+        if allow_insecure_http is not None:
+            if type(allow_insecure_http) is not bool:
+                raise ValueError("root.allow_insecure_http must be a boolean")
+            root_updates["allow_insecure_http"] = allow_insecure_http
+        if auto_reflect_every_epochs is not None:
+            if type(auto_reflect_every_epochs) is not int or auto_reflect_every_epochs < 0:
+                raise ValueError("root.auto_reflect_every_epochs must be a non-negative integer")
+            root_updates["auto_reflect_every_epochs"] = auto_reflect_every_epochs
+        if root_updates:
+            updated = _set_toml_table_keys(updated, "root", root_updates)
+
+        tg_updates: dict[str, Any] = {}
+        if telegram_enabled is not None:
+            if type(telegram_enabled) is not bool:
+                raise ValueError("channels.telegram.enabled must be a boolean")
+            tg_updates["enabled"] = telegram_enabled
+        if telegram_allowed_user_id is not None:
+            if type(telegram_allowed_user_id) is not int or telegram_allowed_user_id <= 0:
+                raise ValueError("channels.telegram.allowed_user_id must be a positive integer")
+            tg_updates["allowed_user_id"] = telegram_allowed_user_id
+        if telegram_bot_token_ref is not None:
+            clean_ref = telegram_bot_token_ref.strip()
+            if not clean_ref or any(ord(ch) < 32 for ch in clean_ref):
+                raise ValueError("channels.telegram.bot_token_ref must be a valid secret reference")
+            tg_updates["bot_token_ref"] = clean_ref
+        if tg_updates:
+            updated = _set_toml_table_keys(updated, "channels.telegram", tg_updates)
+
+        parsed = tomllib.loads(updated)
+        refreshed = KernelConfig.from_dict(cfg.home, parsed)
+        atomic_write_text(cfg_path, updated, mode=0o600)
+        return refreshed
+
+
+def unmount_workbench(home: Path | str | None, wb_id: str) -> dict[str, Any]:
+    """Safely unmount a workbench and revoke its broker approvals, trusted worker entry, and skill policies."""
+    clean_id = wb_id.strip()
+    if not WB_ID_RE.fullmatch(clean_id):
+        raise ValueError(f"Invalid workbench ID: {wb_id!r}")
+    with kernel_config_lock(home) as locked_home:
+        cfg = KernelConfig.load(locked_home)
+        if clean_id not in cfg.mounts:
+            raise FileNotFoundError(f"Unknown mounted workbench: {clean_id}")
+        cfg_path = cfg.home / "kernel.toml"
+        updated = _set_toml_table_keys(cfg_path.read_text(encoding="utf-8"), "mounts", {}, remove_keys=(clean_id,))
+
+        prefix = f"{clean_id}/"
+        revoked_brokers = [ref for ref in cfg.security.broker_skills if ref.startswith(prefix)]
+        removed_trusted = clean_id in cfg.security.trusted_local_workers
+        sec_updates: dict[str, Any] = {}
+        if revoked_brokers:
+            sec_updates["broker_skills"] = [ref for ref in cfg.security.broker_skills if not ref.startswith(prefix)]
+        if removed_trusted:
+            sec_updates["trusted_local_workers"] = [w for w in cfg.security.trusted_local_workers if w != clean_id]
+
+        remaining_policies = {k: v for k, v in cfg.security.skill_policies if not k.startswith(prefix)}
+        removed_policies = len(remaining_policies) != len(cfg.security.skill_policies)
+        if sec_updates or removed_policies:
+            updated = _set_toml_table_keys(
+                updated,
+                "security",
+                sec_updates,
+                remove_keys=("skill_policies",) if removed_policies else (),
+            )
+        if removed_policies:
+            updated = _replace_toml_table(updated, "security.skill_policies", remaining_policies, quote_keys=True)
+
+        parsed = tomllib.loads(updated)
+        if clean_id in _as_table(parsed.get("mounts")):
+            raise RuntimeError("TOML unmount verification failed")
+        refreshed = KernelConfig.from_dict(cfg.home, parsed)
+        atomic_write_text(cfg_path, updated, mode=0o600)
+        atomic_write_text(cfg.home / "index.md", render_index_md(refreshed.mounts), mode=0o600)
+        return {
+            "unmounted": True,
+            "workbench": clean_id,
+            "revoked_brokers": revoked_brokers,
+            "removed_trusted_worker": removed_trusted,
+        }
 
 
 def _set_broker_skills_in_toml(raw_toml: str, new_list: Sequence[str]) -> str:

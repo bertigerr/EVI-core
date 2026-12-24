@@ -256,6 +256,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Approve broker_skills declared in [toolbox].broker_skills of workbench.toml",
     )
     p_wb_mount.add_argument("--home", default=None)
+    p_wb_unmount = wb_sub.add_parser("unmount", help="Unmount a workbench and revoke its broker/worker approvals")
+    p_wb_unmount.add_argument("id", help="Mounted workbench ID to unmount")
+    p_wb_unmount.add_argument("--home", default=None)
+    p_wb_revoke = wb_sub.add_parser("revoke-brokers", help="Revoke approved broker skills for a mounted workbench")
+    p_wb_revoke.add_argument("id", help="Mounted workbench ID")
+    p_wb_revoke.add_argument("--skills", nargs="*", default=None, help="Optional skill slugs (omit to revoke all)")
+    p_wb_revoke.add_argument("--home", default=None)
     p_wb_list = wb_sub.add_parser("list", help="List mounted workbenches")
     p_wb_list.add_argument("--home", default=None)
     p_wb_init = wb_sub.add_parser("init", help="Scaffold a new external workbench cartridge")
@@ -798,6 +805,18 @@ def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) 
                         f"Declared broker skills (not yet granted): {pending}\n"
                         "Inspect skills/ and re-run with --approve-brokers to authorize them.\n"
                     )
+            return 0
+        if args.wb_command == "unmount":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.unmount_existing_workbench(args.home, args.id)
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if args.wb_command == "revoke-brokers":
+            from evi_adapters import workbench_sdk
+
+            res = workbench_sdk.revoke_workbench_brokers(args.home, args.id, args.skills)
+            stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
             return 0
         if args.wb_command == "list":
             cfg = KernelConfig.load(args.home)

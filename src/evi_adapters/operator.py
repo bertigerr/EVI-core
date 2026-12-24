@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, TextIO
@@ -409,11 +409,19 @@ def security_audit(home: str | None) -> dict[str, Any]:
         "trusted_local_workers": list(cfg.security.trusted_local_workers),
         "broker_skills": list(cfg.security.broker_skills),
         "skill_policies": dict(cfg.security.skill_policies),
+        "lock_ui_relaxations": cfg.security.lock_ui_relaxations,
+        "terminal_mode": cfg.ui.terminal_mode,
+        "decision_mode": cfg.decision.mode,
+        "decision_recipient_tier": cfg.decision.recipient_tier,
+        "auto_reflect_every_epochs": cfg.root.auto_reflect_every_epochs,
+        "telegram_enabled": cfg.telegram.enabled,
         "allow_insecure_http": cfg.root.allow_insecure_http,
         "api_key_scheme": cfg.root.api_key_ref.partition("://")[0] if "://" in cfg.root.api_key_ref else "chatgpt",
     })
     if cfg.security.bash_mode == "host_unsandboxed":
         warnings.append("security.bash_mode='host_unsandboxed' grants full host shell permissions to ROOT")
+    if cfg.ui.terminal_mode == "host":
+        warnings.append("ui.terminal_mode='host' exposes an unsandboxed operator host shell in Active Space")
     if cfg.security.trusted_local_workers:
         names = ", ".join(cfg.security.trusted_local_workers)
         warnings.append(f"Trusted local (unsandboxed) workers enabled for: {names}")
@@ -476,6 +484,134 @@ def security_audit(home: str | None) -> dict[str, Any]:
         "bwrap": {"installed": bool(shutil.which("bwrap")), "namespaces_ok": bwrap_ok, "detail": bwrap_detail},
         "posture": posture,
     }
+
+
+def compute_relaxed_guards(
+    cfg: KernelConfig,
+    *,
+    allow_host_terminal_override: bool = False,
+    agent_security: Mapping[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Summarize active guard relaxations (host access, write modes, cleartext HTTP, approved brokers)."""
+    items: list[dict[str, str]] = []
+    if cfg.security.bash_mode == "host_unsandboxed":
+        items.append({
+            "id": "bash_mode:host_unsandboxed",
+            "severity": "high",
+            "label": "Host unsandboxed shell",
+            "detail": "security.bash_mode='host_unsandboxed' gives ROOT direct host shell execution.",
+        })
+    if allow_host_terminal_override or cfg.ui.terminal_mode == "host":
+        items.append({
+            "id": "ui.terminal_mode:host",
+            "severity": "high",
+            "label": "Host shell terminal",
+            "detail": "Active Space terminal can spawn an unsandboxed host shell.",
+        })
+    if cfg.security.trusted_local_workers:
+        names = ", ".join(cfg.security.trusted_local_workers)
+        items.append({
+            "id": "security.trusted_local_workers",
+            "severity": "high",
+            "label": f"Unsandboxed workers ({len(cfg.security.trusted_local_workers)})",
+            "detail": f"Trusted local host workers enabled for: {names}.",
+        })
+    if cfg.root.allow_insecure_http:
+        items.append({
+            "id": "root.allow_insecure_http",
+            "severity": "high",
+            "label": "Cleartext HTTP LLM gateway",
+            "detail": "root.allow_insecure_http=true permits unencrypted HTTP for non-loopback LLM calls.",
+        })
+    if cfg.security.broker_skills:
+        items.append({
+            "id": "security.broker_skills",
+            "severity": "medium",
+            "label": f"Host broker skills ({len(cfg.security.broker_skills)})",
+            "detail": "Approved broker skills run on the host with network and workbench .creds/ access.",
+        })
+    for wb_id, wb_root in sorted(cfg.mounts.items()):
+        ws_toml = wb_root / "workstation.toml"
+        if not ws_toml.is_file() or ws_toml.is_symlink():
+            continue
+        try:
+            ws_raw = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        accs = ws_raw.get("accounts") if isinstance(ws_raw, dict) else None
+        if not isinstance(accs, dict):
+            continue
+        rw_ids: list[str] = []
+        draft_ids: list[str] = []
+        http_ids: list[str] = []
+        for acc_id, entry in sorted(accs.items()):
+            if not isinstance(entry, dict):
+                continue
+            mode = str(entry.get("mode", "read_only")).strip()
+            if mode == "read_write":
+                rw_ids.append(str(acc_id))
+            elif mode == "draft":
+                draft_ids.append(str(acc_id))
+            if entry.get("allow_insecure_http") is True:
+                http_ids.append(str(acc_id))
+        if rw_ids:
+            items.append({
+                "id": f"workstation:{wb_id}:read_write",
+                "severity": "high",
+                "label": f"{wb_id} read_write ({len(rw_ids)})",
+                "detail": f"Connector accounts with write access: {', '.join(rw_ids)}.",
+            })
+        if draft_ids:
+            items.append({
+                "id": f"workstation:{wb_id}:draft",
+                "severity": "medium",
+                "label": f"{wb_id} draft ({len(draft_ids)})",
+                "detail": f"Connector accounts in draft mode: {', '.join(draft_ids)}.",
+            })
+        if http_ids:
+            items.append({
+                "id": f"workstation:{wb_id}:insecure_http",
+                "severity": "high",
+                "label": f"{wb_id} cleartext HTTP ({len(http_ids)})",
+                "detail": f"Connector accounts permitting cleartext HTTP: {', '.join(http_ids)}.",
+            })
+    if isinstance(agent_security, Mapping):
+        ncli = agent_security.get("native_cli")
+        if isinstance(ncli, Mapping) and ncli.get("enabled") is True:
+            raw_profiles = ncli.get("profiles")
+            profiles = raw_profiles if isinstance(raw_profiles, list) else []
+            edit_names = [
+                str(p.get("name", ""))
+                for p in profiles
+                if isinstance(p, Mapping) and p.get("enabled") is True and p.get("access") == "edit"
+            ]
+            ro_names = [
+                str(p.get("name", ""))
+                for p in profiles
+                if isinstance(p, Mapping) and p.get("enabled") is True and p.get("access") != "edit"
+            ]
+            if edit_names:
+                items.append({
+                    "id": "agent.native_cli:edit",
+                    "severity": "high",
+                    "label": f"Native CLI edit ({len(edit_names)})",
+                    "detail": f"Host-trusted CLI edit profiles enabled: {', '.join(edit_names)}.",
+                })
+            elif ro_names:
+                items.append({
+                    "id": "agent.native_cli:enabled",
+                    "severity": "medium",
+                    "label": f"Native CLI host ({len(ro_names)})",
+                    "detail": f"Host-trusted read-only CLI profiles enabled: {', '.join(ro_names)}.",
+                })
+            else:
+                items.append({
+                    "id": "agent.native_cli:enabled",
+                    "severity": "medium",
+                    "label": "Native CLI enabled",
+                    "detail": "EVI-agent native_cli is enabled in agent.toml (no profiles active).",
+                })
+    return items
 
 
 def diagnose(home: str | None) -> dict[str, Any]:

@@ -16,7 +16,7 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -29,12 +29,16 @@ from evi.config import (
     WB_ID_RE,
     KernelConfig,
     WorkbenchManifest,
+    _replace_toml_table,
+    _set_toml_table_keys,
     add_broker_skill,
     atomic_write_text,
     init_evi_home,
     load_skill_manifest,
     mount_workbench,
+    remove_broker_skills,
     resolve_evi_home,
+    unmount_workbench,
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
 from evi.db import KernelDB
@@ -52,6 +56,12 @@ _SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _BANNED_BROKER_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
 _SCP_GIT_URL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$")
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
+_WS_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_WS_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_WS_DOMAINS = frozenset({"tracker", "wiki", "chat", "mail", "code"})
+_WS_MODES = frozenset({"read_only", "draft", "read_write"})
+_WS_CRED_TYPES = frozenset({"none", "bearer", "basic", "rocketchat", "header"})
+_WS_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _GIT_TIMEOUT_SEC = 120
 _MAX_SHARE_FILE_BYTES = 131_072
 
@@ -876,6 +886,387 @@ def approve_workbench_brokers(
         "approved_brokers": approved,
         "pending_brokers": pending,
     }
+
+
+def revoke_workbench_brokers(
+    home: Path | str | None,
+    wb_id: str,
+    skill_slugs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Revoke one or all approved broker skills for a mounted workbench."""
+    cfg = KernelConfig.load(home)
+    if wb_id not in cfg.mounts:
+        raise FileNotFoundError(f"Unknown mounted workbench: {wb_id}")
+    wb_root = cfg.mounts[wb_id]
+    prefix = f"{wb_id}/"
+    if skill_slugs is None:
+        targets = [ref for ref in cfg.security.broker_skills if ref.startswith(prefix)]
+    else:
+        targets = []
+        for raw in skill_slugs:
+            slug = str(raw).strip()
+            if not slug:
+                continue
+            if "/" in slug:
+                wb_part, _, tail = slug.partition("/")
+                if wb_part != wb_id or not tail or "/" in tail:
+                    raise ValueError(f"Skill {raw!r} does not belong to workbench {wb_id!r}")
+                ref = f"{wb_id}/{tail}"
+            else:
+                ref = f"{wb_id}/{slug}"
+            if ref not in targets:
+                targets.append(ref)
+    revoked = list(remove_broker_skills(cfg.home, targets))
+    fresh_cfg = KernelConfig.load(cfg.home)
+    declared, approved, pending = _broker_summary(fresh_cfg, wb_id, wb_root)
+    return {
+        "workbench": wb_id,
+        "revoked": revoked,
+        "declared_brokers": declared,
+        "approved_brokers": approved,
+        "pending_brokers": pending,
+    }
+
+
+def unmount_existing_workbench(home: Path | str | None, wb_id: str) -> dict[str, Any]:
+    """Unmount a workbench and revoke its broker approvals, trusted local worker entry, and skill policies."""
+    return unmount_workbench(home, wb_id)
+
+
+def _validate_ws_base_url(raw_url: str, *, allow_insecure_http: bool) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("base_url must be a non-empty URL without whitespace")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in {"https", "http", "imaps"} or not host:
+        raise ValueError("base_url must use https://, imaps://, or loopback http://")
+    if parsed.username or parsed.password:
+        raise ValueError("base_url must not contain embedded credentials")
+    if scheme == "http" and host not in _WS_LOOPBACK_HOSTS and not allow_insecure_http:
+        raise ValueError("Cleartext http:// base_url requires allow_insecure_http=true")
+    return cleaned
+
+
+def _inspect_ws_cred_file(creds_dir: Path, auth_ref: str) -> tuple[bool, str, str]:
+    """Return (has_credential, cred_type, issue) without ever leaking secret values."""
+    if not _WS_ACCOUNT_ID_RE.fullmatch(auth_ref):
+        return False, "", "invalid_auth_ref"
+    cand = creds_dir / f"{auth_ref}.json"
+    if cand.is_symlink():
+        return False, "", "symlink_cred"
+    if not cand.exists():
+        return False, "", ""
+    st = cand.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return False, "", "unsafe_cred_file"
+    issue = ""
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            issue = "wrong_owner"
+        elif stat.S_IMODE(st.st_mode) & 0o077:
+            issue = f"insecure_perms:{stat.S_IMODE(st.st_mode):04o}"
+    try:
+        resolved = cand.resolve()
+        ensure_within_directory(resolved, creds_dir.resolve())
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError, SandboxViolationError):
+        return False, "", issue or "invalid_json"
+    if not isinstance(raw, dict):
+        return False, "", issue or "invalid_json"
+    ctype = str(raw.get("type", "bearer")).strip()
+    if ctype == "none":
+        configured = True
+    elif ctype in {"bearer", "header"}:
+        configured = bool(str(raw.get("token", "")).strip())
+    elif ctype == "basic":
+        configured = bool(str(raw.get("username", "")).strip() and str(raw.get("password", "")).strip())
+    elif ctype == "rocketchat":
+        configured = bool(str(raw.get("user_id", "")).strip() and str(raw.get("token", "")).strip())
+    else:
+        return False, ctype, issue or "unsupported_cred_type"
+    return configured, ctype, issue
+
+
+def describe_workstation_accounts(
+    wb_root: Path,
+    *,
+    scrubber: SecretScrubber | None = None,
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Inspect workstation.toml accounts and .creds readiness for a mounted workbench (never returns secrets)."""
+    ws_toml = wb_root / "workstation.toml"
+    has_config = ws_toml.is_file() or (wb_root / "workstation.example.toml").is_file()
+    if not ws_toml.is_file() or ws_toml.is_symlink():
+        return has_config, []
+    try:
+        raw = tomllib.loads(ws_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return True, []
+    accs = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(accs, dict):
+        return True, []
+    creds_dir = wb_root / ".creds"
+    out: list[dict[str, Any]] = []
+    for acc_id, entry in sorted(accs.items()):
+        if not isinstance(entry, dict):
+            continue
+        clean_id = str(acc_id).strip()
+        auth_ref = str(entry.get("auth_ref", clean_id)).strip() or clean_id
+        has_cred, cred_type, cred_issue = _inspect_ws_cred_file(creds_dir, auth_ref)
+        base_url = str(entry.get("base_url", "")).strip()
+        label = str(entry.get("label", "")).strip()
+        ca_bundle = str(entry.get("ca_bundle", "")).strip() if entry.get("ca_bundle") else ""
+        if scrubber is not None:
+            base_url = scrubber.scrub(base_url)
+            label = scrubber.scrub(label)
+        out.append({
+            "id": clean_id,
+            "label": label or clean_id,
+            "domain": str(entry.get("domain", "")).strip(),
+            "provider": str(entry.get("provider", "")).strip(),
+            "base_url": base_url,
+            "auth_ref": auth_ref,
+            "mode": str(entry.get("mode", "read_only")).strip(),
+            "enabled": bool(entry.get("enabled", True)),
+            "default": bool(entry.get("default", False)),
+            "allow_insecure_http": bool(entry.get("allow_insecure_http", False)),
+            "ca_bundle": ca_bundle,
+            "has_credential": has_cred,
+            "credential_type": cred_type,
+            "credential_issue": cred_issue,
+        })
+    return True, out
+
+
+def _write_ws_credential(wb_root: Path, auth_ref: str, cred_in: Mapping[str, Any]) -> str:
+    if not _WS_ACCOUNT_ID_RE.fullmatch(auth_ref):
+        raise ValueError(f"Invalid auth_ref: {auth_ref!r}")
+    ctype = str(cred_in.get("type", "bearer")).strip().lower()
+    if ctype not in _WS_CRED_TYPES:
+        raise ValueError(f"Unsupported credential type: {ctype!r}")
+    payload: dict[str, str] = {"type": ctype}
+    if ctype == "bearer":
+        tok = str(cred_in.get("token", "")).strip()
+        if not tok:
+            raise ValueError("Bearer credential requires a non-empty token")
+        payload["token"] = tok
+    elif ctype == "header":
+        hdr = str(cred_in.get("header", "")).strip()
+        tok = str(cred_in.get("token", "")).strip()
+        if not hdr or not tok or any(ch in hdr for ch in "\r\n: "):
+            raise ValueError("Header credential requires valid header name and non-empty token")
+        payload["header"] = hdr
+        payload["token"] = tok
+    elif ctype == "basic":
+        user = str(cred_in.get("username", "")).strip()
+        pwd = str(cred_in.get("password", "")).strip()
+        if not user or not pwd:
+            raise ValueError("Basic credential requires non-empty username and password")
+        payload["username"] = user
+        payload["password"] = pwd
+    elif ctype == "rocketchat":
+        uid = str(cred_in.get("user_id", "")).strip()
+        tok = str(cred_in.get("token", "")).strip()
+        if not uid or not tok:
+            raise ValueError("Rocket.Chat credential requires non-empty user_id and token")
+        payload["user_id"] = uid
+        payload["token"] = tok
+
+    creds_dir = wb_root / ".creds"
+    if creds_dir.is_symlink():
+        raise SandboxViolationError("Refusing to write into symlinked .creds directory")
+    creds_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(creds_dir, 0o700)
+    target = creds_dir / f"{auth_ref}.json"
+    if target.is_symlink():
+        raise SandboxViolationError(f"Refusing to overwrite symlinked credential file: {auth_ref}.json")
+    ensure_within_directory(target.resolve(), creds_dir.resolve())
+    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    return ctype
+
+
+def update_workstation_account(
+    wb_root: Path,
+    *,
+    action: str,
+    account_id: str,
+    mode: str | None = None,
+    enabled: bool | None = None,
+    allow_insecure_http: bool | None = None,
+    domain: str | None = None,
+    provider: str | None = None,
+    base_url: str | None = None,
+    label: str | None = None,
+    auth_ref: str | None = None,
+    ca_bundle: str | None = None,
+    default: bool | None = None,
+    credential: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically manage a workstation.toml account and optional 0600 write-only credential file."""
+    clean_id = account_id.strip()
+    if not _WS_ACCOUNT_ID_RE.fullmatch(clean_id):
+        raise ValueError(f"Invalid workstation account ID: {account_id!r}")
+    if action not in {"set_mode", "upsert", "delete", "set_credential"}:
+        raise ValueError(f"Unsupported workstation account action: {action!r}")
+
+    ws_toml = wb_root / "workstation.toml"
+    if ws_toml.is_symlink():
+        raise SandboxViolationError("Refusing to edit symlinked workstation.toml")
+    raw_text = ws_toml.read_text(encoding="utf-8") if ws_toml.is_file() else (
+        "[defaults]\ntimeout_sec = 15\nmax_response_bytes = 524888\nmax_snippet_chars = 600\n"
+    )
+    parsed = tomllib.loads(raw_text)
+    accounts = parsed.get("accounts") if isinstance(parsed, dict) else {}
+    if not isinstance(accounts, dict):
+        accounts = {}
+    existing = accounts.get(clean_id)
+    if existing is not None and not isinstance(existing, dict):
+        raise ValueError(f"Malformed [accounts.{clean_id}] table in workstation.toml")
+
+    table_name = f"accounts.{clean_id}"
+    if action == "delete":
+        if existing is None:
+            raise FileNotFoundError(f"Unknown workstation account: {clean_id}")
+        updated = _replace_toml_table(raw_text, table_name, {}, quote_keys=False)
+        tomllib.loads(updated)
+        atomic_write_text(ws_toml, updated, mode=0o600)
+        return {"deleted": True, "account": clean_id}
+
+    if action == "set_credential":
+        if existing is None:
+            raise FileNotFoundError(f"Unknown workstation account: {clean_id}")
+        if credential is None:
+            raise ValueError("credential payload is required")
+        target_ref = str(existing.get("auth_ref", clean_id)).strip() or clean_id
+        ctype = _write_ws_credential(wb_root, target_ref, credential)
+        return {"updated": True, "account": clean_id, "auth_ref": target_ref, "credential_type": ctype}
+
+    if action == "set_mode":
+        if existing is None:
+            raise FileNotFoundError(f"Unknown workstation account: {clean_id}")
+        updates: dict[str, Any] = {}
+        eff_insecure = bool(existing.get("allow_insecure_http", False))
+        if allow_insecure_http is not None:
+            if type(allow_insecure_http) is not bool:
+                raise ValueError("allow_insecure_http must be a boolean")
+            eff_insecure = allow_insecure_http
+            updates["allow_insecure_http"] = allow_insecure_http
+        if mode is not None:
+            clean_mode = mode.strip()
+            if clean_mode not in _WS_MODES:
+                raise ValueError(f"Unsupported mode {clean_mode!r}; expected {sorted(_WS_MODES)}")
+            updates["mode"] = clean_mode
+        if enabled is not None:
+            if type(enabled) is not bool:
+                raise ValueError("enabled must be a boolean")
+            updates["enabled"] = enabled
+        if not updates:
+            raise ValueError("Provide mode, enabled, and/or allow_insecure_http")
+        _validate_ws_base_url(str(existing.get("base_url", "")), allow_insecure_http=eff_insecure)
+        updated = _set_toml_table_keys(raw_text, table_name, updates)
+        tomllib.loads(updated)
+        atomic_write_text(ws_toml, updated, mode=0o600)
+        return {"updated": True, "account": clean_id, **updates}
+
+    # action == "upsert"
+    base_entry = dict(existing or {})
+    clean_domain = (domain if domain is not None else str(base_entry.get("domain", ""))).strip().lower()
+    if clean_domain not in _WS_DOMAINS:
+        raise ValueError(f"Unsupported domain {clean_domain!r}; expected {sorted(_WS_DOMAINS)}")
+    clean_provider = (provider if provider is not None else str(base_entry.get("provider", ""))).strip().lower()
+    if not _WS_PROVIDER_RE.fullmatch(clean_provider):
+        raise ValueError(f"Invalid provider: {clean_provider!r}")
+    eff_insecure = (
+        allow_insecure_http
+        if allow_insecure_http is not None
+        else bool(base_entry.get("allow_insecure_http", False))
+    )
+    if type(eff_insecure) is not bool:
+        raise ValueError("allow_insecure_http must be a boolean")
+    clean_url = _validate_ws_base_url(
+        base_url if base_url is not None else str(base_entry.get("base_url", "")),
+        allow_insecure_http=eff_insecure,
+    )
+    clean_mode = (mode if mode is not None else str(base_entry.get("mode", "read_only"))).strip()
+    if clean_mode not in _WS_MODES:
+        raise ValueError(f"Unsupported mode {clean_mode!r}; expected {sorted(_WS_MODES)}")
+    raw_auth_ref = auth_ref if auth_ref is not None else str(base_entry.get("auth_ref", clean_id))
+    clean_auth_ref = raw_auth_ref.strip() or clean_id
+    if not _WS_ACCOUNT_ID_RE.fullmatch(clean_auth_ref):
+        raise ValueError(f"Invalid auth_ref: {clean_auth_ref!r}")
+    clean_label = (label if label is not None else str(base_entry.get("label", ""))).strip()
+    if any(ord(ch) < 32 for ch in clean_label):
+        raise ValueError("label contains control characters")
+    clean_ca = (ca_bundle if ca_bundle is not None else str(base_entry.get("ca_bundle", "") or "")).strip()
+    if any(ch in clean_ca for ch in ("\x00", "\r", "\n")):
+        raise ValueError("Invalid ca_bundle path")
+    eff_default = default if default is not None else bool(base_entry.get("default", False))
+    if type(eff_default) is not bool:
+        raise ValueError("default must be a boolean")
+    eff_enabled = enabled if enabled is not None else bool(base_entry.get("enabled", True))
+    if type(eff_enabled) is not bool:
+        raise ValueError("enabled must be a boolean")
+
+    updates = {
+        "domain": clean_domain,
+        "provider": clean_provider,
+        "label": clean_label or clean_id,
+        "base_url": clean_url,
+        "auth_ref": clean_auth_ref,
+        "mode": clean_mode,
+        "enabled": eff_enabled,
+        "default": eff_default,
+        "allow_insecure_http": eff_insecure,
+    }
+    remove_keys: list[str] = []
+    if clean_ca:
+        updates["ca_bundle"] = clean_ca
+    else:
+        remove_keys.append("ca_bundle")
+
+    updated = _set_toml_table_keys(raw_text, table_name, updates, remove_keys=remove_keys)
+    tomllib.loads(updated)
+    atomic_write_text(ws_toml, updated, mode=0o600)
+
+    cred_saved = False
+    if credential is not None:
+        _write_ws_credential(wb_root, clean_auth_ref, credential)
+        cred_saved = True
+    return {"saved": True, "account": clean_id, "mode": clean_mode, "credential_saved": cred_saved}
+
+
+def reset_workstation_accounts(wb_root: Path) -> list[str]:
+    """Tighten all workstation.toml accounts back to read_only and disable cleartext HTTP when possible."""
+    ws_toml = wb_root / "workstation.toml"
+    if not ws_toml.is_file() or ws_toml.is_symlink():
+        return []
+    raw_text = ws_toml.read_text(encoding="utf-8")
+    parsed = tomllib.loads(raw_text)
+    accs = parsed.get("accounts") if isinstance(parsed, dict) else None
+    if not isinstance(accs, dict):
+        return []
+    updated = raw_text
+    changed: list[str] = []
+    for acc_id, entry in sorted(accs.items()):
+        if not isinstance(entry, dict) or not _WS_ACCOUNT_ID_RE.fullmatch(str(acc_id)):
+            continue
+        updates: dict[str, Any] = {}
+        if str(entry.get("mode", "read_only")).strip() != "read_only":
+            updates["mode"] = "read_only"
+        if entry.get("allow_insecure_http") is True:
+            raw_url = str(entry.get("base_url", "")).strip()
+            scheme = urlsplit(raw_url).scheme.lower()
+            host = (urlsplit(raw_url).hostname or "").lower()
+            if scheme != "http" or host in _WS_LOOPBACK_HOSTS:
+                updates["allow_insecure_http"] = False
+        if updates:
+            updated = _set_toml_table_keys(updated, f"accounts.{acc_id}", updates)
+            changed.append(f"{acc_id}: " + ", ".join(f"{k}={v}" for k, v in updates.items()))
+    if changed:
+        tomllib.loads(updated)
+        atomic_write_text(ws_toml, updated, mode=0o600)
+    return changed
 
 
 def sync_workbench(

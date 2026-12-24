@@ -37,6 +37,7 @@ max_spawn_depth = 1
 # - "bwrap": Linux bubblewrap, offline filtered read-only copy
 # - "host_unsandboxed": explicit trusted opt-in; runs bash with operator filesystem permissions
 bash_mode = "disabled"
+# lock_ui_relaxations = false  # Set true to block disabling/relaxing guards from the browser UI
 
 # Opt into trusted host workers or individual broker skills by workbench id.
 # trusted_local_workers = ["demo"]

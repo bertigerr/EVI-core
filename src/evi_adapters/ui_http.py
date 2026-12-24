@@ -34,7 +34,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from evi import __version__, memory, meter, skill_io
 from evi.config import (
     HEX_COLOR_RE,
+    SUPPORTED_BASH_MODES,
+    SUPPORTED_BG_ASK_POLICIES,
+    SUPPORTED_DECISION_MODES,
     SUPPORTED_NODE_PROFILES,
+    SUPPORTED_RECIPIENT_TIERS,
+    SUPPORTED_SKILL_POLICIES,
+    SUPPORTED_UI_TERMINAL_MODES,
     KernelConfig,
     WorkbenchManifest,
     atomic_write_text,
@@ -42,6 +48,7 @@ from evi.config import (
     kernel_config_lock,
     load_skill_manifest,
     resolve_secret_ref,
+    update_security_settings,
     validate_endpoint_url,
     validate_soul_text,
 )
@@ -55,17 +62,24 @@ from evi.ctl import (
 from evi.daemon import KernelRuntime
 from evi.db import KernelDB, utc_now_iso
 from evi.model import LLMError, StreamEvent, TransportFn
-from evi.sandbox import SandboxViolationError, SecretScrubber, resolve_workbench_secrets_dir
+from evi.sandbox import (
+    SandboxViolationError,
+    SecretScrubber,
+    ensure_within_directory,
+    resolve_workbench_secrets_dir,
+)
 from evi_adapters import (
     bug_report,
     capabilities,
     http,
     onboarding,
+    operator,
     pilot_log,
     reflect,
     self_guide,
     setup_flow,
     skills,
+    systemone,
     tasks,
     ui_browser,
     ui_files,
@@ -92,6 +106,18 @@ MODEL_CATALOG_TTL_SEC = 60.0
 
 class _ConcurrencyLimitError(RuntimeError):
     """Raised when too many direct UI skill executions are already running."""
+
+
+class _SecurityLockedError(PermissionError):
+    """Raised when security.lock_ui_relaxations=true blocks a UI protection relaxation."""
+
+
+class _ConfirmationRequiredError(ValueError):
+    """Raised when a protection relaxation request lacks explicit confirm_relax=true."""
+
+    def __init__(self, message: str, relaxations: Sequence[str]) -> None:
+        super().__init__(message)
+        self.relaxations = list(relaxations)
 
 
 class _SetupFailedError(RuntimeError):
@@ -133,8 +159,9 @@ _DIFF_ACTION_RE = re.compile(r"^/api/v1/diffs/([^/]+)/(approve|reject)$")
 _DIFF_SHOW_RE = re.compile(r"^/api/v1/diffs/([^/]+)$")
 _WORKER_ACTION_RE = re.compile(r"^/api/v1/workers/([^/]+)/action$")
 _ARTIFACT_GET_RE = re.compile(r"^/api/v1/artifacts/([^/]+)$")
-_WB_ACTION_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/(sync|check|approve-brokers)$")
+_WB_ACTION_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/(sync|check|approve-brokers|revoke-brokers|unmount)$")
 _WB_SCAFFOLD_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/skills/scaffold$")
+_WB_WS_ACCOUNT_RE = re.compile(r"^/api/v1/workbenches/([^/]+)/workstation/account$")
 _STAGED_SHOW_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)$")
 _STAGED_ACTION_RE = re.compile(r"^/api/v1/skills/staged/([^/]+)/([^/]+)/(test|approve|reject)$")
 _WS_TERMINAL_RE = re.compile(r"^/api/v1/ws/terminal/([a-zA-Z0-9_-]{4,64})$")
@@ -356,6 +383,13 @@ class UIBackend:
         soul_copied = self.rt.db.get_meta("soul_copied") == "1"
         intro_needed = ((not bool(soul_prefs)) or soul_copied) and (not onboarding_skipped)
         onboarding_needed = (not connected) or (not onboarding_complete and intro_needed)
+        agent_sec = self._agent_security_snapshot(cfg)
+        relaxed = operator.compute_relaxed_guards(
+            cfg,
+            allow_host_terminal_override=self.terminals.allow_host_override,
+            agent_security=agent_sec,
+        )
+        high_risk_count = sum(1 for item in relaxed if item.get("severity") == "high")
         snap: dict[str, Any] = {
             "version": __version__,
             "epoch_id": mmu.epoch_id,
@@ -377,6 +411,10 @@ class UIBackend:
             "hard_oom_active": mmu.hard_oom_active,
             "mounts": sorted(cfg.mounts),
             "telegram_enabled": cfg.telegram.enabled,
+            "auto_reflect_every_epochs": cfg.root.auto_reflect_every_epochs,
+            "relaxed_guards_count": len(relaxed),
+            "high_risk_guards_count": high_risk_count,
+            "security_locked": cfg.security.lock_ui_relaxations,
             "busy": self.rt.is_turn_active(),
         }
         with self._state_lock:
@@ -545,10 +583,11 @@ class UIBackend:
             return reflect.reject_diff(cfg, diff_id)
         raise ValueError(f"Unsupported diff action: {action!r}")
 
-    def _enqueue_reload_config(self) -> int:
+    def _enqueue_reload_config(self, *, silent: bool = False) -> int:
         scrubber = self._scrubber()
+        payload = json.dumps({"silent": True}) if silent else "{}"
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-            return db.enqueue_inbox(priority=0, source="operator", event_type="reload_config", payload="{}")
+            return db.enqueue_inbox(priority=0, source="operator", event_type="reload_config", payload=payload)
 
     def get_workbenches(self) -> dict[str, Any]:
         cfg = self._load_cfg()
@@ -629,6 +668,11 @@ class UIBackend:
                     raise FileNotFoundError(f"Unknown workbench: {clean_wb}")
                 return workbench_sdk.check_workbench(cfg.mounts[clean_wb])
             if action == "approve-brokers":
+                cfg = self._load_cfg()
+                if cfg.security.lock_ui_relaxations:
+                    raise _SecurityLockedError(
+                        "Approving broker skills from UI is locked (security.lock_ui_relaxations = true in kernel.toml)"
+                    )
                 raw_skills = body.get("skills")
                 skill_list: list[str] | None = None
                 if raw_skills is not None:
@@ -636,15 +680,643 @@ class UIBackend:
                         raise _ActionError("skills must be a list of skill slugs")
                     skill_list = [x.strip() for x in raw_skills if x.strip()]
                 res = workbench_sdk.approve_workbench_brokers(self.home, clean_wb, skill_list)
-                self._enqueue_reload_config()
+                self._audit_security(
+                    "ui_broker_approve",
+                    {"workbench": clean_wb, "newly_approved": res.get("newly_approved", [])},
+                )
+                self._enqueue_reload_config(silent=True)
                 return res
-        except FileNotFoundError:
-            raise
-        except _ActionError:
+            if action == "revoke-brokers":
+                raw_skills = body.get("skills")
+                skill_list_rev: list[str] | None = None
+                if raw_skills is not None:
+                    if not isinstance(raw_skills, list) or not all(isinstance(x, str) for x in raw_skills):
+                        raise _ActionError("skills must be a list of skill slugs")
+                    skill_list_rev = [x.strip() for x in raw_skills if x.strip()]
+                res = workbench_sdk.revoke_workbench_brokers(self.home, clean_wb, skill_list_rev)
+                self._audit_security(
+                    "ui_broker_revoke",
+                    {"workbench": clean_wb, "revoked": res.get("revoked", [])},
+                )
+                self._enqueue_reload_config(silent=True)
+                return res
+            if action == "unmount":
+                res = workbench_sdk.unmount_existing_workbench(self.home, clean_wb)
+                self._audit_security(
+                    "ui_workbench_unmount",
+                    {"workbench": clean_wb, "revoked_brokers": res.get("revoked_brokers", [])},
+                )
+                self._enqueue_reload_config(silent=True)
+                return res
+        except (FileNotFoundError, _ActionError, _SecurityLockedError):
             raise
         except (ValueError, RuntimeError, SandboxViolationError, OSError) as exc:
             raise _ActionError(scrubber.scrub(str(exc))) from None
         raise ValueError(f"Unsupported workbench action: {action}")
+
+    def _audit_security(self, kind: str, detail: Mapping[str, Any]) -> None:
+        scrubber = self._scrubber()
+        summary = scrubber.scrub(json.dumps(dict(detail), ensure_ascii=False, sort_keys=True))
+        with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            run_id = db.start_run(f"ui-security:{kind}")
+            op = db.intent(run_id, kind, summary, "node:security", "ui")
+            db.outcome(op, "ok", summary)
+            db.finish_run(run_id, "completed", summary)
+
+    def _agent_security_snapshot(self, cfg: KernelConfig) -> dict[str, Any] | None:
+        hook = self.rt.extensions.security_inspect
+        if hook is None:
+            return None
+        try:
+            raw = hook(cfg)
+            return dict(raw) if isinstance(raw, Mapping) else None
+        except Exception as exc:
+            _LOG.warning("Agent security_inspect failed: %s", type(exc).__name__)
+            return {"error": self._scrubber().scrub(str(exc))}
+
+    def get_security_state(self) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        audit = operator.security_audit(str(self.home))
+        agent_sec = self._agent_security_snapshot(cfg)
+        relaxed = operator.compute_relaxed_guards(
+            cfg,
+            allow_host_terminal_override=self.terminals.allow_host_override,
+            agent_security=agent_sec,
+        )
+        high_risk_count = sum(1 for item in relaxed if item.get("severity") == "high")
+
+        bwrap_ok = bool(audit.get("bwrap", {}).get("namespaces_ok"))
+        installed_skills = capabilities.list_installed_skills(cfg, bwrap_ok=bwrap_ok)
+        skills_by_wb: dict[str, list[dict[str, Any]]] = {}
+        for sk in installed_skills:
+            wb_key = str(sk.get("workbench", ""))
+            skills_by_wb.setdefault(wb_key, []).append({
+                "ref": str(sk.get("ref", "")),
+                "name": str(sk.get("name", "")),
+                "title": scrubber.scrub(str(sk.get("title") or sk.get("name") or "")),
+                "broker": bool(sk.get("broker")),
+                "policy": str(sk.get("policy", "allow")),
+                "status": str(sk.get("status", "available")),
+            })
+
+        wb_items: list[dict[str, Any]] = []
+        wb_meta_by_id = {str(w["id"]): w for w in workbench_sdk.describe_workbenches(cfg)}
+        trusted_set = set(cfg.security.trusted_local_workers)
+        for wb_id, wb_root in sorted(cfg.mounts.items()):
+            mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+            meta = wb_meta_by_id.get(wb_id, {})
+            declared_set = set(meta.get("declared_brokers", ()))
+            wb_skills = []
+            for sk in skills_by_wb.get(wb_id, []):
+                is_declared_broker = sk["ref"] in declared_set
+                pol = str(sk.get("policy", "allow"))
+                if pol == "deny" or (is_declared_broker and not sk.get("broker")):
+                    access_mode = "off"
+                elif pol == "require_approval":
+                    access_mode = "ask"
+                else:
+                    access_mode = "on"
+                wb_skills.append({**sk, "declared_broker": is_declared_broker, "access": access_mode})
+            has_ws_cfg, ws_accounts = workbench_sdk.describe_workstation_accounts(wb_root, scrubber=scrubber)
+            wb_items.append({
+                "id": wb_id,
+                "name": scrubber.scrub(mf.name),
+                "role": mf.role,
+                "sandbox": mf.sandbox,
+                "trusted_local_worker": wb_id in trusted_set,
+                "declared_brokers": list(meta.get("declared_brokers", ())),
+                "approved_brokers": list(meta.get("approved_brokers", ())),
+                "pending_brokers": list(meta.get("pending_brokers", ())),
+                "skills": wb_skills,
+                "has_workstation_config": has_ws_cfg,
+                "workstation_accounts": ws_accounts,
+            })
+
+        dec_probe: dict[str, Any] = {"reachable": False, "supports_decisions": False, "error": ""}
+        if cfg.decision.mode == "systemone":
+            try:
+                be = systemone.build_decision_backend(cfg)
+                if be is not None and hasattr(be, "probe"):
+                    probe_res = be.probe()
+                    dec_probe = {
+                        "reachable": bool(probe_res.get("reachable", False)),
+                        "supports_decisions": bool(probe_res.get("supports_decisions", False)),
+                        "error": scrubber.scrub(str(probe_res.get("error") or "")),
+                    }
+            except Exception as exc:
+                dec_probe["error"] = scrubber.scrub(str(exc))
+
+        tg_configured = bool(
+            cfg.telegram.allowed_user_id > 0 and resolve_secret_ref(cfg.telegram.bot_token_ref, required=False)
+        )
+        return {
+            "lock_ui_relaxations": cfg.security.lock_ui_relaxations,
+            "relaxed_guards": relaxed,
+            "relaxed_guards_count": len(relaxed),
+            "high_risk_guards_count": high_risk_count,
+            "security": {
+                "bash_mode": cfg.security.bash_mode,
+                "trusted_local_workers": list(cfg.security.trusted_local_workers),
+                "broker_skills": list(cfg.security.broker_skills),
+                "skill_policies": dict(cfg.security.skill_policies),
+                "lock_ui_relaxations": cfg.security.lock_ui_relaxations,
+            },
+            "ui": {
+                "terminal_mode": cfg.ui.terminal_mode,
+                "terminal_host_override": self.terminals.allow_host_override,
+                "effective_terminal_mode": self.terminals.effective_mode(cfg),
+            },
+            "decision": {
+                "mode": cfg.decision.mode,
+                "endpoint": cfg.decision.endpoint,
+                "recipient_tier": cfg.decision.recipient_tier,
+                "effective_recipient_tier": cfg.effective_recipient_tier(),
+                "allow_b0_pii_redact": cfg.decision.allow_b0_pii_redact,
+                "on_ask_background": cfg.decision.on_ask_background,
+                "probe": dec_probe,
+            },
+            "root": {
+                "allow_insecure_http": cfg.root.allow_insecure_http,
+                "auto_reflect_every_epochs": cfg.root.auto_reflect_every_epochs,
+            },
+            "telegram": {
+                "enabled": cfg.telegram.enabled,
+                "configured": tg_configured,
+                "allowed_user_id": cfg.telegram.allowed_user_id or None,
+            },
+            "workbenches": wb_items,
+            "agent": agent_sec,
+            "audit": {
+                "ok": bool(audit.get("ok")),
+                "high": [scrubber.scrub(str(x)) for x in audit.get("high", ())],
+                "warnings": [scrubber.scrub(str(x)) for x in audit.get("warnings", ())],
+                "bwrap": dict(audit.get("bwrap", {})),
+            },
+        }
+
+    def update_security_state(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        confirm_relax = body.get("confirm_relax") is True
+
+        bash_rank = {"disabled": 0, "bwrap": 1, "host_unsandboxed": 2}
+        term_rank = {"off": 0, "workbench_bwrap": 1, "host": 2}
+        dec_rank = {"off": 0, "b0": 1, "systemone": 2}
+        pol_rank = {"deny": 0, "require_approval": 1, "allow": 2}
+
+        relaxations: list[str] = []
+
+        raw_lock = body.get("lock_ui_relaxations")
+        lock_val: bool | None = None
+        if raw_lock is not None:
+            if type(raw_lock) is not bool:
+                raise _ActionError("lock_ui_relaxations must be a boolean")
+            if cfg.security.lock_ui_relaxations and not raw_lock:
+                raise _SecurityLockedError(
+                    "Cannot unlock security.lock_ui_relaxations from the UI; edit kernel.toml directly on disk."
+                )
+            lock_val = raw_lock
+
+        bash_mode: str | None = None
+        if "bash_mode" in body and body["bash_mode"] is not None:
+            val = str(body["bash_mode"]).strip()
+            if val not in SUPPORTED_BASH_MODES:
+                raise _ActionError(f"Unsupported bash_mode: {val!r}")
+            bash_mode = val
+            if bash_rank[val] > bash_rank[cfg.security.bash_mode]:
+                relaxations.append(f"Shell access: {cfg.security.bash_mode} -> {val}")
+
+        terminal_mode: str | None = None
+        if "terminal_mode" in body and body["terminal_mode"] is not None:
+            val = str(body["terminal_mode"]).strip().lower()
+            if val not in SUPPORTED_UI_TERMINAL_MODES:
+                raise _ActionError(f"Unsupported terminal_mode: {val!r}")
+            terminal_mode = val
+            if term_rank[val] > term_rank[cfg.ui.terminal_mode]:
+                relaxations.append(f"Terminal mode: {cfg.ui.terminal_mode} -> {val}")
+
+        trusted_workers: list[str] | None = None
+        if "trusted_local_workers" in body and body["trusted_local_workers"] is not None:
+            raw_tw = body["trusted_local_workers"]
+            if not isinstance(raw_tw, list) or not all(isinstance(x, str) for x in raw_tw):
+                raise _ActionError("trusted_local_workers must be a list of workbench IDs")
+            trusted_workers = [x.strip() for x in raw_tw if x.strip()]
+            cur_tw = set(cfg.security.trusted_local_workers)
+            for wb in trusted_workers:
+                if wb not in cur_tw:
+                    relaxations.append(f"Disable worker sandbox for workbench '{wb}'")
+        elif isinstance(body.get("trusted_local_worker"), Mapping):
+            entry = body["trusted_local_worker"]
+            wb = str(entry.get("workbench") or "").strip()
+            trusted_flag = entry.get("trusted")
+            if not wb or type(trusted_flag) is not bool:
+                raise _ActionError("trusted_local_worker requires workbench (string) and trusted (boolean)")
+            cur_list = list(cfg.security.trusted_local_workers)
+            if trusted_flag:
+                if wb not in cur_list:
+                    cur_list.append(wb)
+                    relaxations.append(f"Disable worker sandbox for workbench '{wb}'")
+            else:
+                cur_list = [x for x in cur_list if x != wb]
+            trusted_workers = cur_list
+
+        skill_policies_patch: dict[str, str] | None = None
+        broker_skills_next: list[str] | None = None
+        if "skill_policies" in body and body["skill_policies"] is not None:
+            raw_sp = body["skill_policies"]
+            if not isinstance(raw_sp, Mapping):
+                raise _ActionError("skill_policies must be a mapping of '<workbench>/<skill>' to policy")
+            skill_policies_patch = {}
+            for raw_k, raw_v in raw_sp.items():
+                k = str(raw_k).strip()
+                v = str(raw_v).strip()
+                if v not in SUPPORTED_SKILL_POLICIES:
+                    raise _ActionError(f"Unsupported skill policy {v!r} for {k!r}")
+                skill_policies_patch[k] = v
+                cur_pol = cfg.security.policy_for_skill(k)
+                if pol_rank[v] > pol_rank[cur_pol]:
+                    relaxations.append(f"Skill policy {k}: {cur_pol} -> {v}")
+
+        if "skill_access" in body and body["skill_access"] is not None:
+            raw_sa = body["skill_access"]
+            if not isinstance(raw_sa, Mapping):
+                raise _ActionError("skill_access must be a mapping of '<workbench>/<skill>' to off|ask|on")
+            wb_declared_brokers: dict[str, set[str]] = {}
+            for wb_id, wb_root in cfg.mounts.items():
+                mf = WorkbenchManifest.load_optional(wb_id, wb_root)
+                wb_declared_brokers[wb_id] = {f"{wb_id}/{slug}" for slug in mf.declared_broker_skills}
+            merged_sp = dict(skill_policies_patch or {})
+            cur_brokers = list(cfg.security.broker_skills)
+            brokers_changed = False
+            access_rank = {"off": 0, "ask": 1, "on": 2}
+            access_to_pol = {"off": "deny", "ask": "require_approval", "on": "allow"}
+            for raw_ref, raw_mode in raw_sa.items():
+                ref = str(raw_ref).strip()
+                mode = str(raw_mode).strip().lower()
+                if mode not in access_rank:
+                    raise _ActionError(f"Unsupported skill_access mode {mode!r} for {ref!r}; use off, ask, or on")
+                wb_id, sep, slug = ref.partition("/")
+                if not sep or not slug or "/" in slug or wb_id not in cfg.mounts:
+                    raise _ActionError(f"Unknown mounted workbench skill reference: {ref!r}")
+                is_declared_broker = ref in wb_declared_brokers.get(wb_id, set())
+                cur_pol = cfg.security.policy_for_skill(ref)
+                cur_broker_ok = ref in cur_brokers
+                if cur_pol == "deny" or (is_declared_broker and not cur_broker_ok):
+                    cur_access = "off"
+                elif cur_pol == "require_approval":
+                    cur_access = "ask"
+                else:
+                    cur_access = "on"
+                merged_sp[ref] = access_to_pol[mode]
+                if is_declared_broker:
+                    if mode == "off" and cur_broker_ok:
+                        cur_brokers = [b for b in cur_brokers if b != ref]
+                        brokers_changed = True
+                    elif mode in {"ask", "on"} and not cur_broker_ok:
+                        cur_brokers.append(ref)
+                        brokers_changed = True
+                if access_rank[mode] > access_rank[cur_access]:
+                    if is_declared_broker and not cur_broker_ok:
+                        relaxations.append(f"Enable network connector skill {ref} ({mode})")
+                    else:
+                        relaxations.append(f"Skill {ref}: {cur_access} -> {mode}")
+            skill_policies_patch = merged_sp
+            if brokers_changed:
+                broker_skills_next = cur_brokers
+
+        allow_insecure_http: bool | None = None
+        if "allow_insecure_http" in body and body["allow_insecure_http"] is not None:
+            raw_http = body["allow_insecure_http"]
+            if type(raw_http) is not bool:
+                raise _ActionError("allow_insecure_http must be a boolean")
+            allow_insecure_http = raw_http
+            if raw_http and not cfg.root.allow_insecure_http:
+                relaxations.append("Allow cleartext HTTP for non-loopback LLM endpoints")
+
+        auto_reflect: int | None = None
+        if "auto_reflect_every_epochs" in body and body["auto_reflect_every_epochs"] is not None:
+            raw_ar = body["auto_reflect_every_epochs"]
+            if type(raw_ar) is not int or raw_ar < 0 or raw_ar > 1000:
+                raise _ActionError("auto_reflect_every_epochs must be an integer in 0..1000")
+            auto_reflect = raw_ar
+
+        telegram_enabled: bool | None = None
+        telegram_allowed_user_id: int | None = None
+        telegram_bot_token: str | None = None
+        if "telegram_enabled" in body and body["telegram_enabled"] is not None:
+            raw_tg = body["telegram_enabled"]
+            if type(raw_tg) is not bool:
+                raise _ActionError("telegram_enabled must be a boolean")
+            telegram_enabled = raw_tg
+        if "telegram" in body and body["telegram"] is not None:
+            raw_tg_obj = body["telegram"]
+            if not isinstance(raw_tg_obj, Mapping):
+                raise _ActionError("telegram must be an object")
+            if "enabled" in raw_tg_obj and raw_tg_obj["enabled"] is not None:
+                if type(raw_tg_obj["enabled"]) is not bool:
+                    raise _ActionError("telegram.enabled must be a boolean")
+                telegram_enabled = raw_tg_obj["enabled"]
+            if "allowed_user_id" in raw_tg_obj and raw_tg_obj["allowed_user_id"] is not None:
+                raw_uid = raw_tg_obj["allowed_user_id"]
+                if isinstance(raw_uid, str) and raw_uid.strip().isdigit():
+                    raw_uid = int(raw_uid.strip())
+                if type(raw_uid) is not int or raw_uid <= 0:
+                    raise _ActionError("telegram.allowed_user_id must be a positive integer")
+                telegram_allowed_user_id = raw_uid
+            if "bot_token" in raw_tg_obj and raw_tg_obj["bot_token"] is not None:
+                tok = str(raw_tg_obj["bot_token"]).strip()
+                if not tok or any(ch.isspace() or ord(ch) < 32 for ch in tok):
+                    raise _ActionError("telegram.bot_token must be a non-empty token without whitespace")
+                telegram_bot_token = tok
+        if telegram_enabled is True:
+            eff_uid = telegram_allowed_user_id if telegram_allowed_user_id is not None else cfg.telegram.allowed_user_id
+            eff_has_tok = bool(telegram_bot_token) or bool(
+                resolve_secret_ref(cfg.telegram.bot_token_ref, required=False)
+            )
+            if eff_uid <= 0 or not eff_has_tok:
+                raise _ActionError("Provide Telegram bot token and numeric user ID before enabling Telegram.")
+
+        dec_mode: str | None = None
+        dec_endpoint: str | None = None
+        dec_tier: str | None = None
+        dec_pii_redact: bool | None = None
+        dec_bg_ask: str | None = None
+        if "decision" in body and body["decision"] is not None:
+            raw_dec = body["decision"]
+            if not isinstance(raw_dec, Mapping):
+                raise _ActionError("decision must be an object")
+            if "mode" in raw_dec and raw_dec["mode"] is not None:
+                val = str(raw_dec["mode"]).strip().lower()
+                if val not in SUPPORTED_DECISION_MODES:
+                    raise _ActionError(f"Unsupported decision.mode: {val!r}")
+                dec_mode = val
+                if dec_rank[val] < dec_rank[cfg.decision.mode]:
+                    relaxations.append(f"Egress DLP guard: {cfg.decision.mode} -> {val}")
+            if "endpoint" in raw_dec and raw_dec["endpoint"] is not None:
+                dec_endpoint = str(raw_dec["endpoint"]).strip()
+            if "recipient_tier" in raw_dec and raw_dec["recipient_tier"] is not None:
+                val = str(raw_dec["recipient_tier"]).strip().lower()
+                if val not in SUPPORTED_RECIPIENT_TIERS:
+                    raise _ActionError(f"Unsupported decision.recipient_tier: {val!r}")
+                dec_tier = val
+                if val == "local" and cfg.decision.recipient_tier != "local":
+                    relaxations.append(f"Egress recipient_tier: {cfg.decision.recipient_tier} -> local (bypasses DLP)")
+            if "allow_b0_pii_redact" in raw_dec and raw_dec["allow_b0_pii_redact"] is not None:
+                if type(raw_dec["allow_b0_pii_redact"]) is not bool:
+                    raise _ActionError("decision.allow_b0_pii_redact must be a boolean")
+                dec_pii_redact = raw_dec["allow_b0_pii_redact"]
+                if not dec_pii_redact and cfg.decision.allow_b0_pii_redact:
+                    relaxations.append("Disable automatic B0 PII redaction")
+            if "on_ask_background" in raw_dec and raw_dec["on_ask_background"] is not None:
+                val = str(raw_dec["on_ask_background"]).strip().lower()
+                if val not in SUPPORTED_BG_ASK_POLICIES:
+                    raise _ActionError(f"Unsupported decision.on_ask_background: {val!r}")
+                dec_bg_ask = val
+
+        agent_payload: Mapping[str, Any] | None = None
+        if "agent" in body and body["agent"] is not None:
+            raw_agent = body["agent"]
+            if not isinstance(raw_agent, Mapping):
+                raise _ActionError("agent must be an object")
+            if self.rt.extensions.security_update is None:
+                raise _ActionError("This node is not running under EVI-agent")
+            agent_payload = raw_agent
+            cur_agent = self._agent_security_snapshot(cfg) or {}
+            raw_cur_ncli = cur_agent.get("native_cli")
+            cur_ncli: Mapping[str, Any] = raw_cur_ncli if isinstance(raw_cur_ncli, Mapping) else {}
+            cur_enabled = bool(cur_ncli.get("enabled", False))
+            if raw_agent.get("native_cli_enabled") is True and not cur_enabled:
+                relaxations.append("Enable EVI-agent host-trusted native CLI sessions")
+            cur_profiles: dict[str, Mapping[str, Any]] = {}
+            raw_cur_profs = cur_ncli.get("profiles")
+            for p in raw_cur_profs if isinstance(raw_cur_profs, list) else ():
+                if isinstance(p, Mapping) and p.get("name"):
+                    cur_profiles[str(p["name"])] = p
+            raw_profs = raw_agent.get("profiles")
+            if isinstance(raw_profs, Mapping):
+                for pname, pupdate in raw_profs.items():
+                    if not isinstance(pupdate, Mapping):
+                        continue
+                    prev = cur_profiles.get(str(pname), {})
+                    if pupdate.get("enabled") is True and not bool(prev.get("enabled", False)):
+                        relaxations.append(f"Enable host native CLI profile '{pname}'")
+                    if pupdate.get("access") == "edit" and str(prev.get("access", "read_only")) != "edit":
+                        relaxations.append(f"Grant edit access to host native CLI profile '{pname}'")
+                    if pupdate.get("trusted_account") is True and not bool(prev.get("trusted_account", False)):
+                        relaxations.append(f"Pass local HOME login to native CLI profile '{pname}'")
+
+        if relaxations:
+            if cfg.security.lock_ui_relaxations:
+                raise _SecurityLockedError(
+                    "Security relaxations are locked in kernel.toml (security.lock_ui_relaxations = true). "
+                    "Only tightening or revoking permissions is allowed from the UI."
+                )
+            if not confirm_relax:
+                raise _ConfirmationRequiredError(
+                    "Explicit confirm_relax=true is required to disable or relax protections.",
+                    relaxations,
+                )
+
+        telegram_bot_token_ref: str | None = None
+        try:
+            if telegram_bot_token is not None:
+                runtime_dir = self.home / "runtime"
+                if runtime_dir.is_symlink():
+                    raise SandboxViolationError("Refusing symlinked runtime directory")
+                runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(runtime_dir, 0o700)
+                tok_path = runtime_dir / "telegram.token"
+                if tok_path.is_symlink():
+                    raise SandboxViolationError("Refusing symlinked telegram.token file")
+                ensure_within_directory(tok_path.resolve(), runtime_dir.resolve())
+                atomic_write_text(tok_path, telegram_bot_token + "\n", mode=0o600)
+                telegram_bot_token_ref = f"file://{tok_path}"
+            refreshed = update_security_settings(
+                self.home,
+                bash_mode=bash_mode,
+                trusted_local_workers=trusted_workers,
+                broker_skills=broker_skills_next,
+                skill_policies_patch=skill_policies_patch,
+                lock_ui_relaxations=lock_val,
+                terminal_mode=terminal_mode,
+                decision_mode=dec_mode,
+                decision_endpoint=dec_endpoint,
+                decision_recipient_tier=dec_tier,
+                decision_allow_b0_pii_redact=dec_pii_redact,
+                decision_on_ask_background=dec_bg_ask,
+                allow_insecure_http=allow_insecure_http,
+                auto_reflect_every_epochs=auto_reflect,
+                telegram_enabled=telegram_enabled,
+                telegram_allowed_user_id=telegram_allowed_user_id,
+                telegram_bot_token_ref=telegram_bot_token_ref,
+            )
+            if agent_payload is not None and self.rt.extensions.security_update is not None:
+                self.rt.extensions.security_update(refreshed, agent_payload)
+        except (ValueError, TypeError, FileNotFoundError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+
+        audit_keys = sorted(k for k in body if k != "confirm_relax")
+        self._audit_security(
+            "ui_security_update",
+            {
+                "fields": audit_keys,
+                "relaxations": relaxations,
+                "telegram_token_updated": telegram_bot_token is not None,
+            },
+        )
+        self._enqueue_reload_config(silent=True)
+        return self.get_security_state()
+
+    def reset_security_defaults(self) -> dict[str, Any]:
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        reset_actions: list[str] = []
+        skipped: list[str] = []
+
+        disable_http: bool | None = None
+        if cfg.root.allow_insecure_http:
+            parsed = urlsplit(cfg.root.base_url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
+                skipped.append(
+                    "Kept root.allow_insecure_http=true because current root.base_url uses external http://"
+                )
+            else:
+                disable_http = False
+                reset_actions.append("root.allow_insecure_http = false")
+
+        if cfg.security.bash_mode != "disabled":
+            reset_actions.append(f"bash_mode: {cfg.security.bash_mode} -> disabled")
+        if cfg.security.trusted_local_workers:
+            reset_actions.append(f"cleared {len(cfg.security.trusted_local_workers)} trusted_local_workers")
+        if cfg.security.broker_skills:
+            reset_actions.append(f"revoked {len(cfg.security.broker_skills)} broker_skills")
+        if cfg.ui.terminal_mode == "host":
+            reset_actions.append("ui.terminal_mode: host -> workbench_bwrap")
+
+        try:
+            refreshed = update_security_settings(
+                self.home,
+                bash_mode="disabled",
+                trusted_local_workers=(),
+                broker_skills=(),
+                terminal_mode="workbench_bwrap" if cfg.ui.terminal_mode == "host" else None,
+                allow_insecure_http=disable_http,
+            )
+            for wb_id, wb_root in sorted(refreshed.mounts.items()):
+                ws_changes = workbench_sdk.reset_workstation_accounts(wb_root)
+                for item in ws_changes:
+                    reset_actions.append(f"workstation {wb_id}: {item}")
+            if self.rt.extensions.security_update is not None:
+                agent_res = self.rt.extensions.security_update(refreshed, {"reset_safe": True})
+                if isinstance(agent_res, Mapping) and agent_res.get("changed"):
+                    reset_actions.append("EVI-agent native_cli disabled and profiles set to read_only")
+        except (ValueError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+
+        if self.terminals.allow_host_override:
+            skipped.append("Server was launched with --enable-terminal; restart without it to lock host terminal.")
+
+        self._audit_security("ui_security_reset", {"reset_actions": reset_actions, "skipped": skipped})
+        self._enqueue_reload_config(silent=True)
+        state = self.get_security_state()
+        state["reset_actions"] = reset_actions
+        state["skipped"] = skipped
+        return state
+
+    def manage_workstation_account(self, wb_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        clean_wb = unquote(wb_id).strip()
+        cfg = self._load_cfg()
+        scrubber = self._scrubber()
+        if clean_wb not in cfg.mounts:
+            raise FileNotFoundError(f"Unknown workbench: {clean_wb}")
+        wb_root = cfg.mounts[clean_wb]
+
+        action = str(body.get("action") or "set_mode").strip().lower()
+        account_id = str(body.get("account") or "").strip()
+        if not account_id:
+            raise _ActionError("account is required")
+        confirm_relax = body.get("confirm_relax") is True
+
+        mode_rank = {"read_only": 0, "draft": 1, "read_write": 2}
+        _, existing_accounts = workbench_sdk.describe_workstation_accounts(wb_root, scrubber=scrubber)
+        prev = next((a for a in existing_accounts if a["id"] == account_id), None)
+        prev_mode = str(prev["mode"]) if prev is not None else "read_only"
+        prev_http = bool(prev["allow_insecure_http"]) if prev is not None else False
+
+        relaxations: list[str] = []
+        raw_mode = body.get("mode")
+        new_mode = str(raw_mode).strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+        if new_mode is not None and new_mode in mode_rank and mode_rank[new_mode] > mode_rank.get(prev_mode, 0):
+            relaxations.append(f"Connector {clean_wb}/{account_id} mode: {prev_mode} -> {new_mode}")
+        raw_http = body.get("allow_insecure_http")
+        new_http = raw_http if isinstance(raw_http, bool) else None
+        if new_http is True and not prev_http:
+            relaxations.append(f"Connector {clean_wb}/{account_id}: allow cleartext HTTP")
+
+        if relaxations and action in {"set_mode", "upsert"}:
+            if cfg.security.lock_ui_relaxations:
+                raise _SecurityLockedError(
+                    "Security relaxations are locked in kernel.toml (security.lock_ui_relaxations = true)."
+                )
+            if not confirm_relax:
+                raise _ConfirmationRequiredError(
+                    "Explicit confirm_relax=true is required to relax connector access mode.",
+                    relaxations,
+                )
+
+        raw_cred = body.get("credential")
+        cred_map = raw_cred if isinstance(raw_cred, Mapping) else None
+        raw_default = body.get("default")
+        default_flag = raw_default if isinstance(raw_default, bool) else None
+        raw_enabled = body.get("enabled")
+        enabled_flag = raw_enabled if isinstance(raw_enabled, bool) else None
+        auto_enable_skill = body.get("auto_enable_skill") is True
+
+        try:
+            res = workbench_sdk.update_workstation_account(
+                wb_root,
+                action=action,
+                account_id=account_id,
+                mode=new_mode,
+                enabled=enabled_flag,
+                allow_insecure_http=new_http,
+                domain=str(body["domain"]) if body.get("domain") is not None else None,
+                provider=str(body["provider"]) if body.get("provider") is not None else None,
+                base_url=str(body["base_url"]) if body.get("base_url") is not None else None,
+                label=str(body["label"]) if body.get("label") is not None else None,
+                auth_ref=str(body["auth_ref"]) if body.get("auth_ref") is not None else None,
+                ca_bundle=str(body["ca_bundle"]) if body.get("ca_bundle") is not None else None,
+                default=default_flag,
+                credential=cred_map,
+            )
+            if action == "upsert" and auto_enable_skill and not cfg.security.lock_ui_relaxations:
+                dom_slug = str(body.get("domain") or "").strip().lower()
+                mf = WorkbenchManifest.load_optional(clean_wb, wb_root)
+                if dom_slug and dom_slug in mf.declared_broker_skills:
+                    workbench_sdk.approve_workbench_brokers(self.home, clean_wb, [dom_slug])
+                    ref = f"{clean_wb}/{dom_slug}"
+                    if self._load_cfg().security.policy_for_skill(ref) == "deny":
+                        update_security_settings(self.home, skill_policies_patch={ref: "allow"})
+        except FileNotFoundError:
+            raise
+        except (ValueError, SandboxViolationError, OSError) as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
+
+        self._audit_security(
+            "ui_workstation_account",
+            {
+                "workbench": clean_wb,
+                "account": account_id,
+                "action": action,
+                "mode": new_mode,
+                "enabled": enabled_flag,
+                "credential_updated": cred_map is not None,
+            },
+        )
+        self._enqueue_reload_config(silent=True)
+        return {**res, "security": self.get_security_state()}
 
     def scaffold_workbench_skill(self, wb_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         clean_wb = unquote(wb_id).strip()
@@ -2182,6 +2854,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/workbenches":
                 self._send_json(200, backend.get_workbenches(), origin=origin)
                 return
+            if path == "/api/v1/security":
+                self._send_json(200, backend.get_security_state(), origin=origin)
+                return
             if path == "/api/v1/files/tree":
                 self._send_json(
                     200,
@@ -2406,6 +3081,15 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if (m := _WB_SCAFFOLD_RE.fullmatch(path)) is not None:
                 self._send_json(201, backend.scaffold_workbench_skill(m.group(1), body), origin=origin)
                 return
+            if (m := _WB_WS_ACCOUNT_RE.fullmatch(path)) is not None:
+                self._send_json(200, backend.manage_workstation_account(m.group(1), body), origin=origin)
+                return
+            if path == "/api/v1/security":
+                self._send_json(200, backend.update_security_state(body), origin=origin)
+                return
+            if path == "/api/v1/security/reset":
+                self._send_json(200, backend.reset_security_defaults(), origin=origin)
+                return
             if path == "/api/v1/models/probe":
                 self._send_json(200, backend.probe_models(body), origin=origin)
                 return
@@ -2455,6 +3139,18 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             )
         except _SetupFailedError as exc:
             self._send_json(400, {"error": "setup_failed", "message": str(exc)}, origin=origin)
+        except _SecurityLockedError as exc:
+            self._send_json(403, {"error": "security_locked", "message": str(exc)}, origin=origin)
+        except _ConfirmationRequiredError as exc:
+            self._send_json(
+                400,
+                {
+                    "error": "confirmation_required",
+                    "message": str(exc),
+                    "relaxations": exc.relaxations,
+                },
+                origin=origin,
+            )
         except _ActionError as exc:
             self._send_json(400, {"error": "action_failed", "message": str(exc)}, origin=origin)
         except _ConcurrencyLimitError:
