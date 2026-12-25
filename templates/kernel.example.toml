@@ -120,8 +120,10 @@ price = "unknown"  # unknown | free | estimated | fixed
 # portable = ["draft.md"]
 # local = ["notes.txt"]
 
-# Optional local pre-egress privacy guard (stdlib B0 or local llama-server /v1/systemone).
-# Default when omitted is mode = "off". Never sends data to non-loopback classifiers.
+# Optional pluggable pre-egress privacy module (stdlib B0 or local llama-server /v1/systemone).
+# Lazy-loaded only when enabled; default when omitted is mode = "off".
+# Set EVI_DECISION_MODULE=0 to detach the module completely at runtime.
+# Never sends data to non-loopback classifiers.
 # Example llama-server launch for Laya-Q8_0 (~536 MB RAM):
 #   llama-server -m Laya-Q8_0.gguf --host 127.0.0.1 --port 19931 -t 8 -tb 8 -np 1 -c 2048 -b 2048 -ub 2048
 # [decision]

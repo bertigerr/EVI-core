@@ -16,9 +16,10 @@ from typing import Literal, Protocol, runtime_checkable
 
 from evi.config import DecisionConfig, KernelConfig
 from evi.db import KernelDB, digest
-from evi.model import LLMError, LLMRequest
+from evi.model import EgressAction as EgressAction
+from evi.model import EgressDenied as EgressDenied
+from evi.model import LLMRequest
 
-EgressAction = Literal["ALLOW", "REDACT", "ASK", "LOCAL_ONLY", "BLOCK"]
 BackendStatus = Literal["ok", "timeout", "unavailable", "invalid_output"]
 
 _SEVERITY: dict[EgressAction, int] = {
@@ -53,17 +54,6 @@ _PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("iban", re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")),
     ("card_number", re.compile(r"\b(?:\d[ -]?){13,19}\b")),
 )
-
-
-class EgressDenied(LLMError):
-    """Raised when pre-egress policy blocks or holds an outbound dispatch."""
-
-    def __init__(self, action: EgressAction, reason: str, *, approval_hash: str = "") -> None:
-        suffix = f" [approval_hash={approval_hash}]" if approval_hash else ""
-        super().__init__(f"Egress {action}: {reason}{suffix}")
-        self.action = action
-        self.reason = reason
-        self.approval_hash = approval_hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +226,10 @@ class EgressGate:
         self.db = db
         self.backend = backend
         self._release_wal = release_wal
+
+    @property
+    def attached(self) -> bool:
+        return True
 
     def grant_once(
         self,

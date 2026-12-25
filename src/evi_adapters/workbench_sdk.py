@@ -42,7 +42,6 @@ from evi.config import (
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
 from evi.db import KernelDB
-from evi.decision import run_b0
 from evi.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -50,7 +49,7 @@ from evi.sandbox import (
     evi_sdk_dir,
     probe_bwrap_namespaces,
 )
-from evi_adapters import skills
+from evi_adapters import decision_module, skills
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _BANNED_BROKER_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
@@ -1343,9 +1342,8 @@ def _scan_skill_dir_for_share(skill_dir: Path) -> list[str]:
         except UnicodeDecodeError:
             issues.append(f"{path.relative_to(skill_dir)}: binary files are not allowed in shared skills")
             continue
-        for finding in run_b0(text):
-            if finding.kind == "secret":
-                issues.append(f"{path.relative_to(skill_dir)}: detected secret ({finding.rule})")
+        for rule in decision_module.scan_secret_rules(text):
+            issues.append(f"{path.relative_to(skill_dir)}: detected secret ({rule})")
     return issues
 
 

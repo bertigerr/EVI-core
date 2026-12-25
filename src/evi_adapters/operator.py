@@ -36,6 +36,7 @@ from evi.db import KernelDB, utc_now_iso
 from evi.model import LLMError
 from evi.sandbox import SecretScrubber, probe_bwrap_namespaces, resolve_workbench_secrets_dir
 from evi.watch import add_watch, cancel_watch
+from evi_adapters import decision_module
 from evi_adapters.runtime import open_runtime
 from evi_adapters.telegram import TelegramError, TelegramPoller
 
@@ -411,6 +412,7 @@ def security_audit(home: str | None) -> dict[str, Any]:
         "skill_policies": dict(cfg.security.skill_policies),
         "lock_ui_relaxations": cfg.security.lock_ui_relaxations,
         "terminal_mode": cfg.ui.terminal_mode,
+        "decision_module_enabled": decision_module.is_enabled(),
         "decision_mode": cfg.decision.mode,
         "decision_recipient_tier": cfg.decision.recipient_tier,
         "auto_reflect_every_epochs": cfg.root.auto_reflect_every_epochs,
@@ -435,7 +437,8 @@ def security_audit(home: str | None) -> dict[str, Any]:
     if cfg.root.allow_insecure_http:
         warnings.append("root.allow_insecure_http=true permits cleartext HTTP for LLM traffic")
     if (
-        cfg.decision.mode != "off"
+        decision_module.is_enabled()
+        and cfg.decision.mode != "off"
         and cfg.decision.recipient_tier == "auto"
         and cfg.effective_recipient_tier() == "local"
         and cfg.root.base_url
@@ -665,30 +668,30 @@ def diagnose(home: str | None) -> dict[str, Any]:
         report["profiles"] = profiles
         dcfg = cfg.decision
         tier = cfg.effective_recipient_tier()
-        if dcfg.mode == "systemone":
-            from evi_adapters.systemone import LlamaSystemOneAdapter
-
-            probe = LlamaSystemOneAdapter(dcfg.endpoint).probe(timeout_s=min(1.5, dcfg.timeout_ms / 1000.0))
+        if not decision_module.is_enabled():
+            report["decision"] = {"mode": dcfg.mode, "recipient_tier": tier, "module_enabled": False}
+        elif dcfg.mode == "systemone":
+            probe = decision_module.probe_systemone(cfg, timeout_s=min(1.5, dcfg.timeout_ms / 1000.0))
             dec_report: dict[str, Any] = {
                 "mode": dcfg.mode,
                 "recipient_tier": tier,
                 "endpoint": dcfg.endpoint,
-                "reachable": probe.ok,
-                "model": probe.model_id,
-                "supports_decisions": probe.supports_decisions,
-                "latency_ms": round(probe.latency_ms, 1),
+                "reachable": probe["reachable"],
+                "model": probe["model_id"],
+                "supports_decisions": probe["supports_decisions"],
+                "latency_ms": probe["latency_ms"],
             }
-            if probe.error:
-                dec_report["error"] = probe.error
+            if probe["error"]:
+                dec_report["error"] = probe["error"]
             report["decision"] = dec_report
-            if not probe.ok:
+            if not probe["ok"]:
                 blockers.append(
                     f"decision.mode='systemone' local classifier unreachable at {dcfg.endpoint} "
-                    f"({probe.error}); outbound calls will fail closed"
+                    f"({probe['error']}); outbound calls will fail closed"
                 )
-            elif probe.supports_decisions is False:
+            elif probe["supports_decisions"] is False:
                 blockers.append(
-                    f"decision.endpoint model {probe.model_id or 'loaded'} does not advertise "
+                    f"decision.endpoint model {probe['model_id'] or 'loaded'} does not advertise "
                     "'decisions' output modality; load a System One decision model"
                 )
         else:

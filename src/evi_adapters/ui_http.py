@@ -71,6 +71,7 @@ from evi.sandbox import (
 from evi_adapters import (
     bug_report,
     capabilities,
+    decision_module,
     http,
     onboarding,
     operator,
@@ -79,7 +80,6 @@ from evi_adapters import (
     self_guide,
     setup_flow,
     skills,
-    systemone,
     tasks,
     ui_browser,
     ui_files,
@@ -794,16 +794,14 @@ class UIBackend:
             })
 
         dec_probe: dict[str, Any] = {"reachable": False, "supports_decisions": False, "error": ""}
-        if cfg.decision.mode == "systemone":
+        if self.rt.decision_module_attached and cfg.decision.mode == "systemone":
             try:
-                be = systemone.build_decision_backend(cfg)
-                if be is not None and hasattr(be, "probe"):
-                    probe_res = be.probe()
-                    dec_probe = {
-                        "reachable": bool(probe_res.get("reachable", False)),
-                        "supports_decisions": bool(probe_res.get("supports_decisions", False)),
-                        "error": scrubber.scrub(str(probe_res.get("error") or "")),
-                    }
+                probe_res = decision_module.probe_systemone(cfg)
+                dec_probe = {
+                    "reachable": bool(probe_res.get("reachable", False)),
+                    "supports_decisions": bool(probe_res.get("supports_decisions", False)),
+                    "error": scrubber.scrub(str(probe_res.get("error") or "")),
+                }
             except Exception as exc:
                 dec_probe["error"] = scrubber.scrub(str(exc))
 
@@ -828,6 +826,8 @@ class UIBackend:
                 "effective_terminal_mode": self.terminals.effective_mode(cfg),
             },
             "decision": {
+                "module_attached": self.rt.decision_module_attached,
+                "module_available": decision_module.module_availability(),
                 "mode": cfg.decision.mode,
                 "endpoint": cfg.decision.endpoint,
                 "recipient_tier": cfg.decision.recipient_tier,
@@ -1050,6 +1050,15 @@ class UIBackend:
                 val = str(raw_dec["mode"]).strip().lower()
                 if val not in SUPPORTED_DECISION_MODES:
                     raise _ActionError(f"Unsupported decision.mode: {val!r}")
+                if val != "off":
+                    if not self.rt.decision_module_attached:
+                        raise _ActionError(
+                            "Pre-egress decision module is detached (EVI_DECISION_MODULE=0); "
+                            "re-enable it before turning on b0/systemone."
+                        )
+                    avail = decision_module.module_availability()
+                    if not avail["decision"] or (val == "systemone" and not avail["systemone"]):
+                        raise _ActionError(f"Optional decision module for mode={val!r} is not installed.")
                 dec_mode = val
                 if dec_rank[val] < dec_rank[cfg.decision.mode]:
                     relaxations.append(f"Egress DLP guard: {cfg.decision.mode} -> {val}")
@@ -1374,6 +1383,7 @@ class UIBackend:
                 llm=self.rt.llm,
                 scrubber=scrubber,
                 decision_backend=self.rt.decision_backend,
+                decision_enabled=self.rt.decision_module_attached,
             )
         except (ValueError, FileNotFoundError, LLMError, SandboxViolationError, OSError) as exc:
             raise _ActionError(scrubber.scrub(str(exc))) from None

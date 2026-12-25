@@ -137,7 +137,7 @@ delivery. The original calendar window remains attached to a hold; no TTL releas
 
 EVI can optionally inspect outbound prompts, external tool arguments, tool outputs, and background reflection/distillation calls **locally before dispatch**, without adding runtime dependencies or sending data to a cloud classifier.
 
-When `[decision]` is omitted in `kernel.toml`, `mode = "off"` preserves the default behavior. Available modes:
+When `[decision]` is omitted in `kernel.toml`, `mode = "off"` preserves the default behavior and the decision module (`evi.decision` / `evi_adapters.systemone`) is not imported at runtime. Set `EVI_DECISION_MODULE=0` (or pass `decision_module_enabled=False` to `open_runtime` / `default_extensions`) to detach the module completely even if `[decision]` is configured. Available modes:
 
 - `off`: disabled (default).
 - `b0`: zero-latency stdlib-only deterministic checks for real secrets (`sk-`, `ghp_`, AWS keys, PEM private keys, DB credential URIs, Slack webhooks, Bearer tokens) and structured PII (Luhn-validated cards, valid IBANs, US SSN, emails, international phone numbers).

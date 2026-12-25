@@ -19,9 +19,8 @@ from evi import meter
 from evi.config import KernelConfig, WorkbenchManifest, atomic_write_text
 from evi.daemon import ContextDenied, KernelRuntime
 from evi.db import KernelDB, utc_now_iso
-from evi.decision import DecisionBackend, EgressDenied, EgressGate
 from evi.mmu import MAX_GLOBAL_STATE_LINES, RotationRecord
-from evi.model import ChatMessage, LLMClient, LLMRequest, LLMResponse
+from evi.model import ChatMessage, EgressDenied, LLMClient, LLMRequest, LLMResponse
 from evi.sandbox import (
     REDACTED,
     SandboxViolationError,
@@ -30,8 +29,8 @@ from evi.sandbox import (
     resolve_workbench_secrets_dir,
     safe_read_file,
 )
+from evi_adapters import decision_module
 from evi_adapters.http import HttpLLMClient
-from evi_adapters.systemone import build_decision_backend
 
 
 def _default_scrubber(cfg: KernelConfig) -> SecretScrubber:
@@ -169,7 +168,8 @@ def cold_complete(
     scrubber: SecretScrubber,
     llm: LLMClient | None = None,
     timeout: float = 120.0,
-    decision_backend: DecisionBackend | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
 ) -> LLMResponse:
     """Execute one recipient-checked, metered cold LLM call without mutating active MMU state."""
     route = cfg.recipient()
@@ -191,9 +191,9 @@ def cold_complete(
         if db.get_meta("recipient") != route:
             raise ContextDenied("No local recipient grant. Inspect evi context")
         run_id = db.start_run(task)
-        if cfg.decision.mode != "off":
-            backend = decision_backend if decision_backend is not None else build_decision_backend(cfg)
-            gate = EgressGate(cfg, db, backend)
+        if cfg.decision.mode != "off" and decision_module.is_enabled(decision_enabled):
+            backend = decision_backend if decision_backend is not None else decision_module.build_backend(cfg)
+            gate = decision_module.build_gate(cfg, db, backend)
             dec = gate.evaluate_request(
                 request,
                 task=task,
@@ -453,11 +453,19 @@ def complete_json_with_retry(
     scrubber: SecretScrubber,
     llm: LLMClient | None = None,
     timeout: float = 120.0,
-    decision_backend: DecisionBackend | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Run cold_complete expecting a JSON object, with one bounded JSON-repair retry on parse failure."""
     response = cold_complete(
-        cfg, request, task=task, scrubber=scrubber, llm=llm, timeout=timeout, decision_backend=decision_backend
+        cfg,
+        request,
+        task=task,
+        scrubber=scrubber,
+        llm=llm,
+        timeout=timeout,
+        decision_backend=decision_backend,
+        decision_enabled=decision_enabled,
     )
     cleaned = scrubber.scrub(response.text)
     try:
@@ -490,6 +498,7 @@ def complete_json_with_retry(
             llm=llm,
             timeout=timeout,
             decision_backend=decision_backend,
+            decision_enabled=decision_enabled,
         )
         return _parse_json_response(scrubber.scrub(retry_resp.text))
 
@@ -501,7 +510,8 @@ def run_reflection(
     events: Sequence[int] = (),
     llm: LLMClient | None = None,
     scrubber: SecretScrubber | None = None,
-    decision_backend: DecisionBackend | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Run one cold LLM reflection over traces/epochs/eval-inbox and stage pending diffs."""
     active_scrubber = scrubber or _default_scrubber(cfg)
@@ -536,7 +546,13 @@ def run_reflection(
         tools=(),
     )
     parsed = complete_json_with_retry(
-        cfg, request, task="reflect", scrubber=active_scrubber, llm=llm, decision_backend=decision_backend
+        cfg,
+        request,
+        task="reflect",
+        scrubber=active_scrubber,
+        llm=llm,
+        decision_backend=decision_backend,
+        decision_enabled=decision_enabled,
     )
 
     staged_diffs: list[dict[str, Any]] = []
@@ -785,6 +801,7 @@ def maybe_auto_reflect(rt: KernelRuntime, rec: RotationRecord) -> dict[str, Any]
             llm=rt.llm,
             scrubber=rt.scrubber,
             decision_backend=rt.decision_backend,
+            decision_enabled=rt.decision_module_attached,
         )
     except EgressDenied as exc:
         rt.db.append_ui_log(
@@ -860,6 +877,7 @@ def tool_stage_reflection(rt: KernelRuntime, args: dict[str, Any]) -> str:
         llm=rt.llm,
         scrubber=rt.scrubber,
         decision_backend=rt.decision_backend,
+        decision_enabled=rt.decision_module_attached,
     )
     return json.dumps(
         {

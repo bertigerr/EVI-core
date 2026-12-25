@@ -9,12 +9,10 @@ from typing import Any
 from evi.config import WorkbenchManifest
 from evi.daemon import KernelExtensions, KernelRuntime, ToolExtension, _spec
 from evi.db import KernelDB
-from evi.decision import DecisionBackend
 from evi.model import LLMClient, ToolSpec
 from evi.sandbox import REDACTED
-from evi_adapters import pilot_log, reflect, self_guide, telegram, web_search
+from evi_adapters import decision_module, pilot_log, reflect, self_guide, telegram, web_search
 from evi_adapters.http import HttpLLMClient
-from evi_adapters.systemone import build_decision_backend
 
 PILOT_LOG_APPEND_TOOL = _spec(
     "pilot_log_append",
@@ -153,6 +151,7 @@ def _skill_distill_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
         llm=rt.llm,
         scrubber=rt.scrubber,
         decision_backend=rt.decision_backend,
+        decision_enabled=rt.decision_module_attached,
     )
     report["ok"] = True
     report["next_step"] = (
@@ -174,8 +173,16 @@ def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     return f"Telegram delivery {payload['event']}: {payload['decision']}"
 
 
-def default_extensions(*, decision_backend: DecisionBackend | None = None) -> KernelExtensions:
+def default_extensions(
+    *,
+    decision_backend: Any | None = None,
+    decision_module_enabled: bool | None = None,
+) -> KernelExtensions:
     """Standard userland extensions wired into KernelRuntime by CLI, UI API, and service operators."""
+    dec_backend, dec_backend_factory, gate_factory = decision_module.extension_hooks(
+        enabled=decision_module_enabled,
+        decision_backend=decision_backend,
+    )
     return KernelExtensions(
         tools=(
             ToolExtension(
@@ -225,8 +232,9 @@ def default_extensions(*, decision_backend: DecisionBackend | None = None) -> Ke
         llm_factory=HttpLLMClient,
         on_epoch_rotated=reflect.maybe_auto_reflect,
         footer_fields=reflect.pending_diffs_footer,
-        decision_backend=decision_backend,
-        decision_backend_factory=build_decision_backend,
+        decision_backend=dec_backend,
+        decision_backend_factory=dec_backend_factory,
+        egress_gate_factory=gate_factory,
     )
 
 
@@ -236,7 +244,8 @@ def open_runtime(
     llm: LLMClient | None = None,
     owner: str = "cli",
     verbose: bool = False,
-    decision_backend: DecisionBackend | None = None,
+    decision_backend: Any | None = None,
+    decision_module_enabled: bool | None = None,
 ) -> KernelRuntime:
     """Open a KernelRuntime wired with the standard adapter extensions (HTTP client, tools, Telegram reconcile)."""
     return KernelRuntime.open(
@@ -244,5 +253,8 @@ def open_runtime(
         llm=llm,
         owner=owner,
         verbose=verbose,
-        extensions=default_extensions(decision_backend=decision_backend),
+        extensions=default_extensions(
+            decision_backend=decision_backend,
+            decision_module_enabled=decision_module_enabled,
+        ),
     )

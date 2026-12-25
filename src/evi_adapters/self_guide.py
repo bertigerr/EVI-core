@@ -426,7 +426,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "why": 'No mounted workbench enables `"web-search"` under `[toolbox] allow` in workbench.toml.',
             "next_step": 'Add `allow = ["web-search"]` under `[toolbox]` in a mounted workbench.toml.',
         })
-    if cfg.decision.mode == "off":
+    if rt.decision_module_attached and cfg.decision.mode == "off":
         unlockable.append({
             "feature": "pre_egress_privacy_guard",
             "status": "off",
@@ -485,6 +485,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "web_search": web_search_status,
             "web_search_workbenches": web_wbs,
             "privacy_guard": {
+                "module_attached": rt.decision_module_attached,
                 "mode": cfg.decision.mode,
                 "recipient_tier": cfg.decision.recipient_tier,
                 "backend_attached": rt.decision_backend is not None,

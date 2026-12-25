@@ -668,10 +668,14 @@ def validate_soul_text(text: str) -> str:
     raw = text.encode("utf-8")
     if len(raw) > _MAX_SOUL_COPY_BYTES:
         raise ValueError("SOUL document exceeds 64 KiB limit")
-    from evi.decision import run_b0
-
-    if any(f.kind == "secret" for f in run_b0(text)):
-        raise ValueError("SOUL document appears to contain credentials or secrets; remove them before copying")
+    if os.environ.get("EVI_DECISION_MODULE", "").strip().lower() not in {"0", "false", "no", "off", "disabled"}:
+        try:
+            from evi.decision import run_b0
+        except ModuleNotFoundError:
+            pass
+        else:
+            if any(f.kind == "secret" for f in run_b0(text)):
+                raise ValueError("SOUL document appears to contain credentials or secrets; remove them before copying")
     return text if text.endswith("\n") else text + "\n"
 
 

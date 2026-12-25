@@ -44,15 +44,17 @@ from evi.ctl import (
     run_sandboxed_skill,
 )
 from evi.db import InboxEvent, KernelDB, digest, utc_now_iso
-from evi.decision import DecisionBackend, EgressDenied, EgressGate
 from evi.mmu import EpochMMU, RotationRecord
 from evi.model import (
     ConfiguredLLMClient,
+    EgressDenied,
+    EgressGatePort,
     EventSink,
     LLMClient,
     LLMError,
     LLMRequest,
     LLMResponse,
+    NullEgressGate,
     StreamEvent,
     StreamEventKind,
     StreamingLLMClient,
@@ -229,8 +231,11 @@ class KernelExtensions:
     on_epoch_rotated: Callable[[KernelRuntime, RotationRecord], Any] | None = None
     footer_fields: Callable[[KernelRuntime], tuple[str, ...]] | None = None
     extra_zone_a: Callable[[KernelRuntime], tuple[str, ...]] | None = None
-    decision_backend: DecisionBackend | None = None
-    decision_backend_factory: Callable[[KernelConfig], DecisionBackend | None] | None = None
+    decision_backend: Any | None = None
+    decision_backend_factory: Callable[[KernelConfig], Any | None] | None = None
+    egress_gate_factory: (
+        Callable[[KernelConfig, KernelDB, Any | None, Callable[[], None] | None], EgressGatePort] | None
+    ) = None
     security_inspect: Callable[[KernelConfig], dict[str, Any]] | None = None
     security_update: Callable[[KernelConfig, Mapping[str, Any]], dict[str, Any]] | None = None
 
@@ -404,12 +409,9 @@ class KernelRuntime:
                 config, self.scrubber, base_secrets=tuple(extra), complete=self.complete
             )
             self.max_tool_steps, self._before_io_hook = max(1, max_tool_steps), before_io_hook
-            backend = self.extensions.decision_backend
-            if backend is None and self.extensions.decision_backend_factory is not None:
-                backend = self.extensions.decision_backend_factory(config)
-            self.decision_backend = backend
-            self.egress_gate = EgressGate(
-                config, db, backend, release_wal=self._release_wal_before_io
+            self.decision_backend = self._resolve_decision_backend(config)
+            self.egress_gate: EgressGatePort = self._build_egress_gate(
+                config, db, self.decision_backend, release_wal=self._release_wal_before_io
             )
             self._egress_cleared: dict[tuple[int, str], set[str]] = {}
             self.event_sink: EventSink | None = None
@@ -540,12 +542,38 @@ class KernelRuntime:
             # Never let a disconnected or misbehaving UI listener disrupt a kernel turn.
             logging.getLogger(__name__).debug("Ignored event_sink error on %s", kind)
 
+    @property
+    def decision_module_attached(self) -> bool:
+        return self.extensions.egress_gate_factory is not None
+
+    def _resolve_decision_backend(self, cfg: KernelConfig) -> Any | None:
+        if self.extensions.egress_gate_factory is None:
+            return None
+        if self.extensions.decision_backend is not None:
+            return self.extensions.decision_backend
+        if self.extensions.decision_backend_factory is not None:
+            return self.extensions.decision_backend_factory(cfg)
+        return None
+
+    def _build_egress_gate(
+        self,
+        cfg: KernelConfig,
+        db: KernelDB,
+        backend: Any | None,
+        *,
+        release_wal: Callable[[], None] | None = None,
+    ) -> EgressGatePort:
+        factory = self.extensions.egress_gate_factory
+        if factory is None:
+            return NullEgressGate(cfg, None, reason="decision:detached")
+        return factory(cfg, db, backend, release_wal)
+
     def _cleared_egress_digests(self) -> set[str]:
         return self._egress_cleared.setdefault((self.mmu.epoch_id, self.route), set())
 
     def _guard_tool_result(self, tr: ToolResult, *, background: bool) -> ToolResult:
         """Inspect a tool output before it enters Zone C and can be sent to a remote LLM."""
-        if self.config.decision.mode == "off":
+        if not self.decision_module_attached or self.config.decision.mode == "off":
             return tr
         if tr.error_kind == "EgressDenied":
             self._cleared_egress_digests().add(digest(tr.output))
@@ -604,7 +632,7 @@ class KernelRuntime:
             raise ContextDenied("ChatGPT plan usage is for ROOT only; configure a separate CLI worker")
         if task == "probe" and request != meter.PROBE:
             raise ContextDenied("Only the fixed synthetic probe is allowed")
-        if task == "root" and self.config.decision.mode != "off":
+        if task == "root" and self.decision_module_attached and self.config.decision.mode != "off":
             req_dec = self.egress_gate.evaluate_request(
                 request,
                 task=task,
@@ -619,8 +647,8 @@ class KernelRuntime:
         with KernelDB(self.db.db_path, initialize=False) as db:
             if task == "probe":
                 run = db.start_run("probe")
-            elif task != "root" and self.config.decision.mode != "off":
-                worker_gate = EgressGate(self.config, db, self.decision_backend)
+            elif task != "root" and self.decision_module_attached and self.config.decision.mode != "off":
+                worker_gate = self._build_egress_gate(self.config, db, self.decision_backend)
                 req_dec = worker_gate.evaluate_request(
                     request,
                     task=task,
@@ -861,12 +889,10 @@ class KernelRuntime:
                                 if (not self._custom_llm and self.extensions.llm_factory is not None)
                                 else self.llm
                             )
-                            new_decision_backend = self.decision_backend
-                            if (
-                                self.extensions.decision_backend is None
-                                and self.extensions.decision_backend_factory is not None
-                            ):
-                                new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
+                            new_decision_backend = self._resolve_decision_backend(new_cfg)
+                            new_egress_gate = self._build_egress_gate(
+                                new_cfg, self.db, new_decision_backend, release_wal=self._release_wal_before_io
+                            )
                             extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
                             new_scrubber = SecretScrubber.from_environment_and_mounts(
                                 new_cfg.mounts, extra_secrets=extra
@@ -877,6 +903,7 @@ class KernelRuntime:
                             prev_db_model = self.db.model
                             prev_llm = self.llm
                             prev_decision_backend = self.decision_backend
+                            prev_egress_gate = self.egress_gate
                             prev_epoch = self.mmu.epoch_id
                             prev_route = self.route
                             new_route = new_cfg.recipient()
@@ -894,8 +921,7 @@ class KernelRuntime:
                                 self.route = new_route
                                 self.llm = new_llm
                                 self.decision_backend = new_decision_backend
-                                self.egress_gate.config = new_cfg
-                                self.egress_gate.backend = new_decision_backend
+                                self.egress_gate = new_egress_gate
                                 self._egress_cleared.clear()
                                 if self.route != prev_route:
                                     self.mmu.authorize(f"{prev_epoch}:{self.route}")
@@ -929,8 +955,7 @@ class KernelRuntime:
                                 self.route = prev_route
                                 self.llm = prev_llm
                                 self.decision_backend = prev_decision_backend
-                                self.egress_gate.config = prev_cfg
-                                self.egress_gate.backend = prev_decision_backend
+                                self.egress_gate = prev_egress_gate
                                 raise
                             cleanup_orphan_managed_keys(
                                 self.config.home,
@@ -1098,12 +1123,10 @@ class KernelRuntime:
                             if (not self._custom_llm and self.extensions.llm_factory is not None)
                             else self.llm
                         )
-                        new_decision_backend = self.decision_backend
-                        if (
-                            self.extensions.decision_backend is None
-                            and self.extensions.decision_backend_factory is not None
-                        ):
-                            new_decision_backend = self.extensions.decision_backend_factory(new_cfg)
+                        new_decision_backend = self._resolve_decision_backend(new_cfg)
+                        new_egress_gate = self._build_egress_gate(
+                            new_cfg, self.db, new_decision_backend, release_wal=self._release_wal_before_io
+                        )
                         extra = collect_node_secrets(new_cfg, extra=self._registered_secrets)
                         new_scrubber = SecretScrubber.from_environment_and_mounts(new_cfg.mounts, extra_secrets=extra)
 
@@ -1113,6 +1136,7 @@ class KernelRuntime:
                         prev_db_model = self.db.model
                         prev_llm = self.llm
                         prev_decision_backend = self.decision_backend
+                        prev_egress_gate = self.egress_gate
                         prev_epoch = self.mmu.epoch_id
                         prev_route = self.route
                         new_route = new_cfg.recipient()
@@ -1137,8 +1161,7 @@ class KernelRuntime:
                             self.route = new_route
                             self.llm = new_llm
                             self.decision_backend = new_decision_backend
-                            self.egress_gate.config = new_cfg
-                            self.egress_gate.backend = new_decision_backend
+                            self.egress_gate = new_egress_gate
                             self._egress_cleared.clear()
 
                             if (
@@ -1183,8 +1206,7 @@ class KernelRuntime:
                             self.route = prev_route
                             self.llm = prev_llm
                             self.decision_backend = prev_decision_backend
-                            self.egress_gate.config = prev_cfg
-                            self.egress_gate.backend = prev_decision_backend
+                            self.egress_gate = prev_egress_gate
                             raise
 
                         self.db.set_meta("onboarding_complete", "1")
@@ -1234,14 +1256,15 @@ class KernelRuntime:
                     self.mmu._scrubber = new_scrubber
                     self.procmgr.scrubber = new_scrubber
                     self.procmgr._base_secrets = tuple(extra)
-                    self.egress_gate.config = new_cfg
                     if new_cfg.decision != prev_decision:
-                        backend = self.extensions.decision_backend
-                        if backend is None and self.extensions.decision_backend_factory is not None:
-                            backend = self.extensions.decision_backend_factory(new_cfg)
+                        backend = self._resolve_decision_backend(new_cfg)
                         self.decision_backend = backend
-                        self.egress_gate.backend = backend
+                        self.egress_gate = self._build_egress_gate(
+                            new_cfg, self.db, backend, release_wal=self._release_wal_before_io
+                        )
                         self._egress_cleared.clear()
+                    else:
+                        self.egress_gate.config = new_cfg
                     self._emit("config_reloaded", mounts=sorted(new_cfg.mounts))
                     notice = f"[P0 interrupt] Reloaded node config ({len(new_cfg.mounts)} mount(s))"
                     if payload.get("silent") is True:
@@ -1495,29 +1518,35 @@ class KernelRuntime:
                     )
             else:
                 combined_prompt = f"<inbox_events>\n{self.scrubber.scrub(ev.payload)}\n</inbox_events>"
-            ingress_dec = self.egress_gate.evaluate(
-                combined_prompt,
-                channel="user_message" if ev.priority == 1 else "inbox_event",
-                background=ev.priority > 1,
-                epoch_id=self.mmu.epoch_id,
-                run_id=self.run_id,
-                recipient_label=self.route,
-            )
-            if ingress_dec.action == "REDACT" and ingress_dec.redacted_text is not None:
-                combined_prompt = ingress_dec.redacted_text
-            elif ingress_dec.action != "ALLOW":
-                raise EgressDenied(
-                    ingress_dec.action,
-                    ingress_dec.reason,
-                    approval_hash=ingress_dec.approval_hash,
+            if self.decision_module_attached and self.config.decision.mode != "off":
+                ingress_dec = self.egress_gate.evaluate(
+                    combined_prompt,
+                    channel="user_message" if ev.priority == 1 else "inbox_event",
+                    background=ev.priority > 1,
+                    epoch_id=self.mmu.epoch_id,
+                    run_id=self.run_id,
+                    recipient_label=self.route,
                 )
+                if ingress_dec.action == "REDACT" and ingress_dec.redacted_text is not None:
+                    combined_prompt = ingress_dec.redacted_text
+                elif ingress_dec.action != "ALLOW":
+                    raise EgressDenied(
+                        ingress_dec.action,
+                        ingress_dec.reason,
+                        approval_hash=ingress_dec.approval_hash,
+                    )
             if ev.priority == 1:
                 self.db.append_ui_log(
                     sender="user", channel=reply_channel, epoch_id=self.mmu.epoch_id,
                     content=combined_prompt, event_id=ev.id,
                 )
             self.mmu.append_user_turn(combined_prompt, event_id=ev.id)
-            if self.config.decision.mode != "off" and self.mmu.zone_c and self.mmu.zone_c[-1].role == "user":
+            if (
+                self.decision_module_attached
+                and self.config.decision.mode != "off"
+                and self.mmu.zone_c
+                and self.mmu.zone_c[-1].role == "user"
+            ):
                 self._cleared_egress_digests().add(digest(self.mmu.zone_c[-1].content))
             oom_triggered = self.mmu.hard_oom_active
             total_tools, rotated_to, reply_logged = 0, None, False
@@ -1833,7 +1862,7 @@ class KernelRuntime:
                 )
                 return ToolResult(tc.call_id, tc.name, out, False), None
             if (ext := self._ext_tools.get(tc.name)) is not None:
-                if ext.egress:
+                if ext.egress and self.decision_module_attached and self.config.decision.mode != "off":
                     ext_payload = json.dumps(a, sort_keys=True, ensure_ascii=False)
                     ext_dec = self.egress_gate.evaluate(
                         ext_payload,

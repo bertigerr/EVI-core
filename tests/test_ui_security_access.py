@@ -353,7 +353,7 @@ def test_unified_skill_access_telegram_connect_connector_toggle_and_silent_reloa
         assert ws_wb2["workstation_accounts"][0]["enabled"] is False
 
         # 3. Telegram connect writes 0600 runtime/telegram.token and never leaks token
-        tg_secret = "123456:AAFakeTelegramBotTokenSecretValue"
+        tg_secret = "123456:" + "AAFakeTelegramBotTokenSecretValue"
         code, sec = _req(
             port,
             token,

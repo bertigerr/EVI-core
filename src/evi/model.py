@@ -21,12 +21,144 @@ StreamEventKind = Literal[
     "turn_error",
 ]
 TransportFn = Callable[[str, str, Mapping[str, str], bytes, float], tuple[int, bytes]]
+EgressAction = Literal["ALLOW", "REDACT", "ASK", "LOCAL_ONLY", "BLOCK"]
 
 class LLMError(RuntimeError):
     """Raised when an LLM HTTP call fails or returns a malformed payload."""
 
 class TurnCancelledError(LLMError):
     """Raised when the operator cancels an in-flight LLM turn."""
+
+class EgressDenied(LLMError):
+    """Raised when pre-egress policy blocks or holds an outbound dispatch."""
+
+    def __init__(self, action: EgressAction, reason: str, *, approval_hash: str = "") -> None:
+        suffix = f" [approval_hash={approval_hash}]" if approval_hash else ""
+        super().__init__(f"Egress {action}: {reason}{suffix}")
+        self.action = action
+        self.reason = reason
+        self.approval_hash = approval_hash
+
+@runtime_checkable
+class EgressVerdict(Protocol):
+    @property
+    def action(self) -> EgressAction: ...
+    @property
+    def risk(self) -> float: ...
+    @property
+    def reason(self) -> str: ...
+    @property
+    def redacted_text(self) -> str | None: ...
+    @property
+    def approval_hash(self) -> str: ...
+
+@dataclass(frozen=True, slots=True)
+class AllowEgressVerdict:
+    action: EgressAction = "ALLOW"
+    risk: float = 0.0
+    reason: str = "decision:off"
+    redacted_text: str | None = None
+    approval_hash: str = ""
+
+@runtime_checkable
+class EgressGatePort(Protocol):
+    """Optional pre-egress gate port injected via KernelExtensions."""
+
+    config: Any
+    backend: Any
+
+    @property
+    def attached(self) -> bool: ...
+
+    def evaluate(
+        self,
+        text: str,
+        *,
+        channel: str = "user_message",
+        recipient_tier: str | None = None,
+        external_tool: bool = False,
+        background: bool = False,
+        epoch_id: int = 0,
+        run_id: int = 0,
+        recipient_label: str = "",
+    ) -> EgressVerdict: ...
+
+    def evaluate_request(
+        self,
+        request: LLMRequest,
+        *,
+        task: str = "root",
+        background: bool = False,
+        epoch_id: int = 0,
+        run_id: int = 0,
+        recipient_label: str = "",
+        cleared_digests: set[str] | None = None,
+    ) -> EgressVerdict: ...
+
+    def grant_once(
+        self,
+        approval_hash: str,
+        *,
+        ttl_sec: int = 300,
+        expires_at: float | None = None,
+    ) -> None: ...
+
+    def _consume_grant(self, approval_hash: str) -> bool: ...
+
+class NullEgressGate:
+    """No-op egress gate used when the optional decision module is off or detached."""
+
+    def __init__(self, config: Any = None, backend: Any = None, *, reason: str = "decision:off") -> None:
+        self.config = config
+        self.backend = backend
+        self._reason = reason
+
+    @property
+    def attached(self) -> bool:
+        return False
+
+    def evaluate(
+        self,
+        text: str,
+        *,
+        channel: str = "user_message",
+        recipient_tier: str | None = None,
+        external_tool: bool = False,
+        background: bool = False,
+        epoch_id: int = 0,
+        run_id: int = 0,
+        recipient_label: str = "",
+    ) -> AllowEgressVerdict:
+        del text, channel, recipient_tier, external_tool, background, epoch_id, run_id, recipient_label
+        return AllowEgressVerdict(reason=self._reason)
+
+    def evaluate_request(
+        self,
+        request: LLMRequest,
+        *,
+        task: str = "root",
+        background: bool = False,
+        epoch_id: int = 0,
+        run_id: int = 0,
+        recipient_label: str = "",
+        cleared_digests: set[str] | None = None,
+    ) -> AllowEgressVerdict:
+        del request, task, background, epoch_id, run_id, recipient_label, cleared_digests
+        return AllowEgressVerdict(reason=self._reason)
+
+    def grant_once(
+        self,
+        approval_hash: str,
+        *,
+        ttl_sec: int = 300,
+        expires_at: float | None = None,
+    ) -> None:
+        del approval_hash, ttl_sec, expires_at
+        raise ValueError("Pre-egress decision module is disabled or detached")
+
+    def _consume_grant(self, approval_hash: str) -> bool:
+        del approval_hash
+        return False
 
 @dataclass(frozen=True, slots=True)
 class StreamEvent:
