@@ -2244,7 +2244,10 @@ class UIBackend:
 
         profiles_out: list[dict[str, Any]] = []
         for name, p in sorted(cfg.profiles.items()):
-            h_enabled, h_installed = harness_info.get(p.harness, (False, False))
+            if p.harness == "native_lite":
+                h_enabled, h_installed = (not bool(root.chatgpt_session), True)
+            else:
+                h_enabled, h_installed = harness_info.get(p.harness, (False, False))
             profiles_out.append({
                 "name": name,
                 "harness": p.harness,

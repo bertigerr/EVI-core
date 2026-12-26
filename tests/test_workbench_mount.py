@@ -26,7 +26,7 @@ def test_workbench_manifest_parses_template_and_rejects_traversal(tmp_path: Path
     mf = WorkbenchManifest.load(wb)
     assert mf.id == "acme-corp"
     assert mf.name == "ACME Platform Engineering"
-    assert mf.default_profile == "heavy_arch"
+    assert mf.default_profile == "text_only"
     assert mf.toolbox_allow == ("pdf-reader", "browser")
     assert mf.verifier_cmd == "./verifiers/run_checks.sh"
     assert mf.sandbox == "bwrap"
@@ -84,7 +84,7 @@ def test_evi_workbench_mount_updates_kernel_toml_and_index_without_mutating_acti
     wb = tmp_path / "ext" / "acme-workbench"
     wb.mkdir(parents=True, mode=0o700)
     (wb / "workbench.toml").write_text(
-        '[workbench]\nid = "acme-corp"\nname = "ACME Core"\ndefault_profile = "surgical_code"\n'
+        '[workbench]\nid = "acme-corp"\nname = "ACME Core"\ndefault_profile = "text_only"\n'
         '[toolbox]\nallow = ["pdf-reader"]\n',
         encoding="utf-8",
     )

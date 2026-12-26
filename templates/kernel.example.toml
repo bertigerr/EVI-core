@@ -52,53 +52,17 @@ bash_mode = "disabled"
 harness = "native_lite"
 timeout_sec = 120
 
-# Disabled CLI examples only. Raw CLI streams are not the kernel contract.
-# Validate a separate normalizer for both start and resume before enabling a harness.
-[harnesses.pi]
-enabled = false
-cmd = ["pi", "--print", "--mode", "json", "--", "{prompt}"]
-resume_cmd = ["pi", "--print", "--mode", "json", "--session", "{sid}", "--", "{prompt}"]
-
-[harnesses.claude_code]
-enabled = false
-cmd = ["claude", "-p", "{prompt}", "--output-format", "stream-json"]
-resume_cmd = ["claude", "--resume", "{sid}", "-p", "{prompt}", "--output-format", "stream-json"]
-
-# Codex requires a trusted Git checkout by default. Keep this check enabled.
-[harnesses.codex]
-enabled = false
-cmd = ["codex", "exec", "--json", "--", "{prompt}"]
-resume_cmd = ["codex", "exec", "resume", "--json", "--", "{sid}", "{prompt}"]
-
-[harnesses.agy]
-enabled = false
-cmd = ["agy", "--disable-slash-commands", "--output-format", "stream-json", "--print", "{prompt}"]
-resume_cmd = [
-    "agy", "--disable-slash-commands", "--output-format", "stream-json",
-    "--conversation", "{sid}", "--print", "{prompt}",
-]
-
-[profiles.heavy_arch]
-harness = "claude_code"
-max_cost_usd = 4.00
-timeout_sec = 2400
-
-[profiles.surgical_code]
-harness = "codex"
-max_cost_usd = 1.50
-timeout_sec = 900
-
-[profiles.research_docs]
-harness = "agy"
-max_cost_usd = 1.50
-timeout_sec = 1800
-
-[profiles.corp_gateway_lean]
-harness = "pi"
-base_url = ""
-model = ""
-max_cost_usd = 0.50
-timeout_sec = 1200
+# Optional custom isolated worker harness (disabled unless explicitly configured).
+# External host agent CLIs are configured in EVI-agent ($EVI_HOME/agent.toml), not here.
+# [harnesses.report]
+# enabled = true
+# cmd = ["/usr/bin/python3", "-I", "report.py", "{prompt}"]
+# resume_cmd = []
+#
+# [profiles.report]
+# harness = "report"
+# max_cost_usd = 1.00
+# timeout_sec = 120
 
 [mounts]
 # "acme-corp" = "~/work/acme-workbench"

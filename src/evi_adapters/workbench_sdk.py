@@ -119,7 +119,7 @@ def init_workbench(
         f"id = {json.dumps(resolved_id)}\n"
         f"name = {json.dumps(resolved_name)}\n"
         f"role = {json.dumps(clean_role)}\n"
-        'default_profile = "surgical_code"\n\n'
+        'default_profile = "text_only"\n\n'
         "[toolbox]\n"
         "allow = []\n"
         "broker_skills = []\n\n"

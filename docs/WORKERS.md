@@ -37,7 +37,7 @@ Without a running service, `evi chat` supports standalone messages, piped input 
 
 See the [hands-on guide to custom tools, Agent Skills and MCP](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) for a disposable workbench, broker permissions, a local MCP stdio example and removal steps. MCP clients run outside the kernel; there is no automatic MCP or Skill registration in ROOT.
 
-External CLI examples in the generated config are disabled. Enable a harness only after testing its installed version, authentication and JSON output. A minimal offline worker profile in `kernel.toml` looks like this.
+Custom CLI worker harnesses are disabled unless explicitly declared in `kernel.toml`. Test any worker script's command, isolation, and JSON output before enabling it. A minimal offline worker profile in `kernel.toml` looks like this.
 
 ```toml
 [harnesses.report]

@@ -10,7 +10,6 @@ import json
 import os
 import secrets
 import shlex
-import shutil
 import sqlite3
 import sys
 import time
@@ -133,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional SOUL.md source to copy ('personal', 'work', a node home dir, or a SOUL.md file path)",
     )
     p_setup.add_argument("--no-chat", action="store_true", help="Exit after saving setup instead of opening chat")
-    p_init = sub.add_parser("init", help="Initialize $EVI_HOME and probe worker harnesses")
+    p_init = sub.add_parser("init", help="Initialize $EVI_HOME")
     p_init.add_argument("--home", default=None)
     _add_node_flags(p_init)
     p_init.add_argument("--profile", choices=("personal", "work"), default=None, help="Node profile defaults")
@@ -502,25 +501,7 @@ def _cmd_init(
                      "For a custom base_url, get the key and model from that service instead.\n"
                      "Set provider and model, then set EVI_ROOT_API_KEY in the service environment.\n"
                      "Never paste a key into chat. Check locally before starting:\n"
-                     f"  evi diagnose --home {shlex.quote(str(report.home))}\n\n"
-                     "Optional tools found on this computer (sign-in and plan not checked):\n")
-        tips = {
-            "pi": "Pi: open /login to see supported plans and /model to select a model.",
-            "codex": "Codex / ChatGPT: check sign-in with codex login status.",
-            "claude_code": "Claude Code: check sign-in with claude auth status.",
-            "agy": "Google Antigravity: check your quota with agy usage.",
-        }
-        for name, hint in tips.items():
-            if report.detected_harnesses.get(name):
-                stdout.write(f"  - {hint}\n")
-        if shutil.which("gemini"):
-            stdout.write("  - Gemini CLI: separate from the Gemini API key used for chat.\n")
-        elif not any(report.detected_harnesses.values()):
-            stdout.write("  None. No extra tools are needed for chat.\n")
-    else:
-        stdout.write("Detected worker harnesses:\n")
-        for name, binary_path in report.detected_harnesses.items():
-            stdout.write(f"  - {name}: {binary_path or 'not found'}\n")
+                     f"  evi diagnose --home {shlex.quote(str(report.home))}\n")
     stdout.write(f"Return to this assistant after setup: evi chat --home {shlex.quote(str(report.home))}\n")
     return 0
 

@@ -401,12 +401,12 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
         })
     elif not any(not p["native_text_only"] and p["status"] == "available" for p in profiles):
         unlockable.append({
-            "feature": "cli_coding_workers",
+            "feature": "custom_cli_workers",
             "status": "not_configured",
-            "why": "No external CLI worker harness (codex, claude_code, agy, pi) is currently enabled and callable.",
+            "why": "No custom isolated CLI worker harness is currently enabled and callable in kernel.toml.",
             "next_step": (
-                "Enable an installed CLI harness under `[harnesses.<name>]` in kernel.toml "
-                "and verify with `evi diagnose`."
+                "Configure a custom offline worker under `[harnesses.<name>]` and `[profiles.<name>]` "
+                "in kernel.toml and verify with `evi diagnose`."
             ),
         })
     if not bwrap_ok:

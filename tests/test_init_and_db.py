@@ -31,7 +31,8 @@ def test_templates_exist_and_parse_cleanly() -> None:
     assert "Pushback" in soul
     assert "PILOT" in pilot
     assert kernel_toml["root"]["provider"] == "anthropic"
-    assert set(kernel_toml["harnesses"]) >= {"pi", "claude_code", "codex", "agy"}
+    assert kernel_toml.get("harnesses", {}) == {}
+    assert kernel_toml["profiles"]["text_only"]["harness"] == "native_lite"
     assert wb_toml["security"]["secrets_dir"] == ".creds"
 
 
@@ -75,10 +76,11 @@ def test_evi_init_is_idempotent_and_creates_contour2_layout(
     assert cfg.root.provider == "anthropic"
     assert cfg.root.rotate_soft_pct == 65
     assert cfg.root.rotate_hard_oom_pct == 90
-    assert "agy" in cfg.harnesses
+    assert cfg.harnesses == {}
+    assert cfg.profiles["text_only"].harness == "native_lite"
 
 
-def test_first_start_guides_api_and_optional_clients_only_once(
+def test_first_start_guides_api_only_once_and_never_probes_external_clis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     home = tmp_path / "new node"
@@ -92,18 +94,16 @@ def test_first_start_guides_api_and_optional_clients_only_once(
     assert cli_main(args) == 0
     welcome = capsys.readouterr().out
     for hint in ("aistudio.google.com", "platform.claude.com", "platform.openai.com", "custom base_url",
-                 "plan not checked", "Pi:", "/login", "codex login status", "claude auth status", "agy usage",
-                 "Gemini CLI", f"evi diagnose --home '{home}'"):
+                 f"evi diagnose --home '{home}'"):
         assert hint in welcome
+    for removed in ("codex login status", "claude auth status", "agy usage", "Gemini CLI", "Detected worker harnesses"):
+        assert removed not in welcome
     assert "private-test-value" not in welcome and not list(tmp_path.glob("*.started"))
     assert not (home / "runtime/active_epoch.json").exists()
     assert cli_main(args) == 0
-    assert "Before your first chat" not in capsys.readouterr().out
-
-    monkeypatch.setenv("PATH", str(home))
-    assert cli_main(["init", "--home", str(tmp_path / "no-tools")]) == 0
-    minimal = capsys.readouterr().out
-    assert "No extra tools are needed" in minimal and "/login" not in minimal
+    second_out = capsys.readouterr().out
+    assert "Before your first chat" not in second_out
+    assert "Detected worker harnesses" not in second_out
 
 
 def test_interactive_setup_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

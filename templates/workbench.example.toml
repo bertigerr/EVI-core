@@ -1,7 +1,7 @@
 [workbench]
 id = "acme-corp"
 name = "ACME Platform Engineering"
-default_profile = "heavy_arch"
+default_profile = "text_only"
 
 [toolbox]
 allow = ["pdf-reader", "browser"]

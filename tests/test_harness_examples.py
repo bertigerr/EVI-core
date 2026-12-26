@@ -1,23 +1,19 @@
 import tomllib
 from pathlib import Path
 
+from evi.config import KernelConfig
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_harness_examples() -> None:
+def test_stock_kernel_template_has_no_hardcoded_external_cli_harnesses(tmp_path: Path) -> None:
     template = (ROOT / "templates/kernel.example.toml").read_text(encoding="utf-8")
-    harnesses = tomllib.loads(template)["harnesses"]
-    for name in ("pi", "claude_code", "codex", "agy"):
-        assert harnesses[name]["enabled"] is False
-        assert harnesses[name]["resume_cmd"].count("{sid}") == 1
+    raw = tomllib.loads(template)
+    assert raw.get("harnesses", {}) == {}
+    assert list(raw.get("profiles", {})) == ["text_only"]
+    assert raw["profiles"]["text_only"]["harness"] == "native_lite"
 
-    pi = ["pi", "--print", "--mode", "json"]
-    assert harnesses["pi"]["cmd"] == [*pi, "--", "{prompt}"]
-    assert harnesses["pi"]["resume_cmd"] == [*pi, "--session", "{sid}", "--", "{prompt}"]
+    cfg = KernelConfig.from_dict(tmp_path, raw)
+    assert cfg.harnesses == {}
+    assert cfg.profiles["text_only"].harness == "native_lite"
 
-    assert harnesses["codex"]["cmd"] == ["codex", "exec", "--json", "--", "{prompt}"]
-    assert harnesses["codex"]["resume_cmd"] == ["codex", "exec", "resume", "--json", "--", "{sid}", "{prompt}"]
-
-    agy = ["agy", "--disable-slash-commands", "--output-format", "stream-json"]
-    assert harnesses["agy"]["cmd"] == [*agy, "--print", "{prompt}"]
-    assert harnesses["agy"]["resume_cmd"] == [*agy, "--conversation", "{sid}", "--print", "{prompt}"]

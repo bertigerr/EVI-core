@@ -80,7 +80,7 @@ class _WorkerRun:
     done_event: threading.Event = field(default_factory=threading.Event)
 
 class ProcessManager:
-    """Supervises isolated declarative CLI workers (`pi`, `claude_code`, `codex`, `agy`, `native_lite`)."""
+    """Supervises isolated declarative CLI workers and built-in `native_lite` workers."""
 
     def __init__(
         self, config: KernelConfig, scrubber: SecretScrubber, *, base_secrets: tuple[str, ...] = (),

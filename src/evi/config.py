@@ -8,13 +8,12 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
 import tempfile
 import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -69,9 +68,6 @@ _MAX_SKILL_TOML_BYTES = 32_768
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_TG_ENV_REF = "env://EVI_TG_TOKEN"
-KNOWN_WORKER_BINARIES: tuple[tuple[str, str], ...] = (
-    ("pi", "pi"), ("claude_code", "claude"), ("codex", "codex"), ("agy", "agy"),
-)
 DEFAULT_GLOBAL_STATE_MD = (
     "# Global Node State\n\n## Focus\n- Node initialized.\n\n## Active Background Tasks\n- None.\n"
 )
@@ -189,7 +185,7 @@ class WorkbenchManifest:
     id: str
     name: str
     root: Path
-    default_profile: str = "surgical_code"
+    default_profile: str = "text_only"
     toolbox_allow: tuple[str, ...] = ()
     declared_broker_skills: tuple[str, ...] = ()
     verifier_cmd: str = ""
@@ -245,7 +241,7 @@ class WorkbenchManifest:
             raise ValueError(f"Unsupported workbench.role={role!r}; expected {sorted(SUPPORTED_WB_ROLES)}")
         return cls(
             id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
-            default_profile=str(wb_tb.get("default_profile", "surgical_code")).strip() or "surgical_code",
+            default_profile=str(wb_tb.get("default_profile", "text_only")).strip() or "text_only",
             toolbox_allow=_str_tuple(tb_tb.get("allow")),
             declared_broker_skills=_str_tuple(tb_tb.get("broker_skills")),
             verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
@@ -354,7 +350,7 @@ class KernelConfig:
             harnesses[name] = HarnessConfig(name, enabled, tuple(cmd), tuple(resume))
         profiles = {
             str(k): ProfileConfig(
-                str(k), str(t.get("harness", "pi")), float(t.get("max_cost_usd", 1.0)),
+                str(k), str(t.get("harness", "native_lite")), float(t.get("max_cost_usd", 1.0)),
                 int(t.get("timeout_sec", 900)), str(t.get("base_url", "")), str(t.get("model", "")),
             )
             for k, v in _as_table(raw.get("profiles")).items() if (t := _as_table(v)) is not None
@@ -421,7 +417,7 @@ class InitReport:
     home: Path
     db_path: Path
     created_files: tuple[Path, ...]
-    detected_harnesses: dict[str, str | None]
+    detected_harnesses: dict[str, str | None] = field(default_factory=dict)
 
 def _as_table(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
@@ -1684,4 +1680,4 @@ def init_evi_home(
         pass
     if not db_existed:
         created.append(db_path)
-    return InitReport(root, db_path, tuple(created), {n: shutil.which(b) for n, b in KNOWN_WORKER_BINARIES})
+    return InitReport(root, db_path, tuple(created))

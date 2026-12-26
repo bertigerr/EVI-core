@@ -584,7 +584,10 @@ def test_ui_http_models_roster_and_hot_switch(tmp_path: Path, monkeypatch: pytes
         assert roster["catalog_error"] == ""
         assert [m["id"] for m in roster["models"]] == ["claude-sonnet-4-5", "claude-opus-4-5"]
         assert isinstance(roster["profiles"], list) and len(roster["profiles"]) >= 1
-        assert isinstance(roster["harnesses"], list) and len(roster["harnesses"]) >= 1
+        text_only = next(p for p in roster["profiles"] if p["name"] == "text_only")
+        assert text_only["harness"] == "native_lite"
+        assert text_only["harness_enabled"] is True and text_only["harness_installed"] is True
+        assert roster["harnesses"] == []
 
         # 2. Missing explicit confirm=true is rejected
         st, _, _ = _http_json(
