@@ -224,17 +224,33 @@ def global_documents(cfg: KernelConfig, scrubber: SecretScrubber) -> Iterable[Ch
             if body.strip():
                 yield from chunks("global", f"logs/epochs/{path.name}", body, stamp)
 
-    pilot_dir = cfg.home / "pilot-log"
-    if pilot_dir.is_dir() and not pilot_dir.is_symlink():
-        for path in sorted(pilot_dir.iterdir()):
-            if not path.is_file() or path.is_symlink() or not _DAY_FILE_RE.fullmatch(path.name):
-                continue
-            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
-            clean = scrubber.scrub(visible)
-            if clean.strip():
-                stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
-                yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
+    yield from _pilot_documents(cfg.home, scrubber)
+
+
+def _pilot_files(home: Path) -> Iterable[Path]:
+    folder = home / "pilot-log"
+    if folder.is_dir() and not folder.is_symlink():
+        for path in sorted(folder.iterdir()):
+            if _DAY_FILE_RE.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+                yield path
+
+
+def _pilot_version(home: Path) -> str:
+    signature = hashlib.sha256()
+    for path in _pilot_files(home):
+        st = path.stat()
+        signature.update(f"{path.name}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns};".encode())
+    return signature.hexdigest()
+
+
+def _pilot_documents(home: Path, scrubber: SecretScrubber) -> Iterable[Chunk]:
+    for path in _pilot_files(home):
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
+        clean = scrubber.scrub(visible)
+        if clean.strip():
+            stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+            yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
 
 
 def _current_versions(rows: list[Row]) -> list[Row]:
@@ -273,11 +289,12 @@ def history_documents(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber)
 def reindex(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber | None = None) -> int:
     """Rebuild memory_chunks/memory_fts from workbench docs, global state, closed epochs, PILOT LOG, and ledger."""
     active_scrubber = scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)
+    pilot_version = _pilot_version(cfg.home)
     items: list[Chunk] = []
     items.extend(documents(cfg, active_scrubber))
     items.extend(global_documents(cfg, active_scrubber))
     items.extend(history_documents(cfg, db, active_scrubber))
-    rebuild(db, items, build_key(cfg))
+    rebuild(db, items, build_key(cfg), pilot_version=pilot_version)
     return len(items)
 
 
@@ -297,19 +314,42 @@ def rare(db: KernelDB, binding: str, query: str, private: bool) -> set[int]:
     return {uid for group in sorted(lists, key=len)[:4] for uid in group}
 
 
-def rebuild(db: KernelDB, items: Iterable[Chunk], version: str) -> None:
+def _insert_chunks(db: KernelDB, data: list[Chunk], pilot_version: str) -> None:
+    for item in data:
+        binding, path, _, _, text, _, _ = item
+        uid = db.conn.execute(
+            "INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,embedding,valid_from) "
+            "VALUES(?,?,?,?,?,?,?)", item,
+        ).lastrowid
+        private = int(not is_public_or_auto(path))
+        db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)",
+                            ((binding, gram, private, uid) for gram in grams(text)))
+    db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_pilot_version',?)", (pilot_version,))
+
+
+def rebuild(db: KernelDB, items: Iterable[Chunk], version: str, *, pilot_version: str = "") -> None:
     data = list(items)  # No filesystem I/O under the write lock.
     with db.conn:
         db.conn.execute("DELETE FROM memory_chunks")
-        db.conn.executemany("INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,"
-                            "embedding,valid_from) VALUES(?,?,?,?,?,?,?)", data)
         db.conn.execute("DELETE FROM memory_grams")
-        postings = ((scope_val, gram, int(not is_public_or_auto(path)), uid)
-                    for uid, scope_val, path, text in db.conn.execute(
-                        "SELECT chunk_id,workbench,source_path,content FROM memory_chunks")
-                    for gram in grams(text))
-        db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)", postings)
+        _insert_chunks(db, data, pilot_version)
         db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_build',?)", (version,))
+
+
+def _refresh_pilot_log(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber | None) -> None:
+    # CLI edits and manual Markdown changes bypass the running node. Refresh only
+    # the log, never the private ledger's recipient/version or the frozen prefix.
+    version = _pilot_version(cfg.home)
+    if db.get_meta("memory_pilot_version") == version:
+        return
+    data = list(_pilot_documents(cfg.home, scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)))
+    with db.conn:
+        db.conn.execute(
+            "DELETE FROM memory_grams WHERE scope='global' AND chunk IN "
+            "(SELECT chunk_id FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md')"
+        )
+        db.conn.execute("DELETE FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md'")
+        _insert_chunks(db, data, version)
 
 
 def boundary(value: object, upper: bool) -> str:
@@ -348,6 +388,8 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
         raise ValueError("Invalid time range")
     version = db.get_meta("memory_build")
     allow_auto = int(worker is None and binding == "global")
+    if allow_auto:
+        _refresh_pilot_log(db, cfg, scrubber)
     params = binding, lo, hi, int(private), *PUBLIC, allow_auto
     match = " OR ".join(f'"{w}"' for w in words[:24])
     q = vector(query)

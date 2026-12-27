@@ -152,3 +152,30 @@ def test_old_scoped_facts_across_candidate_boundary(ready: Path, size: int) -> N
         chunks.extend(memory.chunks(memory.scope(cfg, "blue"), "hidden", "forbidden telescopes", "2024-01-01"))
         memory.rebuild(db, chunks, memory.build_key(cfg))
         assert memory.search(db, cfg, dict(workbench="red", query="telescope")) == "[]"
+
+
+def test_recall_tracks_log_edits_without_rotating_or_rebuilding_history(ready: Path) -> None:
+    with open_runtime(ready, llm=_ScriptedLLM([])) as rt:
+        entry = pilot_log.append_entry(ready, kind="note", title="Rates", body="violet771")
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        before = rt.db.conn.execute(
+            "SELECT chunk_id FROM memory_chunks WHERE source_path='logs/epochs/epoch_0001.jsonl'"
+        ).fetchall()
+        assert before
+        frozen = (rt.mmu.zone_a, rt.mmu.zone_b)
+
+        def lookup(word: str) -> str:
+            return memory.search(rt.db, rt.config, {"query": word}, scrubber=rt.scrubber, record_exposure=False)
+
+        assert "violet771" in lookup("violet771")
+        pilot_log.update_entry(ready, entry.id, body="amber882")
+        assert "violet771" not in lookup("violet771")
+        assert "amber882" in lookup("amber882")
+        assert pilot_log.delete_entry(ready, entry.id)
+        assert "amber882" not in lookup("amber882")
+        pilot_log.append_entry(ready, kind="note", title="Rates", body="silver993")
+        assert "silver993" in lookup("silver993")
+        assert rt.db.conn.execute(
+            "SELECT chunk_id FROM memory_chunks WHERE source_path='logs/epochs/epoch_0001.jsonl'"
+        ).fetchall() == before
+        assert (rt.mmu.zone_a, rt.mmu.zone_b) == frozen
