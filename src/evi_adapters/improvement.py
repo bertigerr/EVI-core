@@ -340,9 +340,13 @@ def observe(rt: KernelRuntime, ref: str, args: list[str], rc: int, output: str) 
         expected = next((c["expect_output_equals"] for c in s["checks"] if c["args"] == args), None)
         if expected is not None and not rc and expected == output:
             s["observed_matches"] += 1
-        elif (rc or expected is not None) and s.get("last_run") != rt.run_id:
-            s["failure_runs"] += 1
-            s["last_run"] = rt.run_id
+        elif rc or expected is not None:
+            # Deduplicate the run count, not independent evidence within a run.
+            if s.get("last_run") != rt.run_id:
+                s["failure_runs"] += 1
+                s["last_run"] = rt.run_id
+            elif expected is None:
+                return
             if expected is not None or s["failure_runs"] >= 2:
                 _save(path, s, "detected")
                 return

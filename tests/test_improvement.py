@@ -232,3 +232,22 @@ def test_provider_failure_held_without_automatic_resend(project: tuple[KernelCon
     report = command(cfg, "status", REF)
     assert report["phase"] == "held" and report["reason"] == "ValueError"
     assert len(model.requests) == 2 and script.read_text() == BASE
+
+
+def test_known_mismatch_after_an_unrelated_error_in_one_turn(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    script.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "if sys.argv[1] == 'unknown': sys.exit(1)\n"
+        "print('wrong' if Path('/work/trigger').exists() else sys.argv[1].upper())\n"
+    )
+    assert command(cfg, "watch", REF, checks=CASES, symptom=NOTE)["phase"] == "watching"
+    (script.parents[3] / "trigger").touch()
+    calls = tuple(ToolCall(arg, "skill_run", {"workbench": "proj", "skill": "status", "args": [arg]})
+                  for arg in ("unknown", "MIX"))
+    model = _ScriptedLLM([LLMResponse("", calls, USAGE), LLMResponse("done", (), USAGE)])
+    with open_runtime(cfg.home, llm=model) as rt:
+        assert rt.handle_user_message("Run both checks").tool_calls_executed == 2
+    result = command(cfg, "status", REF)
+    assert result["failure_runs"] == 1
+    assert result["phase"] == "detected"
