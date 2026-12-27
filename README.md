@@ -1,4 +1,4 @@
-# EVI (`evi`) — 1.1.0
+# EVI (`evi`) — 1.2.0
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [UI API](docs/UI_API.md) · [Tools & Skills](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -6,6 +6,7 @@
 
 - **Pick up where you left off.** Ask “Why did we choose CSV for the Atlas export?” Entity can search past conversations, project notes and your decision journal (`PILOT LOG`) across sessions.
 - **Automate a routine.** Attach a project folder as a *workbench* and use `evi skill distill` to generate a Python *skill* from a goal or past task. Review and test it before approval. Running the skill directly through the [UI API](docs/UI_API.md#action-cards-reflection-diffs--skills) needs no model call. Invoking it through chat still uses model tokens.
+- **Repair a skill without replacing it first.** Ask EVI to investigate a failed Python skill. `skill_patch` stages a candidate for review. Existing [regression checks](docs/WORKBENCH_SDK.md#retaining-regression-checks) are kept and must pass before replacement. You decide whether to approve.
 - **Bring your tools.** The optional [EVI Workstation](https://github.com/bertigerr/EVI-workstation) connects issue trackers, wikis, chat, email and code hosting. For example, look up a ticket and find related documentation without copying both into chat.
 
 Use the terminal, [web client (`EVI-ui`)](https://github.com/bertigerr/EVI-ui) or [Telegram](docs/OPERATIONS.md#telegram). Connect an eligible **ChatGPT plan** or use an OpenAI, Anthropic or Gemini API key.
@@ -72,7 +73,9 @@ evi log search Atlas
 evi memory search Atlas
 ```
 
-The first command searches the journal. The second searches the broader index, refreshed on rotation. Run `evi memory reindex` to refresh it immediately after an edit or deletion.
+The first command searches the journal. The second searches the broader index. Global searches refresh changed journal files without waiting for rotation. Run `evi memory reindex` after upgrading to remove old cached journal lookup results from the epoch index. Editing a note does not erase the original conversation, archives, or independent mentions of the same fact.
+
+For daily journal files, global memory date filters use the UTC journal day (midnight), not the file modification time. Use the journal itself for individual entry timestamps.
 
 Journal notes can contain Markdown headings, code blocks and literal `Tags:` lines. The CLI, UI and assistant coordinate writes to the same journal. If you edit a day file by hand, avoid concurrent writes and keep the entry metadata comments intact.
 
