@@ -250,7 +250,12 @@ def _pilot_documents(home: Path, scrubber: SecretScrubber) -> Iterable[Chunk]:
         visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
         clean = scrubber.scrub(visible)
         if clean.strip():
-            stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
+            # A day file is one logical source. Copying or correcting it must
+            # not move all of its entries to a different calendar day.
+            try:
+                stamp = datetime.fromisoformat(path.stem).replace(tzinfo=UTC).isoformat()
+            except ValueError:
+                stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
             yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
 
 

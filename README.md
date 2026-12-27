@@ -74,6 +74,8 @@ evi memory search Atlas
 
 The first command searches the journal. The second searches the broader index. Global searches refresh changed journal files without waiting for rotation. Run `evi memory reindex` after upgrading to remove old cached journal lookup results from the epoch index. Editing a note does not erase the original conversation, archives, or independent mentions of the same fact.
 
+For daily journal files, global memory date filters use the UTC journal day (midnight), not the file modification time. Use the journal itself for individual entry timestamps.
+
 Journal notes can contain Markdown headings, code blocks and literal `Tags:` lines. The CLI, UI and assistant coordinate writes to the same journal. If you edit a day file by hand, avoid concurrent writes and keep the entry metadata comments intact.
 
 ### Next steps

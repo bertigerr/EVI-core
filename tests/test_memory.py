@@ -191,3 +191,21 @@ def test_archived_search_result_does_not_resurrect_a_deleted_log_entry(ready: Pa
         assert pilot_log.delete_entry(ready, entry.id)
         rt.mmu.rotate_epoch("# Current\n")
         assert "indigo551" not in memory.search(rt.db, rt.config, {"query": "indigo551"})
+
+
+def test_recall_uses_journal_day_not_copy_or_edit_time(ready: Path) -> None:
+    from datetime import UTC, datetime
+
+    day = "2024-02-29"
+    entry = pilot_log.append_entry(ready, kind="decision", title="Rates", body="lilac449",
+                                   now=datetime(2024, 2, 29, 15, tzinfo=UTC))
+    folder = pilot_log.log_dir(ready)
+    # A date-shaped file with an invalid date must not break indexing.
+    (folder / "2024-02-31.md").write_text("Scratchpad")
+    with open_runtime(ready, llm=_ScriptedLLM([])) as rt:
+        args = {"query": "lilac449", "from": day, "to": day}
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        assert "lilac449" in memory.search(rt.db, rt.config, args)
+        pilot_log.update_entry(ready, entry.id, body="lilac449 corrected")
+        assert "corrected" in memory.search(rt.db, rt.config, args)
+        assert memory.search(rt.db, rt.config, {**args, "from": "2024-03-01", "to": "2024-04-01"}) == "[]"
