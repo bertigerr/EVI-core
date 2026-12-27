@@ -356,3 +356,25 @@ def test_task_reference_respects_log_secret_filter(tmp_path: Path) -> None:
         pilot_log.append_entry(tmp_path, kind="note", title="Second", body="B",
                                task_id="private-value", scrubber=scrubber)
     assert pilot_log.list_entries(tmp_path) == [item]
+
+
+def test_latest_decision_uses_append_order_not_random_id_when_timestamps_tie(tmp_path: Path) -> None:
+    ts = datetime(2026, 12, 17, tzinfo=UTC)
+    day = ts.date().isoformat()
+    entries = [
+        pilot_log.PilotLogEntry(
+            id=key, day=day, ts=ts.isoformat(), kind="decision", scope="studio",
+            title="Price", body=price, tags=(), by="pilot",
+        )
+        for key, price in (("pl-ffffffff", "80 EUR"), ("pl-00000001", "95 EUR"))
+    ]
+    folder = pilot_log.log_dir(tmp_path)
+    folder.mkdir()
+    (folder / f"{day}.md").write_text(pilot_log._render_day_file(day, entries))
+    for query in ("", "Price", "ric"):
+        args = {"scope": "studio", "kind": "decision", "query": query, "limit": 1}
+        page = json.loads(pilot_log.tool_search(tmp_path, args))
+        assert page["pilot_log_entries"][0]["body"] == "95 EUR"
+        assert pilot_log.rebuild_index(tmp_path) == 2
+        args["offset"] = page["next_offset"]
+        assert json.loads(pilot_log.tool_search(tmp_path, args))["pilot_log_entries"][0]["body"] == "80 EUR"

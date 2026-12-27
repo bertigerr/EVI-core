@@ -317,6 +317,8 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
             all_entries.extend(_parse_day_file(path.stem, text))
     with conn:
         conn.execute("DELETE FROM entries")
+        # Rebuild in file order: rowid breaks same-second ties in journal
+        # order, whereas the public entry IDs are deliberately random.
         for e in all_entries:
             conn.execute(
                 "INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -456,7 +458,7 @@ def list_entries(
             "SELECT * FROM entries "
             "WHERE (? = '' OR kind = ?) AND (? = '' OR scope = ?) "
             "AND (? = '' OR day = ?) AND (? = '' OR day >= ?) AND (? = '' OR day <= ?) "
-            "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            "ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
             (
                 clean_kind, clean_kind,
                 clean_scope, clean_scope,
@@ -524,7 +526,7 @@ def search_entries(
                 "WHERE entries_fts MATCH ? "
                 "AND (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
                 "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
-                "ORDER BY bm25(entries_fts), e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
+                "ORDER BY bm25(entries_fts), e.ts DESC, e.rowid DESC LIMIT ? OFFSET ?",
                 (fts_expr, *filter_params, bounded_limit, bounded_offset),
             )
             found = [_row_to_entry(row) for row in rows]
@@ -550,7 +552,7 @@ def search_entries(
             "WHERE (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
             "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
             "AND (? = '' OR e.rowid NOT IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)) "
-            "ORDER BY e.ts DESC, e.id DESC",
+            "ORDER BY e.ts DESC, e.rowid DESC",
             (*filter_params, fts_expr, fts_expr),
         )
         for row in rows:
