@@ -873,3 +873,31 @@ def test_ui_http_logs_500_without_leaking_secrets(
     assert secret not in caplog.text
     assert "leakme" not in caplog.text
 
+
+
+def test_pilot_log_http_pages_cover_list_search_and_filters(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    expected = {
+        pilot_log.append_entry(home, kind="note", title=f"Order {i}", body="Beacon", scope="shop").id
+        for i in range(63)
+    }
+    pilot_log.append_entry(home, kind="note", title="Other", body="Beacon", scope="archive")
+    with open_runtime(home, llm=_StreamingFakeLLM([]), owner="service") as rt, serve_ui(rt, port=0) as (
+        port, token_path, _,
+    ):
+        token = token_path.read_text().strip()
+        for query, size in (("", 30), ("Beacon", 50), ("Order", 21)):
+            ids: list[str] = []
+            for _ in range(4):
+                path = f"/api/v1/pilot-log?scope=shop&kind=note&query={query}&offset={len(ids)}&limit={size}"
+                status, _, page = _http_json(port, "GET", path, token=token)
+                assert status == 200 and page["offset"] == len(ids)
+                assert len(page["entries"]) == min(size, len(expected) - len(ids))
+                ids.extend(item["id"] for item in page["entries"])
+                if not page["has_more"]:
+                    assert page["next_offset"] is None
+                    break
+                assert page["next_offset"] == len(ids) < len(expected)
+            assert len(ids) == len(expected) and set(ids) == expected
+        for invalid in ("-1", "abc", "99999999999999999999999"):
+            assert _http_json(port, "GET", f"/api/v1/pilot-log?offset={invalid}", token=token)[0] == 400

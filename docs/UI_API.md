@@ -110,7 +110,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | --- | --- | --- | --- |
 | `GET /api/v1/tasks` | — | `200 {cards, workers}` | Open task cards and recent/live worker PCBs (`pid, workbench, harness, state, blocked_reason, result_preview`) |
 | `POST /api/v1/workers/<pid>/action` | `{"action": "approve"\|"kill"\|"resume", "answer"?: "..."}` | `202 {event_id, pid, action, queued}` | Operator control over a running/blocked worker |
-| `GET /api/v1/pilot-log` | `?query=&kind=&scope=&limit=30` | `200 {entries: [...]}` | List or search personal `PILOT LOG` entries |
+| `GET /api/v1/pilot-log` | `?query=&kind=&scope=&limit=30&offset=0` | `200 {entries: [...], offset, has_more, next_offset}` | List (max 100) or search (max 50) personal `PILOT LOG` entries. Reuse filters with the returned offset until `next_offset` is null. Offsets are not snapshots; restart after edits. |
 | `POST /api/v1/pilot-log` | `{"kind", "title", "body", "scope"?, "tags"?}` | `201 {entry}` | Append a scrubbed `PILOT LOG` entry |
 | `GET /api/v1/memory` | `?query=&workbench=global` | `200 {global_state, user_profile, soul, results?}` | Read-only scrubbed `state.md` / profile / soul preview + optional local FTS5 search |
 | `POST /api/v1/bug` | `{"description"?, "include_logs"?: true, "hours"?: 24, "dry_run"?: false, "local_only"?: false}` | `200 {ok, delivery, receipt, draft_name, preview, hours, core_log_lines, ui_log_lines, bytes, inbox_configured}` | Preview (`dry_run`), locally save (`local_only`), or submit a scrubbed bug report with 24h–7d technical `evi-core-log.txt` and `evi-ui-log.txt` slices (never includes chats, `verbose.jsonl`, `PILOT LOG`, or tokens) |
