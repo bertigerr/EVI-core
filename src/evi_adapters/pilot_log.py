@@ -210,9 +210,6 @@ def _parse_day_file(day: str, text: str) -> list[PilotLogEntry]:
     for footer in _META_LINE.finditer(text):
         block = text[start:footer.start()]
         start = footer.end()
-        header = re.search(r"^## .*\n", block, re.MULTILINE)
-        if header is None:
-            continue
         try:
             meta = json.loads(footer[1])
         except ValueError:
@@ -221,6 +218,13 @@ def _parse_day_file(day: str, text: str) -> list[PilotLogEntry]:
             continue
         entry_id = str(meta.get("id") or "")
         if not _ID_RE.fullmatch(entry_id):
+            continue
+        # Free-form notes can precede a record; match its own ID before falling
+        # back to the legacy reader for manually renamed headings.
+        header = re.search(rf"^## .* · #{re.escape(entry_id)}\n", block, re.MULTILINE)
+        if header is None:
+            header = re.search(r"^## .*\n", block, re.MULTILINE)
+        if header is None:
             continue
         title, _, body = block[header.end():].lstrip().partition("\n")
         title = title.strip()
@@ -274,8 +278,8 @@ def _files_fingerprint(home: Path) -> str:
             continue
         st = path.stat()
         parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
-    # Invalidate cached rows parsed by the old heading-based reader.
-    return "footer-v2|" + "|".join(parts)
+    # Invalidate rows parsed before record headers were matched by ID.
+    return "footer-v3|" + "|".join(parts)
 
 
 @contextmanager
@@ -299,6 +303,7 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
     if row is not None and str(row["value"]) == fp:
         return
     base = log_dir(home)
+    complete = True
     all_entries: list[PilotLogEntry] = []
     if base.is_dir():
         for path in sorted(base.glob("*.md")):
@@ -306,7 +311,8 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
                 continue
             try:
                 text = path.read_text(encoding="utf-8")
-            except OSError:
+            except (OSError, UnicodeDecodeError):
+                complete = False
                 continue
             all_entries.extend(_parse_day_file(path.stem, text))
     with conn:
@@ -328,7 +334,11 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
                     e.task_id,
                 ),
             )
-        conn.execute("INSERT OR REPLACE INTO index_meta VALUES ('fingerprint', ?)", (fp,))
+        if complete:
+            conn.execute("INSERT OR REPLACE INTO index_meta VALUES ('fingerprint', ?)", (fp,))
+        else:
+            # Retry a partial scan on the next access even if the file metadata did not change.
+            conn.execute("DELETE FROM index_meta WHERE key='fingerprint'")
 
 
 def _row_to_entry(row: sqlite3.Row) -> PilotLogEntry:
@@ -381,14 +391,14 @@ def append_entry(
     clean_title = _check_scrubbed(_normalize_text(title, field="title", max_len=160, single_line=True), scrubber)
     clean_body = _check_scrubbed(_normalize_text(body, field="body", max_len=4000), scrubber)
     clean_tags = tuple(_check_scrubbed(t, scrubber) for t in _normalize_tags(tags))
-    clean_task_id = task_id.strip()[:64]
+    clean_task_id = _check_scrubbed(task_id.strip(), scrubber)[:64]
     clean_by = "entity" if by == "entity" else "pilot"
 
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
     day = stamp.date().isoformat()
     ts = stamp.isoformat(timespec="seconds")
     entry = PilotLogEntry(
-        id=f"pl-{secrets.token_hex(4)}",
+        id=f"pl-{secrets.token_hex(8)}",
         day=day,
         ts=ts,
         kind=clean_kind,
@@ -608,7 +618,7 @@ def update_entry(
                 if tags is not None
                 else current.tags
             ),
-            task_id=task_id.strip()[:64] if task_id is not None else current.task_id,
+            task_id=_check_scrubbed(task_id.strip(), scrubber)[:64] if task_id is not None else current.task_id,
         )
         _replace_entry(_day_file(home, current.day), current, updated)
         _ensure_index_fresh(home, conn)

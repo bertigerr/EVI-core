@@ -301,3 +301,32 @@ def test_extra_zone_a_hook_is_scrubbed_frozen_per_epoch_and_refreshed_on_rotate(
         assert "v1 with" not in mmu_reloaded.zone_a
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("line_count", [113, 119])
+def test_idle_rollover_preserves_valid_state_across_two_restarts(tmp_path: Path, line_count: int) -> None:
+    clock = [1_000_000.0]
+    cfg, db, mmu = _boot_mmu(tmp_path, now=clock)
+    try:
+        original = "".join(f"- Keep fact {i}\n" for i in range(line_count))
+        mmu.rotate_epoch(original)
+        usage = UsageStats.compute(input_tokens=300, cached_tokens=None, output_tokens=50,
+                                   context_window_tokens=cfg.root.context_window_tokens)
+        for day in (1, 2):
+            for turn in range(3):
+                mmu.append_user_turn(f"Question {turn}")
+                mmu.append_assistant_turn(f"Update for day {day}", (), usage)
+            clock[0] += 86400
+            mmu = EpochMMU(cfg, db, now_fn=lambda: clock[0])
+            rec = mmu.check_idle_ttl_rollover()
+            assert rec and rec.reason == "idle_day_rollover"
+            state = (cfg.home / "global/state.md").read_text()
+            assert state.startswith(original) and len(state.splitlines()) < 120
+            assert "clamped" not in state
+            if line_count == 113:
+                assert state.count("<!-- idle-rollover-start -->") == state.count("<!-- idle-rollover-end -->") == 1
+                assert f"Update for day {day}" in state
+            else:
+                assert state == original
+    finally:
+        db.close()

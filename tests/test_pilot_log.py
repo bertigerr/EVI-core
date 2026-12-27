@@ -311,3 +311,48 @@ def test_pilot_log_accepts_unicode_scope_and_rejects_traversal(tmp_path: Path) -
     for bad_scope in ("../escape", "bad\nscope", "a" * 65, "<script>"):
         with pytest.raises(ValueError, match="Invalid PILOT LOG scope"):
             pilot_log.append_entry(home, kind="note", title="Bad", body="Body", scope=bad_scope)
+
+
+def test_manual_heading_before_new_record_is_not_part_of_it(tmp_path: Path) -> None:
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    path = pilot_log.log_dir(tmp_path) / f"{first.day}.md"
+    extra = "\n## Private scratchpad\nDo not index this as a saved entry.\n"
+    path.write_text(path.read_text() + extra)
+    second = pilot_log.append_entry(tmp_path, kind="idea", title="Second", body="B\n## Section\nC")
+    assert pilot_log.get_entry(tmp_path, second.id) == second
+    assert not pilot_log.search_entries(tmp_path, "scratchpad")
+    pilot_log.update_entry(tmp_path, second.id, title="Edited")
+    assert pilot_log.delete_entry(tmp_path, second.id)
+    assert extra in path.read_text()
+
+
+def test_log_retries_unreadable_day_without_rewriting_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    path = pilot_log.log_dir(tmp_path) / f"{first.day}.md"
+    read = Path.read_text
+
+    def intermittent_read(self: Path, encoding: str) -> str:
+        if self == path:
+            raise OSError("Temporary read failure")
+        return read(self, encoding=encoding)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", intermittent_read)
+        assert pilot_log.rebuild_index(tmp_path) == 0
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    damaged = path.with_name("2001-01-01.md")
+    damaged.write_bytes(b"\xff")
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    damaged.write_text("")
+    assert pilot_log.rebuild_index(tmp_path) == 1
+
+
+def test_task_reference_respects_log_secret_filter(tmp_path: Path) -> None:
+    scrubber = SecretScrubber(["private-value"])
+    item = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    with pytest.raises(ValueError, match="secrets"):
+        pilot_log.update_entry(tmp_path, item.id, task_id="private-value", scrubber=scrubber)
+    with pytest.raises(ValueError, match="secrets"):
+        pilot_log.append_entry(tmp_path, kind="note", title="Second", body="B",
+                               task_id="private-value", scrubber=scrubber)
+    assert pilot_log.list_entries(tmp_path) == [item]
