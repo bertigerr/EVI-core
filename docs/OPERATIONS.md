@@ -266,7 +266,8 @@ evi skill loop step demo/upper --checks extra.json
 - **Watch** runs the independent checks locally. During normal ROOT chat,
   matching inputs are compared locally; one mismatch or non-signal errors
   in two separate runs trigger investigation. Unknown successes do not count
-  as verified matches. The observer retains counters, not live input/output.
+  as verified matches. A declared signal is normal on unknown inputs, but
+  violates the explicit exit-zero contract on a known input. The observer retains counters, not live input/output.
   No original call is retried. Direct UI, worker and cross-workbench calls
   are not observed. Read summaries with `self_inspect(topic=diagnostics)`.
 - **Step** may spend model tokens. Requires a reproducible failure and a
@@ -277,6 +278,9 @@ evi skill loop step demo/upper --checks extra.json
   non-recipient epoch rotation, at most one eligible skill per rotation and
   one automatic proposal per node per 24 hours, not one HTTP attempt. Manual
   steps are separate. A failed provider request is held, not resubmitted every rotation.
+  Use **retry** to request a new proposal after a provider failure. A source
+  longer than 24,000 characters is held rather than sent partially. An unreadable
+  cooldown disables automatic proposals but does not stop recovery checks.
 - **Approval** is CLI-only, never automatic. This quarantine is separate from
   ordinary drafts. Installed smoke cases, generated cases and independent
   checks must pass on the proposed script in offline bwrap. The ID binds the
@@ -287,10 +291,15 @@ evi skill loop step demo/upper --checks extra.json
   compare reproducible failures with the previous version under equivalent
   staging conditions. A new failure on which the old script consistently
   succeeds can trigger a verified restore if `--auto-rollback` was given at
-  approval. Otherwise inspect `regression` and use
+  approval. Both independent and smoke cases count. If the previous version
+  would add failures beyond its known baseline or increase the total number
+  of failures, a manual decision is required. Review `previous_failed`,
+  `previous_failed_suite`, `rollback_breaks` and `rollback_breaks_suite`.
+  For manual recovery inspect `regression` and use
   `evi skill loop rollback demo/upper --candidate ID` to authorize that check
   and restore. A shared failure alone is inconclusive. A rollback can reopen
-  the original defect; inspect zero-based `failed_checks`. It cannot undo data
+  the original defect; inspect zero-based `failed_checks` and `failed_suite`.
+  A failed or immediately reverted approval returns nonzero. A restore cannot undo data
   writes or external effects. After `rolled_back` or `failed_validation`,
   **retry** explicitly requests a fresh proposal with all operator checks retained.
 - **Reject** ends a pending proposal. **Stop** archives the local record without
@@ -298,6 +307,10 @@ evi skill loop step demo/upper --checks extra.json
   ordinary draft workflow. Local state (including checks, scripts, recent
   transitions and the prior snapshot) is private to the profile under
   `runtime/improvement/`. After an interruption during a swap, inspect the
-  script and saved hashes before resuming; never blindly repeat a promotion.
-  Re-enroll after manual changes or a hold. Missing sandbox support is not
+  script and run **step**. It compares both recorded versions, resumes verification
+  without replaying the write, or stops on unexpected changes. Use **step**
+  after correcting a sandbox outage in probation, restore verification or an
+  installed hold. Manual rollback with the candidate ID also rechecks evidence
+  after an installed hold; it never forces a blind restore.
+  Re-enroll after manual changes. Missing sandbox support is not
   a passing check and never enables host execution.

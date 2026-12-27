@@ -794,9 +794,10 @@ def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
 
 
 @contextmanager
-def promotion_lock(home: Path) -> Iterator[None]:
+def promotion_lock(home: Path, ref: str = "") -> Iterator[None]:
     """Never race a loop or block the runtime behind an operator's test run."""
-    with (home / "runtime/skill-promotion.lock").open("a") as fh:
+    name = f"skill-{hashlib.sha256(ref.encode()).hexdigest()}.lock" if ref else "skill-promotion.lock"
+    with (home / "runtime" / name).open("a") as fh:
         try:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -807,7 +808,7 @@ def promotion_lock(home: Path) -> Iterator[None]:
 def approve_staged_skill(
     cfg: KernelConfig, ref: str, *, broker: bool = False, scrubber: SecretScrubber | None = None,
 ) -> dict[str, Any]:
-    with promotion_lock(cfg.home):
+    with promotion_lock(cfg.home), promotion_lock(cfg.home, ref.strip()):
         wb, slug = parse_skill_ref(ref)
         if (cfg.home / "runtime/improvement" / wb / f"{slug}.json").exists():
             raise ValueError("Enrolled in skill loop; review and stop that loop before ordinary promotion")

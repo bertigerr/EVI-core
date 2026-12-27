@@ -9,10 +9,10 @@ from test_procmgr import _ScriptedLLM
 from test_release import USAGE
 from test_skills_and_run import _install_skill, _repair_model, _setup_project, isolated  # noqa: F401
 
-from evi.config import KernelConfig, add_broker_skill
+from evi.config import KernelConfig, add_broker_skill, atomic_write_text
 from evi.mmu import RotationRecord
 from evi.model import LLMResponse, ToolCall
-from evi_adapters import cli, improvement, self_guide
+from evi_adapters import _skill_smoke, cli, improvement, self_guide, skills
 from evi_adapters.improvement import command
 from evi_adapters.runtime import open_runtime
 
@@ -251,3 +251,128 @@ def test_known_mismatch_after_an_unrelated_error_in_one_turn(project: tuple[Kern
     result = command(cfg, "status", REF)
     assert result["failure_runs"] == 1
     assert result["phase"] == "detected"
+
+
+def test_staged_tool_dir_matches_live_before_approval(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    _enroll(cfg)
+    code = "import sys, os\nprint('broken' if os.environ.get('EVI_TOOL_DIR') else sys.argv[1].upper())\n"
+    model = _repair_model(code, AUTHOR)
+    with open_runtime(cfg.home, llm=model):
+        result = command(cfg, "step", REF, llm=model)
+    assert result["phase"] == "failed_validation" and script.read_text() == BASE
+
+
+def test_restore_never_automatically_breaks_new_controls(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    script.write_text(BASE.replace("== 'MIX'", "in ('MIX', 'extra1', 'extra2')"))
+    candidate = _propose(cfg, BROKEN)
+    command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+    extra = [{"args": [a], "expect_output_equals": a.upper()} for a in ("extra1", "extra2")]
+    result = command(cfg, "step", REF, checks=LATE + extra)
+    assert result["phase"] == "regression" and script.read_text() == BROKEN
+    assert result["previous_failed"] == [0, 3, 4] and result["failed_checks"] == [2]
+
+
+def test_suite_failure_and_tool_resource_restore(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    original = "from pathlib import Path\nassert Path('/tool/SKILL.md').exists()\n" + BASE
+    script.write_text(original)
+    (script.parents[1] / "smoke.json").write_text(json.dumps(LATE))
+    code = (
+        "import sys\nfrom pathlib import Path\n"
+        "print('wrong' if sys.argv[1]=='later' and Path('/work/trigger').exists() else sys.argv[1].upper())\n"
+    )
+    candidate = _propose(cfg, code)
+    command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+    (script.parents[3] / "trigger").touch()
+    report = command(cfg, "step", REF)
+    assert report["phase"] == "rolled_back" and script.read_text() == original
+    assert report["failed_suite"] == [] and report["previous_failed_suite"] == []
+
+
+def test_held_recheck_restores_after_outage(project: tuple[KernelConfig, Path],
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, script = project
+    candidate = _propose(cfg, BROKEN)
+    command(cfg, "approve", REF, candidate=candidate)
+    with monkeypatch.context() as mp:
+        def outage(*args: object, **kwargs: object) -> None:
+            raise OSError("sandbox unavailable")
+        mp.setattr(_skill_smoke, "run_cases", outage)
+        with pytest.raises(OSError):
+            command(cfg, "step", REF, checks=LATE)
+    assert command(cfg, "status", REF)["phase"] == "held" and script.read_text() == BROKEN
+    result = command(cfg, "rollback", REF, candidate=candidate)
+    assert result["phase"] == "rolled_back" and script.read_text() == BASE
+
+
+def test_corrupt_neighbor_and_stamp_cannot_starve_recheck(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    candidate = _propose(cfg, GOOD)
+    command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+    directory = cfg.home / "runtime/improvement"
+    (directory / "a").mkdir()
+    (directory / "a/broken.json").write_text("{")
+    (directory / "last-proposal").write_text("NaN")
+    with open_runtime(cfg.home, llm=_ScriptedLLM([])) as rt:
+        improvement.observe(rt, REF, ["MIX"], 0, "wrong")
+        improvement.on_rotation(rt, _rotate(cfg.home))
+    assert command(cfg, "status", REF)["phase"] == "monitoring" and script.read_text() == GOOD
+
+
+def test_status_and_known_signal_during_unrelated_review(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    script.write_text("from pathlib import Path\nif Path('/work/trigger').exists(): raise SystemExit(2)\n" + GOOD)
+    (script.parents[1] / "SKILL.md").write_text("---\nname: status\ndescription: Check.\nsignal_exit_codes: [2]\n---")
+    command(cfg, "watch", REF, checks=CASES, symptom=NOTE)
+    (script.parents[3] / "trigger").touch()
+    with open_runtime(cfg.home, llm=_ScriptedLLM([])) as rt, skills.promotion_lock(cfg.home, "proj/other"):
+        _, error = rt._syscall_skill_run({"workbench": "proj", "skill": "status", "args": ["MIX"]})
+        assert not error
+        with skills.promotion_lock(cfg.home, REF):
+            assert command(cfg, "status", REF)["phase"] == "detected"
+
+
+def test_abnormal_candidate_is_not_approved(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    _enroll(cfg)
+    model = _repair_model("raise SystemExit(125)", AUTHOR)
+    with open_runtime(cfg.home, llm=model):
+        assert command(cfg, "step", REF, llm=model)["phase"] == "failed_validation"
+    assert script.read_text() == BASE
+
+
+def test_interrupted_installs_and_restores_reconcile_without_replay(
+    project: tuple[KernelConfig, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, script = project
+    candidate = _propose(cfg, BROKEN)
+    writes = []
+
+    def interrupted(path: Path, content: str, *, mode: int = 0o600) -> None:
+        atomic_write_text(path, content, mode=mode)
+        if path == script:
+            writes.append(content)
+            raise OSError("interrupted after atomic script replacement")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(improvement, "atomic_write_text", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+        assert command(cfg, "status", REF)["phase"] == "installing"
+        assert command(cfg, "step", REF)["phase"] == "monitoring"
+        with pytest.raises(OSError, match="interrupted"):
+            command(cfg, "step", REF, checks=LATE)
+        assert command(cfg, "status", REF)["phase"] == "reverting"
+        assert command(cfg, "step", REF)["phase"] == "rolled_back"
+    assert writes == [BROKEN, BASE] and script.read_text() == BASE
+
+
+def test_mounted_fixture_is_refused(project: tuple[KernelConfig, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    cfg, script = project
+    path = script.parents[3] / "exposed.json"
+    path.write_text(json.dumps(CASES))
+    assert cli.main(["skill", "--home", str(cfg.home), "loop", "watch", REF,
+                     "--symptom", NOTE, "--checks", str(path)]) == 1
+    assert "outside mounted workbenches" in capsys.readouterr().err

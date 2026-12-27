@@ -2111,8 +2111,7 @@ class KernelRuntime:
                     max_files=skill_mf.io.max_output_files,
                 )
         hook = self.extensions.on_offline_result
-        if (hook and not is_brokered and is_wb_local and not att_ids and target_manifest is None
-                and rc not in signal_codes):
+        if hook and not is_brokered and is_wb_local and not att_ids and target_manifest is None:
             try:
                 hook(self, skill_ref, skill_args, rc, output)
             except Exception as exc:
