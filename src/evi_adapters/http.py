@@ -100,6 +100,8 @@ def stdlib_http_transport(
         data = resp.read(16_777_217)
         if len(data) > 16_777_216:
             raise LLMError("Oversized API response")
+        if provider and resp.length:
+            raise RetryableResponse("LLM transport error: truncated body")
         return resp.status, data
     except (OSError, http.client.HTTPException) as exc:
         raise LLMError(f"LLM transport error contacting {parsed.hostname}: {type(exc).__name__}") from None
@@ -188,13 +190,15 @@ def stdlib_http_stream(
                 raise TurnCancelledError("Turn cancelled by operator")
             if timed_out.is_set():
                 raise LLMError(f"LLM transport error contacting {parsed.hostname}: TimeoutError")
+            if provider and resp.length:
+                raise RetryableResponse("LLM transport error: truncated body")
             return resp.status, content_type, b"".join(chunks)
         while True:
             if cancel is not None and cancel.is_set():
                 raise TurnCancelledError("Turn cancelled by operator")
             line = resp.readline(262_144)
             if not line:
-                if provider and getattr(resp, "length", 0):
+                if provider and resp.length:
                     raise RetryableResponse("Incomplete SSE stream: missing response bytes")
                 break
             total += len(line)

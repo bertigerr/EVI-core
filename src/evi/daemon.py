@@ -47,7 +47,6 @@ from evi.ctl import (
 from evi.db import InboxEvent, KernelDB, digest, utc_now_iso
 from evi.mmu import EpochMMU, RotationRecord
 from evi.model import (
-    AttemptAwareClient,
     ConfiguredLLMClient,
     EgressDenied,
     EgressGatePort,
@@ -689,39 +688,22 @@ class KernelRuntime:
                     raise EgressDenied(req_dec.action, req_dec.reason, approval_hash=req_dec.approval_hash)
             worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
             ceiling = meter.micros(worker[0]) if worker else None
-            source = json.dumps(asdict(request), ensure_ascii=False)
-            op = 0
-            budget_cfg: dict[str, Any] = {}
 
-            def before_attempt() -> None:
-                nonlocal op, budget_cfg
-                if op:
-                    meter.uncertain(db, op)
-                    op = 0
+            def authorize() -> None:
+                if task != "probe" and (
+                    db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
+                    or KernelConfig.load(self.config.home).recipient() != self.route
+                ):
+                    raise ContextDenied("Recipient changed before dispatch")
                 if time.monotonic() >= deadline:
                     raise LLMError("LLM request deadline exceeded")
-                budget_cfg = meter.policy(self.config.home)
-                candidate = db.intent(run, "model", source, recipient, task)
-                meter.reserve(db, candidate, budget_cfg, recipient, task_limit=ceiling)
-                try:
-                    if task != "probe" and (
-                        db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
-                        or KernelConfig.load(self.config.home).recipient() != self.route
-                    ):
-                        raise ContextDenied("Recipient changed before dispatch")
-                except Exception:
-                    meter.cancel(db, candidate)
-                    raise
-                meter.dispatch(db, candidate)
-                op = candidate
 
+            attempts = meter.ModelAttempts(db, self.config.home, run, request, recipient, task,
+                                           authorize, ceiling=ceiling)
             if isinstance(client, ConfiguredLLMClient):
                 client = client.with_timeout(deadline - time.monotonic())
-            if isinstance(client, AttemptAwareClient):
-                client = client.with_attempt_guard(before_attempt)
-            else:
-                before_attempt()
             try:
+                client = attempts.bind(client)
                 with self._cancel_lock:
                     cancel = self._cancel_turn if task == "root" else None
                 if task == "root" and (self.event_sink is not None or cancel is not None) and isinstance(
@@ -751,32 +733,9 @@ class KernelRuntime:
                 else:
                     result = client.complete(request)
             except BaseException:
-                if op:
-                    meter.uncertain(db, op)
+                attempts.hold()
                 raise
-            usage = result.usage
-            rate_micros = (
-                meter.estimate_token_micros(
-                    budget_cfg,
-                    model=root.model,
-                    provider=root.provider,
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    reasoning_tokens=usage.reasoning_tokens,
-                )
-                if usage.reported
-                else None
-            )
-            meter.settle(
-                db,
-                op,
-                units=usage.input_tokens + usage.output_tokens if usage.reported else None,
-                cached=usage.cached_tokens if usage.reported else None,
-                reasoning=usage.reasoning_tokens if usage.reported else None,
-                rate_micros=rate_micros,
-            )
-            db.outcome(op, "responded", self.scrubber.scrub(result.text))
+            attempts.finish(result.usage, root.provider, root.model, self.scrubber.scrub(result.text))
             if task == "probe":
                 db.finish_run(run, "completed", result.text)
             if worker:
