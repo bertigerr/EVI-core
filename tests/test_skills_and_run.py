@@ -635,3 +635,133 @@ def test_skill_patch_stages_quarantined_fix_runs_smoke_and_preserves_installed_u
     approved = skills.approve_staged_skill(cfg, "proj/count-args")
     assert approved["approved"] is True
     assert "a.strip()" in installed_script.read_text(encoding="utf-8")
+
+
+def _repair_model(code: str, *cases: dict[str, Any]) -> _ScriptedLLM:
+    payload = {
+        "skill_md": "---\nname: status\ndescription: Report status.\n---\n",
+        "script_py": code,
+        "smoke_cases": list(cases),
+    }
+    return _ScriptedLLM([LLMResponse(json.dumps(payload), (), USAGE)])
+
+
+@pytest.mark.parametrize("method", ["patch", "distill"])
+def test_skill_replacement_cannot_forget_or_weaken_a_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: None, method: str,
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    installed = _install_skill(wb, "status", desc="Status.", code="print('UP')\n")
+    prior = {"name": "check", "args": ["private-fixture"], "expect_output_equals": "UP"}
+    path = installed / "smoke.json"
+    path.write_text(json.dumps({"cases": [prior]}))
+    add_broker_skill(home, "proj/status")
+    llm = _repair_model("print('UP or DOWN')", {"name": "check", "args": ["other"], "expect_stdout_contains": ["DOWN"]})
+    with KernelRuntime.open(home, llm=llm) as rt:
+        cfg = rt.config
+        if method == "patch":
+            report = skills.patch_skill(cfg, workbench="proj", name="status", symptom="Wrong status", llm=llm)
+            smoke = report["smoke_test"]
+        else:
+            report = skills.distill_skill(cfg, workbench="proj", name="status", goal="Report status", llm=llm)
+            with pytest.raises(ValueError, match="skill test"):
+                skills.approve_staged_skill(cfg, "proj/status")
+            smoke = skills.test_staged_skill(cfg, "proj/status")
+        assert "private-fixture" not in repr(llm.requests)
+        assert [c["passed"] for c in smoke["cases"]] == [False, True]
+        assert not smoke["passed"]
+        for broker in (False, True):
+            with pytest.raises(ValueError, match="skill test"):
+                skills.approve_staged_skill(cfg, "proj/status", broker=broker)
+        assert "proj/status" in KernelConfig.load(home).security.broker_skills
+        assert (installed / "scripts/run.py").read_text() == "print('UP')\n"
+        assert json.loads(path.read_text()) == {"cases": [prior]}
+        staged = Path(report["staging_dir"]) / "smoke.json"
+        doc = json.loads(staged.read_text())
+        doc["cases"].pop(0)
+        staged.write_text(json.dumps(doc))
+        with pytest.raises(ValueError, match="dropped"):
+            skills.test_staged_skill(cfg, "proj/status")
+
+
+def test_smoke_receipt_covers_payload_and_installed_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: None,
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    installed = _install_skill(wb, "status", desc="Status.", code="print('UP')\n")
+    prior = {"args": ["UP"], "expect_output_equals": "UP"}
+    path = installed / "smoke.json"
+    path.write_text(json.dumps([prior]))
+    resource = installed / "local.txt"
+    resource.write_text("status")
+    code = (
+        "import sys\nfrom pathlib import Path\n"
+        "assert Path('/work/skills/status/local.txt').read_text() == 'status'\n"
+        "assert not Path('/work/skills/status/smoke.json').exists()\nprint(sys.argv[1])"
+    )
+    llm = _repair_model(code, dict(prior, name="renamed"), {"args": ["DOWN"], "expect_output_equals": "DOWN"})
+    with KernelRuntime.open(home, llm=llm) as rt:
+        cfg = rt.config
+        report = skills.patch_skill(cfg, workbench="proj", name="status", symptom="Wrong status", llm=llm)
+        assert report["smoke_test"]["passed"] and report["smoke_cases"] == 2
+        staged = Path(report["staging_dir"])
+        assert skills.list_staged_skills(cfg)[0]["smoke_passed"]
+        for file in (path, resource, staged / "SKILL.md", staged / "scripts/run.py", staged / "smoke.json"):
+            saved = file.read_bytes()
+            file.write_bytes(saved + b"\n")
+            assert not skills.show_staged_skill(cfg, "proj/status")["smoke_passed"]
+            with pytest.raises(ValueError, match="skill test"):
+                skills.approve_staged_skill(cfg, "proj/status")
+            file.write_bytes(saved)
+        path.write_text(json.dumps([dict(prior, name="revised")]))
+        with pytest.raises(ValueError, match="changed"):
+            skills.test_staged_skill(cfg, "proj/status")
+        path.write_text(json.dumps([prior]))
+        assert not skills.list_staged_skills(cfg)[0]["smoke_passed"]
+        assert skills.test_staged_skill(cfg, "proj/status")["passed"]
+        assert skills.approve_staged_skill(cfg, "proj/status")["approved"]
+        assert [c["expect_output_equals"] for c in json.loads(path.read_text())["cases"]] == ["UP", "DOWN"]
+
+
+def test_staged_smoke_enforces_sdk_inbox_and_outbox_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: None,
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    installed = _install_skill(wb, "status", desc="Status.", code="print('UP')\n")
+    prior = {"inbox_files": {"x.txt": "UP"}, "expect_output_equals": "UP", "expect_outbox_files": ["y.txt"]}
+    (installed / "smoke.json").write_text(json.dumps({"cases": [prior]}))
+    code = "import sys\nfrom pathlib import Path\nprint('ok' if sys.argv[1:] else Path('/inbox/x.txt').read_text())"
+    llm = _repair_model(code, {"args": ["other"], "expect_output_equals": "ok"})
+    with KernelRuntime.open(home, llm=llm) as rt:
+        report = skills.patch_skill(rt.config, workbench="proj", name="status", symptom="Wrong status", llm=llm)
+        first, second = report["smoke_test"]["cases"]
+        assert first["output"] == "UP" and second["passed"]
+        assert first["failures"] == ["missing expected outbox file 'y.txt'"]
+        with pytest.raises(ValueError, match="skill test"):
+            skills.approve_staged_skill(rt.config, "proj/status")
+
+
+def test_smoke_rejects_overflow_and_unknown_assertions_before_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    installed = _install_skill(wb, "status", desc="Status.", code="print('UP')\n")
+    prior = [{"args": [str(i)]} for i in range(16)]
+    (installed / "smoke.json").write_text(json.dumps({"cases": prior}))
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+        with pytest.raises(ValueError, match="slots are occupied"):
+            skills.patch_skill(rt.config, workbench="proj", name="status", symptom="Wrong status", llm=_ScriptedLLM([]))
+        (installed / "smoke.json").write_text(json.dumps({"cases": prior[:-1]}))
+        llm = _repair_model("print('UP')", {"args": ["new"]}, {"args": ["another"]})
+        with pytest.raises(ValueError, match="exceed 16"):
+            skills.patch_skill(rt.config, workbench="proj", name="status", symptom="Wrong status", llm=llm)
+        for case, message in (
+            ({"expect_output_equal": "UP"}, "supported fields"),
+            ({"args": ["x"] * 65}, "at most 64"),
+            ({"expect_stdout_contains": ["x"] * 17}, "at most 16"),
+            ({"inbox_files": {"../x": "UP"}}, "filename"),
+        ):
+            llm = _repair_model("print('UP')", case)
+            with pytest.raises(ValueError, match=message):
+                skills.patch_skill(rt.config, workbench="proj", name="status", symptom="Wrong status", llm=llm)
+        assert not skills.list_staged_skills(rt.config)
