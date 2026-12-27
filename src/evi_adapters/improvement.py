@@ -242,7 +242,14 @@ def _evaluate(cfg: KernelConfig, path: Path, s: State, *, manual_restore: bool =
     risks = [sorted(set(before) - set(now) - set(base))
              for now, before, base in zip(current, old, baseline, strict=True)]
     s["rollback_breaks"], s["rollback_breaks_suite"] = risks
-    worse = sum(map(len, old)) > sum(map(len, current))
+    # All checks still run. Count identical contracts only once across the two suites.
+    def distinct_failed(scores: tuple[list[int], list[int]]) -> int:
+        return len({
+            json.dumps({k: v for k, v in cases[i].items() if k != "name"}, sort_keys=True)
+            for cases, failed in zip((s["checks"], s["suite"]), scores, strict=True) for i in failed
+        })
+
+    worse = distinct_failed(old) > distinct_failed(current)
     if not manual_restore and (not s["auto_rollback"] or any(risks) or worse):
         _save(path, s, "regression")
         return
@@ -285,7 +292,7 @@ def _step(cfg: KernelConfig, path: Path, s: State, llm: LLMClient | None, rt: Ke
     if "previous" in s and s["phase"] in {"monitoring", "detected", "held", "probation", "inconclusive"}:
         _evaluate(cfg, path, s)
         return
-    if s["phase"] not in {"watching", "detected"}:
+    if s["phase"] not in {"watching", "detected", "inconclusive"}:
         raise ValueError("Review the current loop status before stepping")
     failed = _test(cfg, s, s["checks"])
     s["failed_checks"] = failed
@@ -385,13 +392,14 @@ def command(
                     raise ValueError("Improvement authorization changed")
                 if checks is not None:
                     # Newly supplied counterexamples may extend but never replace the independent suite.
-                    if s["phase"] not in {"monitoring", "watching", "detected"} or not isinstance(checks, list):
+                    if (s["phase"] not in {"monitoring", "watching", "detected", "inconclusive"}
+                            or not isinstance(checks, list)):
                         raise ValueError("Additional checks require an active watch")
                     s["checks"] = _checks([*s["checks"], *checks], node_scrubber(cfg))
                 try:
                     _step(cfg, path, s, llm, rt)
                 except Exception as exc:
-                    if s["phase"] in {"detected", "proposing", "watching", "monitoring"}:
+                    if s["phase"] in {"detected", "proposing", "watching", "monitoring", "inconclusive"}:
                         s["reason"] = type(exc).__name__
                         _save(path, s, "held")
                     raise
@@ -408,7 +416,7 @@ def observe(rt: KernelRuntime, ref: str, args: list[str], rc: int, output: str) 
         return
     with skills.promotion_lock(cfg.home, ref):
         s = _read(path)
-        if s["phase"] not in {"watching", "monitoring", "detected"}:
+        if s["phase"] not in {"watching", "monitoring", "detected", "inconclusive"}:
             return
         root = _bound(cfg, s)
         expected = next((c["expect_output_equals"] for c in s["checks"] if c["args"] == args), None)

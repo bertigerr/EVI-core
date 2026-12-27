@@ -376,3 +376,40 @@ def test_mounted_fixture_is_refused(project: tuple[KernelConfig, Path], capsys: 
     assert cli.main(["skill", "--home", str(cfg.home), "loop", "watch", REF,
                      "--symptom", NOTE, "--checks", str(path)]) == 1
     assert "outside mounted workbenches" in capsys.readouterr().err
+
+
+def test_inconclusive_keeps_observing_and_can_find_a_separate_regression(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    candidate = _propose(cfg, BROKEN)
+    command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+    shared = [{"args": ["shared"], "expect_output_equals": "unmet"}]
+    assert command(cfg, "step", REF, checks=shared)["phase"] == "inconclusive"
+    with open_runtime(cfg.home, llm=_ScriptedLLM([])) as rt:
+        improvement.observe(rt, REF, ["MIX"], 0, "MIX")
+    assert command(cfg, "status", REF)["observed_matches"] == 1
+    result = command(cfg, "step", REF, checks=LATE)
+    assert result["phase"] == "rolled_back" and script.read_text() == BASE
+    assert result["failed_checks"] == [0, 2]
+
+
+def test_inconclusive_before_approval_accepts_a_control(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    script.write_text(BASE.replace("== 'MIX'", "in ('MIX', 'held-out')"))
+    command(cfg, "watch", REF, symptom=NOTE, checks=CASES)
+    assert command(cfg, "step", REF)["phase"] == "inconclusive"
+    model = _repair_model(GOOD, AUTHOR)
+    with open_runtime(cfg.home, llm=model):
+        result = command(cfg, "step", REF, checks=LATE, llm=model)
+    assert result["phase"] == "awaiting_approval" and result["failed_checks"] == [0, 1]
+
+
+def test_duplicate_contract_still_runs_but_does_not_veto_restore(project: tuple[KernelConfig, Path]) -> None:
+    cfg, script = project
+    _enroll(cfg)
+    model = _repair_model(BROKEN, dict(CASES[0], name="author-case"))
+    with open_runtime(cfg.home, llm=model):
+        candidate = command(cfg, "step", REF, llm=model)["candidate"]
+    command(cfg, "approve", REF, candidate=candidate, auto_rollback=True)
+    result = command(cfg, "step", REF, checks=LATE)
+    assert result["phase"] == "rolled_back" and script.read_text() == BASE
+    assert result["failed_checks"] == result["failed_suite"] == [0]

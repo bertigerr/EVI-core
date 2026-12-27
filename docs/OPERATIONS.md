@@ -293,11 +293,14 @@ evi skill loop step demo/upper --checks extra.json
   succeeds can trigger a verified restore if `--auto-rollback` was given at
   approval. Both independent and smoke cases count. If the previous version
   would add failures beyond its known baseline or increase the total number
-  of failures, a manual decision is required. Review `previous_failed`,
+  of distinct failing contracts, a manual decision is required. Review `previous_failed`,
   `previous_failed_suite`, `rollback_breaks` and `rollback_breaks_suite`.
   For manual recovery inspect `regression` and use
   `evi skill loop rollback demo/upper --candidate ID` to authorize that check
-  and restore. A shared failure alone is inconclusive. A rollback can reopen
+  and restore. A shared failure alone is inconclusive; observation continues
+  and **step --checks** can add evidence without dropping earlier cases.
+  Identical checks with different names run separately but count once in
+  the failure total. A rollback can reopen
   the original defect; inspect zero-based `failed_checks` and `failed_suite`.
   A failed or immediately reverted approval returns nonzero. A restore cannot undo data
   writes or external effects. After `rolled_back` or `failed_validation`,
