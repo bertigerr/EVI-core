@@ -330,3 +330,39 @@ def test_idle_rollover_preserves_valid_state_across_two_restarts(tmp_path: Path,
                 assert state == original
     finally:
         db.close()
+
+
+def test_idle_rollover_preserves_compact_previous_digest_at_119_lines(tmp_path: Path) -> None:
+    clock = [1_000_000.0]
+    cfg, db, mmu = _boot_mmu(tmp_path, now=clock)
+    try:
+        facts = "".join(f"- Keep fact {i}\n" for i in range(115))
+        prev_digest = "\n".join([
+            "<!-- idle-rollover-start -->",
+            "## Auto-Captured (Epoch 0 idle rollover — fold into main state on next rotation)",
+            "- [ROOT] Previous highlight",
+            "<!-- idle-rollover-end -->",
+        ]) + "\n"
+        original = facts + prev_digest
+        assert len(original.splitlines()) == 119
+        mmu.rotate_epoch(original)
+        usage = UsageStats.compute(
+            input_tokens=300,
+            cached_tokens=None,
+            output_tokens=50,
+            context_window_tokens=cfg.root.context_window_tokens,
+        )
+        mmu.append_user_turn("Question 0")
+        mmu.append_assistant_turn("New day update", (), usage)
+        clock[0] += 86400
+        mmu = EpochMMU(cfg, db, now_fn=lambda: clock[0])
+        rec = mmu.check_idle_ttl_rollover()
+        assert rec and rec.reason == "idle_day_rollover"
+        state = (cfg.home / "global/state.md").read_text()
+        assert state == original
+        assert len(state.splitlines()) == 119
+        assert "clamped" not in state
+        assert "Previous highlight" in state
+        assert "New day update" not in state
+    finally:
+        db.close()

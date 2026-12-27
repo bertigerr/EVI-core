@@ -209,3 +209,111 @@ def test_recall_uses_journal_day_not_copy_or_edit_time(ready: Path) -> None:
         pilot_log.update_entry(ready, entry.id, body="lilac449 corrected")
         assert "corrected" in memory.search(rt.db, rt.config, args)
         assert memory.search(rt.db, rt.config, {**args, "from": "2024-03-01", "to": "2024-04-01"}) == "[]"
+
+
+def test_pilot_log_refresh_preserves_outer_transaction(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    entry = pilot_log.append_entry(ready, kind="note", title="Tx", body="coral111")
+    with open_runtime(ready, llm=_ScriptedLLM([])) as rt:
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        assert not rt.db.conn.in_transaction
+
+        rt.db.conn.execute("INSERT INTO kernel_meta(key,value) VALUES('outer_pending','1')")
+        assert rt.db.conn.in_transaction
+        pilot_log.update_entry(ready, entry.id, body="cobalt222")
+        out = memory.search(rt.db, rt.config, {"query": "cobalt222"}, scrubber=rt.scrubber, record_exposure=False)
+        assert "cobalt222" in out
+        assert rt.db.conn.in_transaction
+        other = sqlite3.connect(str(ready / "runtime/kernel.sqlite"))
+        try:
+            assert other.execute("SELECT value FROM kernel_meta WHERE key='outer_pending'").fetchone() is None
+        finally:
+            other.close()
+        rt.db.conn.rollback()
+        assert not rt.db.conn.in_transaction
+        assert rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_pending'").fetchone() is None
+        assert "cobalt222" in memory.search(
+            rt.db, rt.config, {"query": "cobalt222"}, scrubber=rt.scrubber, record_exposure=False
+        )
+        assert not rt.db.conn.in_transaction
+
+        rt.db.conn.execute("INSERT INTO kernel_meta(key,value) VALUES('outer_survives','1')")
+        assert rt.db.conn.in_transaction
+        pilot_log.update_entry(ready, entry.id, body="crimson333")
+
+        def fail_insert(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(memory, "_insert_chunks", fail_insert)
+        with pytest.raises(RuntimeError, match="boom"):
+            memory.search(rt.db, rt.config, {"query": "crimson333"}, scrubber=rt.scrubber, record_exposure=False)
+        assert rt.db.conn.in_transaction
+        row = rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_survives'").fetchone()
+        assert row is not None
+        assert row[0] == "1"
+        restored = rt.db.conn.execute(
+            "SELECT content FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md'"
+        ).fetchall()
+        assert any("cobalt222" in str(r[0]) for r in restored)
+        rt.db.conn.rollback()
+        assert not rt.db.conn.in_transaction
+        assert rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_survives'").fetchone() is None
+
+        with pytest.raises(RuntimeError, match="boom"):
+            memory.search(rt.db, rt.config, {"query": "crimson333"}, scrubber=rt.scrubber, record_exposure=False)
+        assert not rt.db.conn.in_transaction
+
+
+def _pilot_ids(rt: KernelRuntime) -> dict[str, int]:
+    rows = rt.db.conn.execute(
+        "SELECT source_path, chunk_id FROM memory_chunks WHERE source_path LIKE 'pilot-log/%'"
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def test_pilot_refresh_only_rewrites_changed_days(ready: Path) -> None:
+    folder = ready / "pilot-log"
+    folder.mkdir(exist_ok=True)
+    (folder / "2020-01-01.md").write_text("alpha orbit note\n")
+    (folder / "2020-01-02.md").write_text("beta comet note\n")
+    with open_runtime(ready) as rt:
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        before = _pilot_ids(rt)
+        assert set(before) == {"pilot-log/2020-01-01.md", "pilot-log/2020-01-02.md"}
+        stored = rt.db.get_meta("memory_pilot_version")
+        assert stored is not None and stored.startswith('{"days"')
+        (folder / "2020-01-02.md").write_text("beta comet note changed longer\n")
+        memory._refresh_pilot_log(rt.db, rt.config, rt.scrubber)
+        after = _pilot_ids(rt)
+        assert after["pilot-log/2020-01-01.md"] == before["pilot-log/2020-01-01.md"]
+        assert after["pilot-log/2020-01-02.md"] != before["pilot-log/2020-01-02.md"]
+        (folder / "2020-01-01.md").unlink()
+        memory._refresh_pilot_log(rt.db, rt.config, rt.scrubber)
+        assert set(_pilot_ids(rt)) == {"pilot-log/2020-01-02.md"}
+        orphans = rt.db.conn.execute(
+            "SELECT COUNT(*) FROM memory_grams WHERE scope='global' "
+            "AND chunk NOT IN (SELECT chunk_id FROM memory_chunks)"
+        ).fetchone()[0]
+        assert orphans == 0
+
+
+def test_pilot_refresh_legacy_signature_refreshes_only_pilot_chunks(ready: Path) -> None:
+    folder = ready / "pilot-log"
+    folder.mkdir(exist_ok=True)
+    (folder / "2020-01-01.md").write_text("alpha orbit note\n")
+    with open_runtime(ready) as rt:
+        memory.reindex(rt.config, rt.db, rt.scrubber)
+        others = rt.db.conn.execute(
+            "SELECT chunk_id FROM memory_chunks WHERE source_path NOT LIKE 'pilot-log/%' ORDER BY chunk_id"
+        ).fetchall()
+        before = _pilot_ids(rt)
+        for legacy in ("0" * 64, "{broken", ""):
+            with rt.db.conn:
+                rt.db.conn.execute("UPDATE kernel_meta SET value=? WHERE key='memory_pilot_version'", (legacy,))
+            memory._refresh_pilot_log(rt.db, rt.config, rt.scrubber)
+            assert _pilot_ids(rt) != before
+            before = _pilot_ids(rt)
+        assert others == rt.db.conn.execute(
+            "SELECT chunk_id FROM memory_chunks WHERE source_path NOT LIKE 'pilot-log/%' ORDER BY chunk_id"
+        ).fetchall()

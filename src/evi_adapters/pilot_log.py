@@ -310,8 +310,9 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
             if not _DAY_RE.match(path.stem) or path.is_symlink():
                 continue
             try:
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                # The read-only index tolerates damaged bytes. Edits still require strict UTF-8.
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
                 complete = False
                 continue
             all_entries.extend(_parse_day_file(path.stem, text))

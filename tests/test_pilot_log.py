@@ -331,10 +331,10 @@ def test_log_retries_unreadable_day_without_rewriting_it(tmp_path: Path, monkeyp
     path = pilot_log.log_dir(tmp_path) / f"{first.day}.md"
     read = Path.read_text
 
-    def intermittent_read(self: Path, encoding: str) -> str:
+    def intermittent_read(self: Path, encoding: str, errors: str = "strict") -> str:
         if self == path:
             raise OSError("Temporary read failure")
-        return read(self, encoding=encoding)
+        return read(self, encoding=encoding, errors=errors)
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", intermittent_read)
@@ -378,3 +378,47 @@ def test_latest_decision_uses_append_order_not_random_id_when_timestamps_tie(tmp
         assert pilot_log.rebuild_index(tmp_path) == 2
         args["offset"] = page["next_offset"]
         assert json.loads(pilot_log.tool_search(tmp_path, args))["pilot_log_entries"][0]["body"] == "80 EUR"
+
+
+def _write_damaged_day(home: Path) -> tuple[pilot_log.PilotLogEntry, Path]:
+    old = pilot_log.PilotLogEntry(
+        id="pl-0000000a", day="2001-01-01", ts="2001-01-01T08:00:00+00:00", kind="note",
+        scope="personal", title="Old", body="Kept", tags=(), by="pilot",
+    )
+    path = pilot_log.log_dir(home) / "2001-01-01.md"
+    path.write_bytes(b"stray \xff\n\n" + pilot_log._render_day_file(old.day, [old]).encode())
+    return old, path
+
+
+def test_invalid_utf8_reads_with_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    when = datetime(2026, 12, 17, tzinfo=UTC)
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A", now=when)
+    old, damaged = _write_damaged_day(tmp_path)
+    snapshot = damaged.read_bytes()
+    parsed: list[str] = []
+    parse = pilot_log._parse_day_file
+
+    def counting(day: str, text: str) -> list[pilot_log.PilotLogEntry]:
+        parsed.append(day)
+        return parse(day, text)
+
+    monkeypatch.setattr(pilot_log, "_parse_day_file", counting)
+    # The valid record inside the damaged file is retained and indexed.
+    assert pilot_log.get_entry(tmp_path, old.id) == old
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    assert damaged.read_bytes() == snapshot
+    assert sorted(parsed) == ["2001-01-01", "2026-12-17"]
+    # The fingerprint is cached: the next reads do not reindex.
+    assert pilot_log.get_entry(tmp_path, old.id) == old
+    assert pilot_log.search_entries(tmp_path, "Kept") == [old]
+    assert len(parsed) == 2
+    assert damaged.read_bytes() == snapshot
+    # Writes stay strict and leave the damaged source untouched.
+    with pytest.raises(UnicodeDecodeError):
+        pilot_log.update_entry(tmp_path, old.id, title="Edited")
+    with pytest.raises(UnicodeDecodeError):
+        pilot_log.append_entry(
+            tmp_path, kind="note", title="New", body="B", now=datetime(2001, 1, 1, tzinfo=UTC)
+        )
+    assert damaged.read_bytes() == snapshot
+    assert pilot_log.get_entry(tmp_path, old.id) == old

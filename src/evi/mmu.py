@@ -299,6 +299,9 @@ class EpochMMU:
         # Idle maintenance must never evict a saved fact or leave an unterminated digest.
         room = MAX_GLOBAL_STATE_LINES - 1 - len(base.splitlines()) - 4
         if room < 1:
+            # A compact previous digest may still fit without the blank separator.
+            if len(current_state.rstrip().splitlines()) < MAX_GLOBAL_STATE_LINES:
+                return current_state
             return base + "\n"
         selected = bullets[-min(room, 6):]
         digest_block = "\n".join([

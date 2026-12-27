@@ -236,16 +236,46 @@ def _pilot_files(home: Path) -> Iterable[Path]:
                 yield path
 
 
-def _pilot_version(home: Path) -> str:
-    signature = hashlib.sha256()
+def _pilot_signatures(home: Path) -> dict[str, list[int]]:
+    result: dict[str, list[int]] = {}
     for path in _pilot_files(home):
         st = path.stat()
-        signature.update(f"{path.name}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns};".encode())
-    return signature.hexdigest()
+        result[path.name] = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    return result
 
 
-def _pilot_documents(home: Path, scrubber: SecretScrubber) -> Iterable[Chunk]:
+def _encode_signatures(days: dict[str, list[int]]) -> str:
+    return json.dumps({"days": days, "v": 2}, sort_keys=True, separators=(",", ":"))
+
+
+def _decode_signatures(value: str | None) -> dict[str, list[int]] | None:
+    """Per-day signatures, or None for an empty, malformed or legacy (sha) value."""
+    if not value:
+        return None
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 2 or not isinstance(data.get("days"), dict):
+        return None
+    days: dict[str, list[int]] = {}
+    for name, sig in data["days"].items():
+        if not _DAY_FILE_RE.fullmatch(name) or not isinstance(sig, list) or len(sig) != 4:
+            return None
+        if not all(type(n) is int for n in sig):
+            return None
+        days[name] = list(sig)
+    return days
+
+
+def _pilot_version(home: Path) -> str:
+    return _encode_signatures(_pilot_signatures(home))
+
+
+def _pilot_documents(home: Path, scrubber: SecretScrubber, only: set[str] | None = None) -> Iterable[Chunk]:
     for path in _pilot_files(home):
+        if only is not None and path.name not in only:
+            continue
         raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
         clean = scrubber.scrub(visible)
@@ -320,7 +350,7 @@ def rare(db: KernelDB, binding: str, query: str, private: bool) -> set[int]:
     return {uid for group in sorted(lists, key=len)[:4] for uid in group}
 
 
-def _insert_chunks(db: KernelDB, data: list[Chunk], pilot_version: str) -> None:
+def _insert_chunks(db: KernelDB, data: list[Chunk]) -> None:
     for item in data:
         binding, path, _, _, text, _, _ = item
         uid = db.conn.execute(
@@ -330,7 +360,6 @@ def _insert_chunks(db: KernelDB, data: list[Chunk], pilot_version: str) -> None:
         private = int(not is_public_or_auto(path))
         db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)",
                             ((binding, gram, private, uid) for gram in grams(text)))
-    db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_pilot_version',?)", (pilot_version,))
 
 
 def rebuild(db: KernelDB, items: Iterable[Chunk], version: str, *, pilot_version: str = "") -> None:
@@ -338,24 +367,57 @@ def rebuild(db: KernelDB, items: Iterable[Chunk], version: str, *, pilot_version
     with db.conn:
         db.conn.execute("DELETE FROM memory_chunks")
         db.conn.execute("DELETE FROM memory_grams")
-        _insert_chunks(db, data, pilot_version)
+        _insert_chunks(db, data)
+        db.conn.execute(
+            "INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_pilot_version',?)", (pilot_version,),
+        )
+
         db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_build',?)", (version,))
 
 
 def _refresh_pilot_log(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber | None) -> None:
     # CLI edits and manual Markdown changes bypass the running node. Refresh only
     # the log, never the private ledger's recipient/version or the frozen prefix.
-    version = _pilot_version(cfg.home)
-    if db.get_meta("memory_pilot_version") == version:
+    # Stat signatures are taken before reading, so a concurrent edit only causes a later re-read.
+    old = db.get_meta("memory_pilot_version")
+    signatures = _pilot_signatures(cfg.home)
+    version = _encode_signatures(signatures)
+    if old == version:
         return
-    data = list(_pilot_documents(cfg.home, scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)))
-    with db.conn:
-        db.conn.execute(
-            "DELETE FROM memory_grams WHERE scope='global' AND chunk IN "
-            "(SELECT chunk_id FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md')"
-        )
-        db.conn.execute("DELETE FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md'")
-        _insert_chunks(db, data, version)
+    previous = _decode_signatures(old)
+    changed: set[str] | None = None
+    if previous is not None:
+        changed = {n for n in signatures.keys() | previous.keys() if signatures.get(n) != previous.get(n)}
+    active = scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)
+    data = list(_pilot_documents(cfg.home, active, changed))
+    paths = None if changed is None else json.dumps([f"pilot-log/{name}" for name in sorted(changed)])
+    # Keep a caller's pending writes independent of this refresh. Claim the old
+    # version atomically so concurrent readers cannot overwrite a newer delta.
+    db.conn.execute("SAVEPOINT refresh_pilot_log")
+    try:
+        claimed = db.conn.execute(
+            "INSERT INTO kernel_meta(key,value) VALUES('memory_pilot_version',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE kernel_meta.value IS ?", (version, old),
+        ).rowcount
+        if claimed:
+            db.conn.execute(
+                "DELETE FROM memory_grams WHERE scope='global' AND chunk IN "
+                "(SELECT chunk_id FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md' "
+                "AND (? IS NULL OR source_path IN (SELECT value FROM json_each(?))))", (paths, paths),
+            )
+            db.conn.execute(
+                "DELETE FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md' "
+                "AND (? IS NULL OR source_path IN (SELECT value FROM json_each(?)))", (paths, paths),
+            )
+            _insert_chunks(db, data)
+        elif db.get_meta("memory_pilot_version") != version:
+            raise ValueError("Journal changed during memory refresh; retry search")
+        db.conn.execute("RELEASE SAVEPOINT refresh_pilot_log")
+    except BaseException:
+        if db.conn.in_transaction:
+            db.conn.execute("ROLLBACK TO SAVEPOINT refresh_pilot_log")
+            db.conn.execute("RELEASE SAVEPOINT refresh_pilot_log")
+        raise
 
 
 def boundary(value: object, upper: bool) -> str:
