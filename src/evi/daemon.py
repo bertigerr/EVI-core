@@ -240,6 +240,7 @@ class KernelExtensions:
     ) = None
     security_inspect: Callable[[KernelConfig], dict[str, Any]] | None = None
     security_update: Callable[[KernelConfig, Mapping[str, Any]], dict[str, Any]] | None = None
+    on_offline_result: Callable[[KernelRuntime, str, list[str], int, str], None] | None = None
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive EVI_HOME lock."""
@@ -2109,6 +2110,13 @@ class KernelRuntime:
                     scrubber=self.scrubber,
                     max_files=skill_mf.io.max_output_files,
                 )
+        hook = self.extensions.on_offline_result
+        if (hook and not is_brokered and is_wb_local and not att_ids and target_manifest is None
+                and rc not in signal_codes):
+            try:
+                hook(self, skill_ref, skill_args, rc, output)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Offline observer failed: %s", type(exc).__name__)
         artifact_line = (
             "[artifacts: " + json.dumps([a.to_dict() for a in saved_artifacts], ensure_ascii=False) + "]"
             if saved_artifacts

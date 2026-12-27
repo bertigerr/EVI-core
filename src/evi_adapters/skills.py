@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import fcntl
 import hashlib
 import json
 import os
@@ -10,7 +11,8 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -423,7 +425,7 @@ def distill_skill(
     }
 
 
-def patch_skill(
+def compile_repair(
     cfg: KernelConfig,
     *,
     workbench: str,
@@ -431,12 +433,11 @@ def patch_skill(
     symptom: str,
     failure_output: str = "",
     fix_goal: str = "",
-    run_tests: bool = True,
     llm: LLMClient | None = None,
     scrubber: SecretScrubber | None = None,
     decision_backend: Any | None = None,
     decision_enabled: bool | None = None,
-) -> dict[str, Any]:
+) -> tuple[str, str, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
     """Compile a quarantined bug-fix patch + regression smoke test for an existing installed skill."""
     wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
     if wb_id not in cfg.mounts:
@@ -500,6 +501,32 @@ def patch_skill(
     script_py = _validate_script_py(str(parsed.get("script_py") or ""), active_scrubber)
     smoke_cases = _merge_smoke(prior, parsed.get("smoke_cases"), active_scrubber)
 
+    return skill_md, script_py, base_sha, prior, smoke_cases
+
+
+def patch_skill(
+    cfg: KernelConfig,
+    *,
+    workbench: str,
+    name: str,
+    symptom: str,
+    failure_output: str = "",
+    fix_goal: str = "",
+    run_tests: bool = True,
+    llm: LLMClient | None = None,
+    scrubber: SecretScrubber | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Stage a compiled repair for manual review and optional offline smoke testing."""
+    wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
+    active_scrubber = scrubber or node_scrubber(cfg)
+    clean_symptom = active_scrubber.scrub(symptom.strip())[:4000]
+    skill_md, script_py, base_sha, prior, smoke_cases = compile_repair(
+        cfg, workbench=wb_id, name=slug, symptom=clean_symptom, failure_output=failure_output,
+        fix_goal=fix_goal, llm=llm, scrubber=active_scrubber,
+        decision_backend=decision_backend, decision_enabled=decision_enabled,
+    )
     staged_dir = _staged_skill_dir(cfg, wb_id, slug)
     _check_no_symlinks_tree(staged_dir)
     (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
@@ -766,7 +793,28 @@ def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
     return {"ref": f"{wb_id}/{slug}", "passed": all_passed, "cases": results}
 
 
+@contextmanager
+def promotion_lock(home: Path) -> Iterator[None]:
+    """Never race a loop or block the runtime behind an operator's test run."""
+    with (home / "runtime/skill-promotion.lock").open("a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Skill review in progress; try again once it completes") from None
+        yield
+
+
 def approve_staged_skill(
+    cfg: KernelConfig, ref: str, *, broker: bool = False, scrubber: SecretScrubber | None = None,
+) -> dict[str, Any]:
+    with promotion_lock(cfg.home):
+        wb, slug = parse_skill_ref(ref)
+        if (cfg.home / "runtime/improvement" / wb / f"{slug}.json").exists():
+            raise ValueError("Enrolled in skill loop; review and stop that loop before ordinary promotion")
+        return _promote(cfg, ref, broker=broker, scrubber=scrubber)
+
+
+def _promote(
     cfg: KernelConfig,
     ref: str,
     *,

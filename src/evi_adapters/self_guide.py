@@ -930,7 +930,7 @@ def _filter_ui_errors(lines: list[str]) -> list[str]:
 
 
 def _collect_diagnostics(rt: KernelRuntime, skill_executors: Mapping[str, str]) -> dict[str, Any]:
-    from evi_adapters import bug_report, operator
+    from evi_adapters import bug_report, improvement, operator
 
     cfg = rt.config
     home_str = str(cfg.home)
@@ -982,6 +982,7 @@ def _collect_diagnostics(rt: KernelRuntime, skill_executors: Mapping[str, str]) 
             "high": list(sec.get("high") or []),
             "warnings": list(sec.get("warnings") or []),
         },
+        "skill_loops": improvement.diagnostics(cfg),
         "recent_runs": recent_runs,
         "recent_failed_operations": recent_failed_ops,
         "logs_24h": {
@@ -1033,7 +1034,8 @@ def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
                 "level_2_skills": (
                     "Repair broken Python workbench skills via `skill_patch(workbench, name, symptom, "
                     "failure_output?)`, which stages a quarantine diff + regression smoke test for Pilot "
-                    "approval in Artefacts."
+                    "approval in Artefacts. For an enrolled skill, check skill_loops first. Never bypass "
+                    "independent checks or approve a loop candidate; refer the Pilot to evi skill loop status."
                 ),
                 "level_3_source_code": {
                     "mounted_project_workbenches": project_wbs,

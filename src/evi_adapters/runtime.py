@@ -9,6 +9,7 @@ from typing import Any
 from evi.config import WorkbenchManifest
 from evi.daemon import KernelExtensions, KernelRuntime, ToolExtension, _spec
 from evi.db import KernelDB
+from evi.mmu import RotationRecord
 from evi.model import LLMClient, ToolSpec
 from evi.sandbox import REDACTED
 from evi_adapters import decision_module, pilot_log, reflect, self_guide, telegram, web_search
@@ -53,7 +54,7 @@ REFLECT_RUN_TOOL = _spec(
 SELF_INSPECT_TOOL = _spec(
     "self_inspect",
     "Read-only self-check of this EVI node's live capabilities, runtime status, active interface controls, "
-    "diagnostics (blockers, security audit, recent failed runs/operations, sanitized 24h core/UI error logs), "
+    "diagnostics (skill loops, blockers, security audit, recent failures, sanitized 24h core/UI error logs), "
     "and verified operational guides. Call whenever the Pilot asks what you can do, how to use/configure EVI, "
     "why something failed or is unavailable, or to diagnose a node/UI/connector problem. "
     "Topics: overview (default), interface, memory, skills, workers, privacy, setup, diagnostics.",
@@ -237,12 +238,23 @@ def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     return f"Telegram delivery {payload['event']}: {payload['decision']}"
 
 
+def _on_rotation(rt: KernelRuntime, rec: RotationRecord) -> None:
+    from evi_adapters import improvement
+
+    try:
+        reflect.maybe_auto_reflect(rt, rec)
+    finally:
+        improvement.on_rotation(rt, rec)
+
+
 def default_extensions(
     *,
     decision_backend: Any | None = None,
     decision_module_enabled: bool | None = None,
 ) -> KernelExtensions:
     """Standard userland extensions wired into KernelRuntime by CLI, UI API, and service operators."""
+    from evi_adapters import improvement
+
     dec_backend, dec_backend_factory, gate_factory = decision_module.extension_hooks(
         enabled=decision_module_enabled,
         decision_backend=decision_backend,
@@ -300,7 +312,8 @@ def default_extensions(
         ),
         reconcile=_telegram_reconcile,
         llm_factory=HttpLLMClient,
-        on_epoch_rotated=reflect.maybe_auto_reflect,
+        on_epoch_rotated=_on_rotation,
+        on_offline_result=improvement.observe,
         footer_fields=reflect.pending_diffs_footer,
         decision_backend=dec_backend,
         decision_backend_factory=dec_backend_factory,
