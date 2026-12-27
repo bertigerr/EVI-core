@@ -211,6 +211,10 @@ def _skill_patch_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
         decision_backend=rt.decision_backend,
         decision_enabled=rt.decision_module_attached,
     )
+    # Prior fixtures are local checks, not additional model context.
+    rows = report["smoke_test"].get("cases", [])
+    for idx, row in enumerate(rows[:report["retained_cases"]]):
+        rows[idx] = {"name": f"retained-{idx + 1}", "passed": row["passed"]}
     report["ok"] = True
     report["next_step"] = (
         "Patch staged in quarantine only (installed skill unchanged). Open Artefacts in EVI-ui "
