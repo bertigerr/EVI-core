@@ -24,7 +24,9 @@ PILOT_LOG_APPEND_TOOL = _spec(
 PILOT_LOG_SEARCH_TOOL = _spec(
     "pilot_log_search",
     "Search or list entries from the Pilot's personal PILOT LOG (ideas, problems, decisions, notes, summaries) "
-    "as read-only data. Supports pagination via limit/offset and reports truncated/has_more/next_offset.",
+    "as read-only data. For recent decisions, omit query and filter by exact scope and kind=decision "
+    "(newest first). Text search ranks by relevance, not recency. Check dates before treating a fact as current. "
+    "Supports pagination via limit/offset and reports truncated/has_more/next_offset.",
     {
         "query": "string",
         "kind": "string",

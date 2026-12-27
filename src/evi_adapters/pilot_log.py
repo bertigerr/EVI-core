@@ -210,9 +210,6 @@ def _parse_day_file(day: str, text: str) -> list[PilotLogEntry]:
     for footer in _META_LINE.finditer(text):
         block = text[start:footer.start()]
         start = footer.end()
-        header = re.search(r"^## .*\n", block, re.MULTILINE)
-        if header is None:
-            continue
         try:
             meta = json.loads(footer[1])
         except ValueError:
@@ -221,6 +218,13 @@ def _parse_day_file(day: str, text: str) -> list[PilotLogEntry]:
             continue
         entry_id = str(meta.get("id") or "")
         if not _ID_RE.fullmatch(entry_id):
+            continue
+        # Free-form notes can precede a record; match its own ID before falling
+        # back to the legacy reader for manually renamed headings.
+        header = re.search(rf"^## .* · #{re.escape(entry_id)}\n", block, re.MULTILINE)
+        if header is None:
+            header = re.search(r"^## .*\n", block, re.MULTILINE)
+        if header is None:
             continue
         title, _, body = block[header.end():].lstrip().partition("\n")
         title = title.strip()
@@ -274,8 +278,8 @@ def _files_fingerprint(home: Path) -> str:
             continue
         st = path.stat()
         parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
-    # Invalidate cached rows parsed by the old heading-based reader.
-    return "footer-v2|" + "|".join(parts)
+    # Invalidate rows parsed before record headers were matched by ID.
+    return "footer-v3|" + "|".join(parts)
 
 
 @contextmanager
@@ -299,18 +303,23 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
     if row is not None and str(row["value"]) == fp:
         return
     base = log_dir(home)
+    complete = True
     all_entries: list[PilotLogEntry] = []
     if base.is_dir():
         for path in sorted(base.glob("*.md")):
             if not _DAY_RE.match(path.stem) or path.is_symlink():
                 continue
             try:
-                text = path.read_text(encoding="utf-8")
+                # The read-only index tolerates damaged bytes. Edits still require strict UTF-8.
+                text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                complete = False
                 continue
             all_entries.extend(_parse_day_file(path.stem, text))
     with conn:
         conn.execute("DELETE FROM entries")
+        # Rebuild in file order: rowid breaks same-second ties in journal
+        # order, whereas the public entry IDs are deliberately random.
         for e in all_entries:
             conn.execute(
                 "INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -328,7 +337,11 @@ def _ensure_index_fresh(home: Path, conn: sqlite3.Connection) -> None:
                     e.task_id,
                 ),
             )
-        conn.execute("INSERT OR REPLACE INTO index_meta VALUES ('fingerprint', ?)", (fp,))
+        if complete:
+            conn.execute("INSERT OR REPLACE INTO index_meta VALUES ('fingerprint', ?)", (fp,))
+        else:
+            # Retry a partial scan on the next access even if the file metadata did not change.
+            conn.execute("DELETE FROM index_meta WHERE key='fingerprint'")
 
 
 def _row_to_entry(row: sqlite3.Row) -> PilotLogEntry:
@@ -381,14 +394,14 @@ def append_entry(
     clean_title = _check_scrubbed(_normalize_text(title, field="title", max_len=160, single_line=True), scrubber)
     clean_body = _check_scrubbed(_normalize_text(body, field="body", max_len=4000), scrubber)
     clean_tags = tuple(_check_scrubbed(t, scrubber) for t in _normalize_tags(tags))
-    clean_task_id = task_id.strip()[:64]
+    clean_task_id = _check_scrubbed(task_id.strip(), scrubber)[:64]
     clean_by = "entity" if by == "entity" else "pilot"
 
     stamp = (now or datetime.now(UTC)).astimezone(UTC)
     day = stamp.date().isoformat()
     ts = stamp.isoformat(timespec="seconds")
     entry = PilotLogEntry(
-        id=f"pl-{secrets.token_hex(4)}",
+        id=f"pl-{secrets.token_hex(8)}",
         day=day,
         ts=ts,
         kind=clean_kind,
@@ -446,7 +459,7 @@ def list_entries(
             "SELECT * FROM entries "
             "WHERE (? = '' OR kind = ?) AND (? = '' OR scope = ?) "
             "AND (? = '' OR day = ?) AND (? = '' OR day >= ?) AND (? = '' OR day <= ?) "
-            "ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            "ORDER BY ts DESC, rowid DESC LIMIT ? OFFSET ?",
             (
                 clean_kind, clean_kind,
                 clean_scope, clean_scope,
@@ -514,7 +527,7 @@ def search_entries(
                 "WHERE entries_fts MATCH ? "
                 "AND (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
                 "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
-                "ORDER BY bm25(entries_fts), e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
+                "ORDER BY bm25(entries_fts), e.ts DESC, e.rowid DESC LIMIT ? OFFSET ?",
                 (fts_expr, *filter_params, bounded_limit, bounded_offset),
             )
             found = [_row_to_entry(row) for row in rows]
@@ -540,7 +553,7 @@ def search_entries(
             "WHERE (? = '' OR e.kind = ?) AND (? = '' OR e.scope = ?) "
             "AND (? = '' OR e.day >= ?) AND (? = '' OR e.day <= ?) "
             "AND (? = '' OR e.rowid NOT IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?)) "
-            "ORDER BY e.ts DESC, e.id DESC",
+            "ORDER BY e.ts DESC, e.rowid DESC",
             (*filter_params, fts_expr, fts_expr),
         )
         for row in rows:
@@ -608,7 +621,7 @@ def update_entry(
                 if tags is not None
                 else current.tags
             ),
-            task_id=task_id.strip()[:64] if task_id is not None else current.task_id,
+            task_id=_check_scrubbed(task_id.strip(), scrubber)[:64] if task_id is not None else current.task_id,
         )
         _replace_entry(_day_file(home, current.day), current, updated)
         _ensure_index_fresh(home, conn)
