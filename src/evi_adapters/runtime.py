@@ -51,9 +51,10 @@ REFLECT_RUN_TOOL = _spec(
 SELF_INSPECT_TOOL = _spec(
     "self_inspect",
     "Read-only self-check of this EVI node's live capabilities, runtime status, active interface controls, "
-    "and verified operational guides. Call whenever the Pilot asks what you can do, how to use the UI/CLI, "
-    "how to configure a feature, or before explaining why a tool, skill, worker, or search is unavailable. "
-    "Topics: overview (default), interface, memory, skills, workers, privacy, setup.",
+    "diagnostics (blockers, security audit, recent failed runs/operations, sanitized 24h core/UI error logs), "
+    "and verified operational guides. Call whenever the Pilot asks what you can do, how to use/configure EVI, "
+    "why something failed or is unavailable, or to diagnose a node/UI/connector problem. "
+    "Topics: overview (default), interface, memory, skills, workers, privacy, setup, diagnostics.",
     {"topic": "string"},
 )
 SKILL_DISTILL_TOOL = _spec(
@@ -63,6 +64,22 @@ SKILL_DISTILL_TOOL = _spec(
     "After staging, ask the Pilot to review code, run offline smoke tests, and approve in Artefacts.",
     {"workbench": "string", "name": "string", "goal": "string"},
     ("workbench", "name", "goal"),
+)
+SKILL_PATCH_TOOL = _spec(
+    "skill_patch",
+    "Stage a quarantined bug-fix patch + regression smoke test for an EXISTING installed Python workbench skill "
+    "(runtime/staging/skills/). Automatically runs offline bwrap smoke tests when available and returns unified "
+    "diffs and AST audit. Staging-only: NEVER overwrites installed skills directly or grants broker access; "
+    "Pilot must review and approve in Artefacts (or `evi skill show/test/approve`).",
+    {
+        "workbench": "string",
+        "name": "string",
+        "symptom": "string",
+        "failure_output": "string",
+        "fix_goal": "string",
+        "run_tests": "boolean",
+    },
+    ("workbench", "name", "symptom"),
 )
 
 
@@ -161,6 +178,47 @@ def _skill_distill_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
     return json.dumps(report, ensure_ascii=False)
 
 
+def _skill_patch_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
+    wb_id = str(args.get("workbench", "")).strip()
+    slug = str(args.get("name", "")).strip()
+    symptom = str(args.get("symptom", "")).strip()
+    failure_output = str(args.get("failure_output", "")).strip()
+    fix_goal = str(args.get("fix_goal", "")).strip()
+    raw_run_tests = args.get("run_tests", True)
+    run_tests = raw_run_tests if isinstance(raw_run_tests, bool) else True
+    if not wb_id or not slug or not symptom:
+        raise ValueError("skill_patch requires 'workbench', 'name', and 'symptom'")
+    if wb_id not in rt.config.mounts:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"Unknown workbench '{wb_id}'. Mounted workbenches: {sorted(rt.config.mounts)}",
+            },
+            ensure_ascii=False,
+        )
+    from evi_adapters import skills
+
+    report = skills.patch_skill(
+        rt.config,
+        workbench=wb_id,
+        name=slug,
+        symptom=symptom,
+        failure_output=failure_output,
+        fix_goal=fix_goal,
+        run_tests=run_tests,
+        llm=rt.llm,
+        scrubber=rt.scrubber,
+        decision_backend=rt.decision_backend,
+        decision_enabled=rt.decision_module_attached,
+    )
+    report["ok"] = True
+    report["next_step"] = (
+        "Patch staged in quarantine only (installed skill unchanged). Open Artefacts in EVI-ui "
+        "(or run `evi skill show / test / approve`) to inspect the diff, verify smoke tests, and approve."
+    )
+    return json.dumps(report, ensure_ascii=False)
+
+
 def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     telegram.decide(
         db,
@@ -226,6 +284,12 @@ def default_extensions(
                 spec_fn=lambda _rt: SKILL_DISTILL_TOOL,
                 handler=_skill_distill_handler,
                 max_output_chars=12000,
+            ),
+            ToolExtension(
+                name="skill_patch",
+                spec_fn=lambda _rt: SKILL_PATCH_TOOL,
+                handler=_skill_patch_handler,
+                max_output_chars=14000,
             ),
         ),
         reconcile=_telegram_reconcile,

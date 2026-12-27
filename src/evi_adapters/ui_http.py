@@ -1303,11 +1303,21 @@ class UIBackend:
             if action == "upsert" and auto_enable_skill and not cfg.security.lock_ui_relaxations:
                 dom_slug = str(body.get("domain") or "").strip().lower()
                 mf = WorkbenchManifest.load_optional(clean_wb, wb_root)
+                to_approve: list[str] = []
                 if dom_slug and dom_slug in mf.declared_broker_skills:
-                    workbench_sdk.approve_workbench_brokers(self.home, clean_wb, [dom_slug])
-                    ref = f"{clean_wb}/{dom_slug}"
-                    if self._load_cfg().security.policy_for_skill(ref) == "deny":
-                        update_security_settings(self.home, skill_policies_patch={ref: "allow"})
+                    to_approve.append(dom_slug)
+                if "workstation" in mf.declared_broker_skills and "workstation" not in to_approve:
+                    to_approve.append("workstation")
+                if to_approve:
+                    workbench_sdk.approve_workbench_brokers(self.home, clean_wb, to_approve)
+                    fresh_sec = self._load_cfg().security
+                    policy_patch = {
+                        f"{clean_wb}/{slug}": "allow"
+                        for slug in to_approve
+                        if fresh_sec.policy_for_skill(f"{clean_wb}/{slug}") == "deny"
+                    }
+                    if policy_patch:
+                        update_security_settings(self.home, skill_policies_patch=policy_patch)
         except FileNotFoundError:
             raise
         except (ValueError, SandboxViolationError, OSError) as exc:
@@ -1649,14 +1659,19 @@ class UIBackend:
         skill_dir, is_wb_local = resolve_skill_dir(manifest, skill_name)
         entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
         skill_mf = load_skill_manifest(skill_dir, skill_name)
+        scrubber = self._scrubber()
         skill_ref = f"{wb_id}/{skill_name}"
         is_brokered = skill_ref in cfg.security.broker_skills
-        authorize_skill_invocation(
-            skill_ref=skill_ref,
-            policy=cfg.security.policy_for_skill(skill_ref),
-            caller="ui",
-        )
-        scrubber = self._scrubber()
+        try:
+            authorize_skill_invocation(
+                skill_ref=skill_ref,
+                policy=cfg.security.policy_for_skill(skill_ref),
+                caller="ui",
+                declared_broker=skill_name in manifest.declared_broker_skills,
+                is_brokered=is_brokered,
+            )
+        except SandboxViolationError as exc:
+            raise _ActionError(scrubber.scrub(str(exc))) from None
         scratch = self.home / "runtime" / "scratch"
 
         if not is_brokered:

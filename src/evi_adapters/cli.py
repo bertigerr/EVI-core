@@ -393,6 +393,17 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Task PIDs from runtime/tasks/ (repeatable)")
     sk_distill.add_argument("--goal", default="", help="Explicit goal description for the compiled skill")
     sk_distill.add_argument("--home", default=argparse.SUPPRESS)
+    sk_patch = sk_sub.add_parser(
+        "patch",
+        help="Stage a quarantined bug-fix patch + regression smoke test for an existing installed skill",
+    )
+    sk_patch.add_argument("--workbench", required=True, help="Target mounted workbench ID")
+    sk_patch.add_argument("--name", required=True, help="Existing skill slug")
+    sk_patch.add_argument("--symptom", required=True, help="Observed bug or failure symptom to repair")
+    sk_patch.add_argument("--failure-output", default="", help="Optional stderr/stdout failure snippet")
+    sk_patch.add_argument("--goal", default="", help="Optional repair constraint or expected behavior")
+    sk_patch.add_argument("--no-test", action="store_true", help="Skip automatic offline bwrap smoke test")
+    sk_patch.add_argument("--home", default=argparse.SUPPRESS)
     sk_ls = sk_sub.add_parser("list", help="List quarantined skills in runtime/staging/skills")
     sk_ls.add_argument("--home", default=argparse.SUPPRESS)
     sk_sh = sk_sub.add_parser("show", help="Show quarantined skill files and diff against installed skill")
@@ -2004,6 +2015,21 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
             goal=args.goal,
         )
         stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    if action == "patch":
+        report = skills.patch_skill(
+            cfg,
+            workbench=args.workbench,
+            name=args.name,
+            symptom=args.symptom,
+            failure_output=args.failure_output,
+            fix_goal=args.goal,
+            run_tests=not args.no_test,
+        )
+        stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        smoke = report.get("smoke_test")
+        if isinstance(smoke, dict) and smoke.get("passed") is False:
+            return 1
         return 0
     if action == "list":
         stdout.write(json.dumps({"skills": skills.list_staged_skills(cfg)}, ensure_ascii=False, indent=2) + "\n")

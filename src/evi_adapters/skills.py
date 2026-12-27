@@ -30,6 +30,7 @@ from evi.sandbox import (
     SandboxViolationError,
     SecretScrubber,
     ensure_within_directory,
+    probe_bwrap_namespaces,
     resolve_workbench_secrets_dir,
 )
 from evi_adapters import reflect
@@ -73,6 +74,35 @@ Hard rules:
 5. smoke_cases MUST contain at least one real functional offline test case (for example default invocation over
    `/work` or representative non-help arguments). A smoke suite with only `--help`/`-h` is rejected.
 6. Keep script_py concise and focused so the JSON output stays compact and valid.
+"""
+
+_PATCH_SYSTEM_PROMPT = """You are the deterministic skill repair compiler for EVI.
+Diagnose and fix a concrete bug in an EXISTING deterministic Python 3.12 standard-library skill
+using the provided existing source files, reported symptom, failure output, and optional fix goal.
+
+Return STRICT JSON only (no prose outside the JSON object) with this exact schema:
+{
+  "skill_md": "---\\nname: <slug>\\ndescription: <one-line description>\\n---\\n...",
+  "script_py": "from __future__ import annotations\\n...",
+  "smoke_cases": [
+    {
+      "name": "regression-<short-slug>",
+      "args": ["..."],
+      "expected_exit_code": 0,
+      "expect_stdout_contains": ["expected substring"],
+      "expect_stdout_not_contains": []
+    }
+  ]
+}
+
+Hard rules:
+1. Keep the patch minimal and focused on the reported symptom; preserve existing CLI flags and output contract
+   from existing SKILL.md and skill.toml unless the fix explicitly requires correcting them.
+2. script_py MUST use Python 3.12 standard library ONLY (plus optional `import evi_tool` Micro-SDK helpers;
+   zero third-party imports). NEVER use shell=True, os.system, os.popen, eval, or exec.
+3. Preserve existing valid offline smoke_cases when present AND include at least one concrete non-help
+   regression smoke test case verifying the fix.
+4. Keep output deterministic and secret-free. Exit 0 on success and non-zero with clear stderr on error.
 """
 
 
@@ -367,6 +397,129 @@ def distill_skill(
         "ref": ref,
         "staging_dir": str(staged_dir),
         "smoke_cases": len(smoke_cases),
+        "next_steps": [
+            f"evi skill show {ref}",
+            f"evi skill test {ref}",
+            f"evi skill approve {ref}",
+        ],
+    }
+
+
+def patch_skill(
+    cfg: KernelConfig,
+    *,
+    workbench: str,
+    name: str,
+    symptom: str,
+    failure_output: str = "",
+    fix_goal: str = "",
+    run_tests: bool = True,
+    llm: LLMClient | None = None,
+    scrubber: SecretScrubber | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Compile a quarantined bug-fix patch + regression smoke test for an existing installed skill."""
+    wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
+    if wb_id not in cfg.mounts:
+        raise ValueError(f"Unknown mounted workbench: {wb_id!r}")
+    active_scrubber = scrubber or node_scrubber(cfg)
+    clean_symptom = active_scrubber.scrub(symptom.strip())[:4000]
+    if not clean_symptom:
+        raise ValueError("Provide a non-empty 'symptom' describing the bug to fix")
+    clean_failure = active_scrubber.scrub(failure_output.strip())[:6000]
+    clean_goal = active_scrubber.scrub(fix_goal.strip())[:4000]
+
+    installed_dir = _installed_skill_dir(cfg, wb_id, slug)
+    if not installed_dir.is_dir():
+        raise FileNotFoundError(
+            f"Installed skill not found: {wb_id}/{slug} (use skill_distill to create a new skill)"
+        )
+    _check_no_symlinks_tree(installed_dir)
+    entrypoint = resolve_skill_entrypoint(installed_dir, slug)
+    if entrypoint.suffix != ".py":
+        raise ValueError(
+            f"Skill {wb_id}/{slug} uses non-Python entrypoint {entrypoint.name!r}; "
+            "quarantined skill_patch supports Python skills only"
+        )
+
+    existing: dict[str, str] = {}
+    for rel, limit in (("SKILL.md", 12_000), ("skill.toml", 8_000), ("smoke.json", 8_000)):
+        cand = installed_dir / rel
+        if cand.is_file() and not cand.is_symlink():
+            existing[rel] = active_scrubber.scrub(cand.read_text(encoding="utf-8", errors="replace"))[:limit]
+    rel_entry = entrypoint.resolve().relative_to(installed_dir.resolve()).as_posix()
+    existing[rel_entry] = active_scrubber.scrub(entrypoint.read_text(encoding="utf-8", errors="replace"))[:24_000]
+
+    prompt_payload = {
+        "workbench": wb_id,
+        "skill_name": slug,
+        "symptom": clean_symptom,
+        "failure_output": clean_failure,
+        "fix_goal": clean_goal,
+        "existing_skill": existing,
+    }
+    user_payload = active_scrubber.scrub(json.dumps(prompt_payload, ensure_ascii=False, indent=2))
+    request = LLMRequest(
+        zone_a=_PATCH_SYSTEM_PROMPT,
+        zone_b="",
+        messages=(ChatMessage(role="user", content=user_payload),),
+        tools=(),
+    )
+    parsed = reflect.complete_json_with_retry(
+        cfg,
+        request,
+        task=f"skill_patch:{wb_id}/{slug}",
+        scrubber=active_scrubber,
+        llm=llm,
+        decision_backend=decision_backend,
+        decision_enabled=decision_enabled,
+    )
+
+    skill_md = _validate_skill_md(str(parsed.get("skill_md") or ""), active_scrubber)
+    script_py = _validate_script_py(str(parsed.get("script_py") or ""), active_scrubber)
+    smoke_cases = _validate_smoke_cases(parsed.get("smoke_cases"), active_scrubber)
+
+    staged_dir = _staged_skill_dir(cfg, wb_id, slug)
+    (staged_dir / "scripts").mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write_text(staged_dir / "SKILL.md", skill_md, mode=0o600)
+    atomic_write_text(staged_dir / "scripts/run.py", script_py, mode=0o700)
+    (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
+    smoke_doc = {
+        "workbench": wb_id,
+        "skill": slug,
+        "mode": "patch",
+        "symptom": clean_symptom[:300],
+        "created_at": utc_now_iso(),
+        "model": f"{cfg.root.provider}/{cfg.root.model}",
+        "cases": smoke_cases,
+    }
+    atomic_write_text(
+        staged_dir / "smoke.json",
+        json.dumps(smoke_doc, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+    )
+    ref = f"{wb_id}/{slug}"
+    smoke_test: dict[str, Any]
+    if run_tests:
+        bwrap_ok, bwrap_detail = probe_bwrap_namespaces()
+        if bwrap_ok:
+            smoke_test = test_staged_skill(cfg, ref, scrubber=active_scrubber)
+        else:
+            smoke_test = {"skipped": True, "reason": bwrap_detail or "bwrap unavailable"}
+    else:
+        smoke_test = {"skipped": True, "reason": "run_tests=false"}
+
+    staged_view = show_staged_skill(cfg, ref, scrubber=active_scrubber)
+    return {
+        "staged": True,
+        "mode": "patch",
+        "ref": ref,
+        "staging_dir": str(staged_dir),
+        "smoke_cases": len(smoke_cases),
+        "smoke_test": smoke_test,
+        "audit": staged_view["audit"],
+        "diffs": staged_view["diffs"],
         "next_steps": [
             f"evi skill show {ref}",
             f"evi skill test {ref}",

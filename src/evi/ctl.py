@@ -43,10 +43,17 @@ def authorize_skill_invocation(
     skill_ref: str,
     policy: str,
     caller: str = "root",
+    declared_broker: bool = False,
+    is_brokered: bool = False,
 ) -> None:
-    """Single authoritative skill policy gate (`allow` | `require_approval` | `deny`)."""
+    """Single authoritative skill policy gate (`allow` | `require_approval` | `deny`) and broker requirement check."""
     if policy == "deny":
         raise SandboxViolationError(f"Skill {skill_ref} is denied by security.skill_policies")
+    if declared_broker and not is_brokered:
+        raise SandboxViolationError(
+            f"Skill {skill_ref} requires host broker approval (not in [security].broker_skills). "
+            "Configure/approve it in Settings -> Services/Access or run `evi workbench mount <path> --approve-brokers`."
+        )
     if policy == "require_approval" and caller != "ui":
         raise SandboxViolationError(
             f"Skill {skill_ref} requires explicit Pilot approval; use escalate(kind='approval', ...)"

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sqlite3
 import tomllib
 from collections.abc import Mapping
 from typing import Any
@@ -29,6 +30,12 @@ TOPICS: tuple[str, ...] = (
     "workers",
     "privacy",
     "setup",
+    "diagnostics",
+)
+
+_CORE_ERROR_RE = re.compile(
+    r"\b(?:ERROR|CRITICAL|WARNING|Traceback|Exception|failed|HTTP [45]\d\d)\b",
+    re.IGNORECASE,
 )
 
 _CLIENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
@@ -94,6 +101,10 @@ CLI_COMMAND_RECIPES: dict[str, list[dict[str, str]]] = {
             "command": "evi skill distill",
             "purpose": "Compile a goal, trace, or task into a quarantined deterministic skill.",
         },
+        {
+            "command": "evi skill patch",
+            "purpose": "Stage a quarantined bug-fix patch + regression smoke test for an existing skill.",
+        },
         {"command": "evi skill list", "purpose": "List quarantined skills awaiting review."},
         {"command": "evi skill show", "purpose": "Inspect a quarantined skill's files and diff."},
         {"command": "evi skill test", "purpose": "Run smoke.json cases for a quarantined skill inside offline bwrap."},
@@ -145,6 +156,11 @@ CLI_COMMAND_RECIPES: dict[str, list[dict[str, str]]] = {
             "purpose": "Verify local readiness, credentials, Decision Resolver, and worker profiles.",
         },
         {"command": "evi update", "purpose": "Check, install, or roll back EVI updates (`--check`, `--rollback`)."},
+    ],
+    "diagnostics": [
+        {"command": "evi diagnose", "purpose": "Run local preflight checks on config, bwrap, auth, and SQLite."},
+        {"command": "evi security check", "purpose": "Audit key storage, .creds permissions, and guard relaxations."},
+        {"command": "evi bug", "purpose": "Export a sanitized diagnostic report with 24h logs (`--local --logs`)."},
     ],
 }
 
@@ -359,7 +375,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
     else:
         workers_status = "not_configured"
 
-    from evi_adapters import skills
+    from evi_adapters import skills, workbench_sdk
 
     fresh_diffs = [d for d in reflect.list_diffs(cfg) if not d.get("stale")]
     staged_skills = skills.list_staged_skills(cfg)
@@ -373,10 +389,47 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
     client_ui = rt.get_client_surface(surface) if is_ui_surface else None
     any_ui_connected = rt.get_client_surface() is not None
 
-    skill_counts: dict[str, int] = {"available": 0, "approval_required": 0, "denied": 0, "unavailable": 0}
+    skill_counts: dict[str, int] = {
+        "available": 0,
+        "broker_required": 0,
+        "approval_required": 0,
+        "denied": 0,
+        "unavailable": 0,
+    }
     for sk in cap["skills"]:
         st = str(sk.get("status", "unavailable"))
         skill_counts[st] = skill_counts.get(st, 0) + 1
+
+    wb_pending_map = {str(wb["id"]): list(wb.get("pending_brokers", ())) for wb in cap["workbenches"]}
+    workstation_connectors: list[dict[str, Any]] = []
+    for wb_id, wb_root in sorted(cfg.mounts.items()):
+        has_ws_cfg, ws_accounts = workbench_sdk.describe_workstation_accounts(wb_root, scrubber=rt.scrubber)
+        if not has_ws_cfg:
+            continue
+        workstation_connectors.append({
+            "workbench": wb_id,
+            "configured_accounts": [
+                {
+                    "id": a["id"],
+                    "domain": a["domain"],
+                    "provider": a["provider"],
+                    "label": a["label"],
+                    "mode": a["mode"],
+                    "enabled": a["enabled"],
+                    "has_credential": a["has_credential"],
+                    "credential_issue": a["credential_issue"],
+                }
+                for a in ws_accounts
+            ],
+            "pending_brokers": wb_pending_map.get(wb_id, []),
+            "configure_via": (
+                "Settings (Ctrl+K) -> Services (creates workstation.toml, writes 0600 .creds/, "
+                "auto-approves brokers, hot-reloads without restarting)"
+                if is_ui_surface
+                else "Settings (Ctrl+K) -> Services in EVI-ui, or workstation.toml + .creds/<auth_ref>.json (0600) "
+                "+ `evi workbench mount <path> --approve-brokers`"
+            ),
+        })
 
     unlockable: list[dict[str, str]] = []
     if not cap["workbenches"]:
@@ -446,6 +499,21 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
                 "and `bot_token_ref`, then run `evi up`."
             ),
         })
+    if skill_counts.get("broker_required", 0) > 0:
+        refs = [str(sk["ref"]) for sk in cap["skills"] if sk.get("status") == "broker_required"][:6]
+        unlockable.append({
+            "feature": "broker_connectors",
+            "status": "broker_required",
+            "why": f"Networked connector skills awaiting host broker approval: {', '.join(refs)}.",
+            "next_step": (
+                "Connect services in Settings (Ctrl+K) -> Services (creates workstation.toml/.creds and approves "
+                "brokers automatically), approve in Settings -> Access or Workbenches, or run "
+                "`evi workbench mount <path> --approve-brokers`."
+                if is_ui_surface
+                else "Connect services in EVI-ui (Settings -> Services) or run "
+                "`evi workbench mount <path> --approve-brokers`."
+            ),
+        })
     if skill_counts.get("approval_required", 0) > 0:
         refs = [str(sk["ref"]) for sk in cap["skills"] if sk.get("status") == "approval_required"][:6]
         unlockable.append({
@@ -497,6 +565,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
         },
         "workbenches": cap["workbenches"],
         "skills": cap["skills"],
+        "workstation_connectors": workstation_connectors,
         "worker_profiles": profiles,
         "pending": {
             "pending_diffs": len(fresh_diffs),
@@ -540,6 +609,7 @@ def _surface_guidance(live: dict[str, Any], *, detailed: bool) -> dict[str, Any]
                     "name": client_ui["name"],
                     "areas": [f"{a['label']} ({a['location']})" for a in client_ui["areas"]],
                     "shortcuts": [f"{s['keys']}: {s['action']}" for s in client_ui.get("shortcuts", [])],
+                    "quick_tasks": [f"{qt['goal']}: {qt['how']}" for qt in client_ui.get("quick_tasks", [])],
                     "note": "Call self_inspect(topic='interface') for exact UI workflows and actions.",
                 }
         else:
@@ -595,6 +665,7 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                 "kind": sk["kind"],
                 "mode": sk["mode"],
                 "broker": sk["broker"],
+                "declared_broker": sk.get("declared_broker", False),
                 "policy": sk["policy"],
                 "status": sk["status"],
                 "targets_workbench": sk["targets_workbench"],
@@ -609,6 +680,7 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
             "capabilities": caps,
             "workbenches": live["workbenches"],
             "skills": compact_skills,
+            "workstation_connectors": live["workstation_connectors"],
             "worker_profiles": live["worker_profiles"],
             "pending": live["pending"],
             "unlockable": live["unlockable"],
@@ -681,6 +753,7 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                 "workbenches": live["workbenches"],
                 "skills": live["skills"],
                 "skill_counts": caps["skill_counts"],
+                "workstation_connectors": live["workstation_connectors"],
                 "staged_skills": live["pending"]["staged_skills"],
                 "recent_attachments": live["pending"]["recent_attachments"],
                 "recent_artifacts": live["pending"]["recent_artifacts"],
@@ -787,6 +860,7 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                 "auth_mode": node["auth_mode"],
             },
             "unlockable": live["unlockable"],
+            "workstation_connectors": live["workstation_connectors"],
             "how_it_works": {
                 "models_and_providers": (
                     "Supports ChatGPT plan sign-in (`evi chatgpt login`), OpenAI/Anthropic/Gemini API keys, and custom "
@@ -794,9 +868,10 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
                     "or stop the owner and run `evi setup` / `evi model set <model> --authorize`."
                 ),
                 "workbenches_and_connectors": (
-                    "Attach project folders or tool packs with `evi workbench mount <path>`. Optional "
-                    "EVI-workstation provides multi-account Jira/Wiki/Chat/Mail/Code connectors "
-                    "(`--approve-brokers`) and offline PDF/DOCX/XLSX readers."
+                    "In EVI-ui, open Settings (Ctrl+K) -> Services to connect Confluence/Notion/Jira/Slack/"
+                    "Rocket.Chat/Mail/GitHub/GitLab in one form (creates workstation.toml, writes 0600 .creds/, "
+                    "auto-approves brokers, and hot-reloads without restarting). From CLI, attach project folders "
+                    "or tool packs with `evi workbench mount <path>` (`--approve-brokers` for connectors)."
                 ),
                 "diagnostics_and_updates": (
                     "Run `evi diagnose` to verify readiness without calling providers, `evi security check` to audit "
@@ -807,6 +882,110 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
         }
 
     raise ValueError(f"Unknown topic {topic!r}. Valid topics: {', '.join(TOPICS)}")
+
+
+def _bound_lines(lines: list[str], *, limit: int = 25, max_chars: int = 3000) -> list[str]:
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        if len(kept) >= limit:
+            break
+        size = len(line) + 1
+        if kept and used + size > max_chars:
+            break
+        kept.append(line)
+        used += size
+    kept.reverse()
+    return kept
+
+
+def _filter_core_errors(lines: list[str]) -> list[str]:
+    return _bound_lines([line for line in lines if _CORE_ERROR_RE.search(line)])
+
+
+def _filter_ui_errors(lines: list[str]) -> list[str]:
+    matched: list[str] = []
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            if _CORE_ERROR_RE.search(line):
+                matched.append(line)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        level = str(obj.get("level") or "").lower()
+        kind = str(obj.get("kind") or obj.get("event") or "").lower()
+        status = obj.get("status")
+        is_http_err = isinstance(status, int) and status >= 400
+        has_err_field = bool(obj.get("error") or obj.get("is_error"))
+        if (
+            is_http_err
+            or has_err_field
+            or level in {"error", "warn", "warning"}
+            or any(tok in kind for tok in ("error", "fail", "exception", "abort", "disconnect"))
+        ):
+            matched.append(line)
+    return _bound_lines(matched)
+
+
+def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
+    from evi_adapters import bug_report, operator
+
+    cfg = rt.config
+    home_str = str(cfg.home)
+    raw_diag = operator.diagnose(home_str)
+    diag_clean: dict[str, Any] = dict(raw_diag)
+    diag_clean["home"] = "$EVI_HOME"
+
+    sec = operator.security_audit(home_str)
+    recent_runs: list[dict[str, Any]] = []
+    recent_failed_ops: list[dict[str, Any]] = []
+    try:
+        run_rows = rt.db.conn.execute(
+            "SELECT id, event_id, datetime(started), status FROM runs ORDER BY id DESC LIMIT 8"
+        ).fetchall()
+        for r_id, ev_id, started, status in run_rows:
+            recent_runs.append({
+                "run_id": int(r_id),
+                "event_id": int(ev_id) if isinstance(ev_id, int) else None,
+                "started": str(started or ""),
+                "status": str(status or ""),
+            })
+        op_rows = rt.db.conn.execute(
+            "SELECT id, run_id, kind, recipient, status, at FROM operations "
+            "WHERE status IN ('failed', 'unknown') ORDER BY id DESC LIMIT 10"
+        ).fetchall()
+        for o_id, r_id, kind, recipient, status, at in op_rows:
+            recent_failed_ops.append({
+                "op_id": int(o_id),
+                "run_id": int(r_id) if isinstance(r_id, int) else None,
+                "kind": str(kind or ""),
+                "recipient": str(recipient or ""),
+                "status": str(status or ""),
+                "at": str(at or ""),
+            })
+    except sqlite3.Error as exc:
+        recent_failed_ops.append({"error": f"sqlite query failed: {type(exc).__name__}"})
+
+    core_lines = bug_report.collect_core_logs(cfg.home, hours=24, scrubber=rt.scrubber, max_chars=8000)
+    ui_lines = bug_report.collect_ui_logs(cfg.home, hours=24, scrubber=rt.scrubber, max_chars=8000)
+    return {
+        "diagnose": diag_clean,
+        "security_audit": {
+            "ok": bool(sec.get("ok")),
+            "high": list(sec.get("high") or []),
+            "warnings": list(sec.get("warnings") or []),
+        },
+        "recent_runs": recent_runs,
+        "recent_failed_operations": recent_failed_ops,
+        "logs_24h": {
+            "core_lines_inspected": len(core_lines),
+            "core_errors": _filter_core_errors(core_lines),
+            "ui_lines_inspected": len(ui_lines),
+            "ui_errors": _filter_ui_errors(ui_lines),
+        },
+    }
 
 
 def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
@@ -821,6 +1000,58 @@ def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
     if topic not in TOPICS:
         raise ValueError(f"Unknown topic {topic!r}. Valid topics: {', '.join(TOPICS)}")
     live = _collect_live_state(rt)
-    payload = _topic_payload(live, topic)
+    if topic == "diagnostics":
+        node = live["node"]
+        caps = live["capabilities"]
+        project_wbs = [wb["id"] for wb in live["workbenches"] if wb.get("role") == "project"]
+        payload: dict[str, Any] = {
+            "topic": "diagnostics",
+            "node": {
+                "evi_version": node["evi_version"],
+                "active_surface": node["active_surface"],
+                "owner_mode": node["owner_mode"],
+                "provider": node["provider"],
+                "model": node["model"],
+                "epoch_id": node["epoch_id"],
+                "ctx_pct": node["ctx_pct"],
+            },
+            "bwrap": {"status": caps["bwrap"], "detail": caps["bwrap_detail"]},
+            "workstation_connectors": live["workstation_connectors"],
+            **_collect_diagnostics(rt),
+            "repair_workflow": {
+                "level_1_config_and_connectors": (
+                    "Fix connector URLs, credentials, permissions, and broker grants via Settings (Ctrl+K) -> "
+                    "Services/Access (with live Test button) or CLI; never silently relax security guards."
+                ),
+                "level_2_skills": (
+                    "Repair broken Python workbench skills via `skill_patch(workbench, name, symptom, "
+                    "failure_output?)`, which stages a quarantine diff + regression smoke test for Pilot "
+                    "approval in Artefacts."
+                ),
+                "level_3_source_code": {
+                    "mounted_project_workbenches": project_wbs,
+                    "workers_status": caps["workers"],
+                    "rules": (
+                        "Never patch a live EVI install in-place. In a mounted dev repo, reproduce with a test in an "
+                        "isolated git branch/worktree, verify with targeted pytest + ruff + mypy --strict + "
+                        "test_clean_room.py, run cross_check when available on security-sensitive changes "
+                        "(sandbox/guard/ctl/decision/auth), and require explicit Pilot approval before merge/restart "
+                        "(with `evi update --rollback` ready on startup failure)."
+                    ),
+                },
+            },
+            "cli_commands": CLI_COMMAND_RECIPES["diagnostics"],
+            "next_steps": [
+                "Inspect diagnose.blockers, security_audit.high, recent_failed_operations, and logs_24h first.",
+                "For live connector health after approval, run skill_run(workstation, workstation, ['ping']).",
+                (
+                    "For broken workbench skills, stage a tested fix with skill_patch and ask the Pilot to "
+                    "review in Artefacts."
+                ),
+                "For full sanitized log export, ask the Pilot to run `/bug --local --logs`.",
+            ],
+        }
+    else:
+        payload = _topic_payload(live, topic)
     raw_json = json.dumps(payload, ensure_ascii=False)
     return rt.scrubber.scrub(raw_json)

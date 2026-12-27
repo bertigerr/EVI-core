@@ -489,3 +489,149 @@ def test_skill_run_respects_declared_signal_exit_code_2(tmp_path: Path, monkeypa
         assert tr.is_error is False
         assert "[skill_signal exit_code=2 skill=proj/egress-gate]" in tr.output
         assert "DENY: secret pattern detected" in tr.output
+
+
+def test_declared_broker_skill_refuses_offline_bwrap_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    (wb / "workbench.toml").write_text(
+        '[workbench]\nid = "proj"\nname = "Project"\nrole = "toolbox"\n'
+        '[toolbox]\nbroker_skills = ["net-api"]\n',
+        encoding="utf-8",
+    )
+    _install_skill(wb, "net-api", desc="Networked connector.", code="print('broker-ran')\n")
+
+    call = ToolCall("b1", "skill_run", {"workbench": "proj", "skill": "net-api", "args": []})
+    model = _ScriptedLLM([LLMResponse("", (call,), USAGE), LLMResponse("Needs broker approval.", (), USAGE)])
+    with KernelRuntime.open(home, llm=model) as rt:
+        turn = rt.handle_user_message("Query net-api")
+        assert turn.status == "completed"
+        tr = model.requests[1].messages[-1].tool_results[0]
+        assert tr.is_error is True
+        assert "requires host broker approval" in tr.output
+
+        # Direct syscall path also fails closed without falling back to offline bwrap.
+        direct_tr, _ = rt._execute_syscall(call, reply_channel="cli", closing_text="")
+        assert direct_tr.is_error is True
+        assert "requires host broker approval" in direct_tr.output
+
+    # Once approved in [security].broker_skills, execution succeeds via broker.
+    add_broker_skill(home, "proj/net-api")
+    with KernelRuntime.open(home, llm=_ScriptedLLM([])) as rt:
+        out, failed = rt._syscall_skill_run({"workbench": "proj", "skill": "net-api", "args": []})
+        assert not failed
+        assert "broker-ran" in out
+
+
+def test_skill_patch_stages_quarantined_fix_runs_smoke_and_preserves_installed_until_approve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, wb = _setup_project(tmp_path, monkeypatch)
+    orig_code = "import sys\nprint(f'count={len(sys.argv[1:])}')\n"
+    _install_skill(wb, "count-args", desc="Count passed args.", code=orig_code)
+    with KernelRuntime.open(home, llm=_ScriptedLLM([LLMResponse("ok", (), USAGE)])) as rt:
+        rt.handle_user_message("init")
+    cfg = KernelConfig.load(home)
+
+    # Missing installed skill fails cleanly instead of silently creating a new skill.
+    with pytest.raises(FileNotFoundError, match="skill_distill"):
+        skills.patch_skill(
+            cfg,
+            workbench="proj",
+            name="does-not-exist",
+            symptom="not found",
+            llm=_ScriptedLLM([]),
+        )
+
+    # Unsafe patched script (eval) is rejected before staging.
+    bad_patch = {
+        "skill_md": "---\nname: count-args\ndescription: Count passed args.\n---\n",
+        "script_py": "import sys\nprint(eval(sys.argv[1]))\n",
+        "smoke_cases": [{"name": "reg", "args": ["1+1"], "expected_exit_code": 0, "expect_stdout_contains": ["2"]}],
+    }
+    with pytest.raises(ValueError, match="Unsafe builtin"):
+        skills.patch_skill(
+            cfg,
+            workbench="proj",
+            name="count-args",
+            symptom="bad fix",
+            run_tests=False,
+            llm=_ScriptedLLM([LLMResponse(json.dumps(bad_patch), (), USAGE)]),
+        )
+
+    # Valid quarantined patch via ROOT skill_patch tool: stages diff + passes smoke, never edits installed skill.
+    def fake_capture(
+        argv: list[str], cwd: Path, env: dict[str, str], timeout: int, **_kwargs: Any
+    ) -> tuple[int, str]:
+        sep = argv.index("--")
+        inner = argv[sep + 1 :]
+        script_rel = inner[3].removeprefix("/work/")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(cwd / script_rel), *inner[4:]],
+            cwd=cwd,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    monkeypatch.setattr("evi_adapters.skills.probe_bwrap_namespaces", lambda: (True, "ok"))
+    monkeypatch.setattr("evi.ctl.capture", fake_capture)
+    monkeypatch.setattr("evi.ctl.shutil.which", lambda name, *a, **k: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setattr(
+        "evi.sandbox.shutil.which", lambda name, *a, **k: "/usr/bin/bwrap" if name == "bwrap" else None
+    )
+
+    fixed_code = "import sys\nargs = [a for a in sys.argv[1:] if a.strip()]\nprint(f'count={len(args)}')\n"
+    good_patch = {
+        "skill_md": "---\nname: count-args\ndescription: Count non-empty passed args.\n---\n",
+        "script_py": fixed_code,
+        "smoke_cases": [
+            {
+                "name": "regression-blank-arg",
+                "args": ["a", "  ", "b"],
+                "expected_exit_code": 0,
+                "expect_stdout_contains": ["count=2"],
+            }
+        ],
+    }
+
+    from evi_adapters.runtime import open_runtime
+
+    call = ToolCall(
+        "p1",
+        "skill_patch",
+        {
+            "workbench": "proj",
+            "name": "count-args",
+            "symptom": "Whitespace-only args are counted as non-empty",
+            "failure_output": "count=3 (expected count=2)",
+        },
+    )
+    model = _ScriptedLLM([
+        LLMResponse("", (call,), USAGE),
+        LLMResponse(json.dumps(good_patch), (), USAGE),
+        LLMResponse("Staged a tested patch in Artefacts.", (), USAGE),
+    ])
+    with open_runtime(home, llm=model) as rt:
+        assert "skill_patch" in {t.name for t in rt.active_tools()}
+        turn = rt.handle_user_message("Fix blank arg counting in proj/count-args")
+        assert turn.status == "completed"
+        tool_msgs = [m for m in rt.mmu.zone_c if m.role == "tool"]
+        patch_res = json.loads(tool_msgs[0].tool_results[0].output)
+        assert patch_res["ok"] is True
+        assert patch_res["staged"] is True
+        assert patch_res["mode"] == "patch"
+        assert patch_res["smoke_test"]["passed"] is True
+        assert "a.strip()" in patch_res["diffs"]["scripts/run.py"]
+
+    # Installed skill remains UNCHANGED until Pilot approves.
+    installed_script = wb / "skills" / "count-args" / "scripts" / "run.py"
+    assert installed_script.read_text(encoding="utf-8") == orig_code
+
+    approved = skills.approve_staged_skill(cfg, "proj/count-args")
+    assert approved["approved"] is True
+    assert "a.strip()" in installed_script.read_text(encoding="utf-8")

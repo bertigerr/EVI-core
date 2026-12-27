@@ -1670,6 +1670,8 @@ class KernelRuntime:
                                         skill_ref=skill_ref_pre,
                                         policy=self.config.security.policy_for_skill(skill_ref_pre),
                                         caller="root",
+                                        declared_broker=sk_arg in mf_pre.declared_broker_skills,
+                                        is_brokered=skill_brokered,
                                     )
                                 except (SandboxViolationError, FileNotFoundError, ValueError, KeyError) as exc:
                                     preflight_err = (f"Error: {self.scrubber.scrub(str(exc))}", type(exc).__name__)
@@ -1976,6 +1978,8 @@ class KernelRuntime:
             skill_ref=skill_ref,
             policy=self.config.security.policy_for_skill(skill_ref),
             caller="root",
+            declared_broker=skill_name in manifest.declared_broker_skills,
+            is_brokered=is_brokered,
         )
 
         inbox_files = skill_io.resolve_input_files(self.config.home, self.db, att_ids) if att_ids else ()

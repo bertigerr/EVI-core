@@ -375,3 +375,115 @@ def test_unified_skill_access_telegram_connect_connector_toggle_and_silent_reloa
         with sqlite3.connect(home / "runtime" / "kernel.sqlite") as conn:
             notices = [row[0] for row in conn.execute("SELECT content FROM ui_log").fetchall()]
         assert not any("Reloaded node config" in str(n) for n in notices)
+
+
+def test_auto_enable_skill_approves_workstation_companion_and_unapproved_broker_fails_closed(
+    tmp_path: Path,
+) -> None:
+    home = init_evi_home(tmp_path / "node").home
+    wb = tmp_path / "workstation"
+    for slug in ("workstation", "wiki"):
+        (wb / "skills" / slug / "scripts").mkdir(parents=True)
+        (wb / "skills" / slug / "SKILL.md").write_text(
+            f"---\nname: {slug}\ndescription: {slug} skill.\n---\n",
+            encoding="utf-8",
+        )
+        (wb / "skills" / slug / "scripts" / "run.py").write_text(
+            "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+    (wb / "workbench.toml").write_text(
+        '[workbench]\nid = "workstation"\nname = "Demo Workstation"\nrole = "toolbox"\n'
+        '[toolbox]\nbroker_skills = ["workstation", "wiki"]\n'
+        '[security]\nsandbox = "bwrap"\n',
+        encoding="utf-8",
+    )
+    (wb / "workstation.example.toml").write_text("[defaults]\ntimeout_sec = 15\n", encoding="utf-8")
+    mount_workbench(home, wb)
+
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, token_path, _tick):
+        token = token_path.read_text(encoding="utf-8").strip()
+
+        # Before approval, UI skill runner refuses offline bwrap fallback for declared broker skills.
+        code, err = _req(
+            port,
+            token,
+            "POST",
+            "/api/v1/skills/run",
+            {"workbench": "workstation", "skill": "workstation", "args": ["status"]},
+        )
+        assert code == 400
+        assert "requires host broker approval" in err.get("message", "")
+
+        # Connecting a wiki account with auto_enable_skill approves both wiki and workstation status/ping.
+        code, acc = _req(
+            port,
+            token,
+            "POST",
+            "/api/v1/workbenches/workstation/workstation/account",
+            {
+                "action": "upsert",
+                "account": "corp_confluence",
+                "label": "Confluence",
+                "domain": "wiki",
+                "provider": "confluence_cloud",
+                "base_url": "https://team.atlassian.net",
+                "mode": "read_only",
+                "default": True,
+                "auto_enable_skill": True,
+                "credential": {"type": "basic", "username": "me@example.com", "password": "tok_" + "WikiSecret123"},
+            },
+        )
+        assert code == 200
+        brokers = acc["security"]["security"]["broker_skills"]
+        assert "workstation/wiki" in brokers
+        assert "workstation/workstation" in brokers
+
+        # Adding a second default wiki account demotes the first default so domain default stays unique.
+        code, acc2 = _req(
+            port,
+            token,
+            "POST",
+            "/api/v1/workbenches/workstation/workstation/account",
+            {
+                "action": "upsert",
+                "account": "team_notion",
+                "label": "Notion",
+                "domain": "wiki",
+                "provider": "notion",
+                "base_url": "https://api.notion.com",
+                "mode": "read_only",
+                "default": True,
+                "auto_enable_skill": False,
+                "credential": {"type": "bearer", "token": "ntn_" + "NotionSecret123"},
+            },
+        )
+        assert code == 200
+        ws_wb_after = next(w for w in acc2["security"]["workbenches"] if w["id"] == "workstation")
+        defaults_by_id = {a["id"]: a["default"] for a in ws_wb_after["workstation_accounts"]}
+        assert defaults_by_id == {"corp_confluence": False, "team_notion": True}
+
+        # Once approved, running workstation status succeeds via broker.
+        code, run_res = _req(
+            port,
+            token,
+            "POST",
+            "/api/v1/skills/run",
+            {"workbench": "workstation", "skill": "workstation", "args": ["status"]},
+        )
+        assert code == 200
+        assert run_res["exit_code"] == 0
+
+        # Deleting the account also cleans up its unused .creds/<auth_ref>.json file.
+        cred_file = wb / ".creds" / "corp_confluence.json"
+        assert cred_file.is_file()
+        code, del_res = _req(
+            port,
+            token,
+            "POST",
+            "/api/v1/workbenches/workstation/workstation/account",
+            {"action": "delete", "account": "corp_confluence"},
+        )
+        assert code == 200
+        assert del_res["deleted"] is True and del_res["credential_deleted"] is True
+        assert not cred_file.exists()

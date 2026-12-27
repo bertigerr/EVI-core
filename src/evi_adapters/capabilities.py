@@ -14,9 +14,11 @@ from evi.config import KernelConfig, WorkbenchManifest, load_skill_manifest
 from evi.sandbox import probe_bwrap_namespaces
 
 
-def _skill_status(*, policy: str, broker: bool, bwrap_ok: bool) -> str:
+def _skill_status(*, policy: str, broker: bool, bwrap_ok: bool, declared_broker: bool = False) -> str:
     if policy == "deny":
         return "denied"
+    if declared_broker and not broker:
+        return "broker_required"
     if policy == "require_approval":
         return "approval_required"
     if not broker and not bwrap_ok:
@@ -34,8 +36,10 @@ def list_installed_skills(cfg: KernelConfig, *, bwrap_ok: bool | None = None) ->
         try:
             wb_manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
             wb_role = wb_manifest.role
+            declared_brokers = set(wb_manifest.declared_broker_skills)
         except (OSError, ValueError, tomllib.TOMLDecodeError):
             wb_role = "project"
+            declared_brokers = set()
         sdir = wb_root / "skills"
         if not sdir.is_dir() or sdir.is_symlink():
             continue
@@ -48,6 +52,7 @@ def list_installed_skills(cfg: KernelConfig, *, bwrap_ok: bool | None = None) ->
             ref = f"{wb_id}/{cand.name}"
             mf = load_skill_manifest(cand, cand.name)
             is_broker = ref in broker_set
+            declared_broker = cand.name in declared_brokers
             policy = cfg.security.policy_for_skill(ref)
             installed.append({
                 "ref": ref,
@@ -55,8 +60,14 @@ def list_installed_skills(cfg: KernelConfig, *, bwrap_ok: bool | None = None) ->
                 "workbench_role": wb_role,
                 "name": cand.name,
                 "broker": is_broker,
+                "declared_broker": declared_broker,
                 "policy": policy,
-                "status": _skill_status(policy=policy, broker=is_broker, bwrap_ok=bwrap_ok),
+                "status": _skill_status(
+                    policy=policy,
+                    broker=is_broker,
+                    bwrap_ok=bwrap_ok,
+                    declared_broker=declared_broker,
+                ),
                 "title": mf.title,
                 "summary": mf.summary,
                 "kind": mf.kind,
@@ -79,6 +90,7 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
         skills_by_wb.setdefault(str(sk["workbench"]), []).append(sk)
 
     workbenches: list[dict[str, Any]] = []
+    broker_set = set(cfg.security.broker_skills)
     web_search_ready = False
     for wb_id, wb_root in sorted(cfg.mounts.items()):
         wb_skills = skills_by_wb.get(wb_id, [])
@@ -86,6 +98,9 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
             mf = WorkbenchManifest.load_optional(wb_id, wb_root)
             if "web-search" in mf.toolbox_allow:
                 web_search_ready = True
+            pending_brokers = [
+                f"{wb_id}/{slug}" for slug in mf.declared_broker_skills if f"{wb_id}/{slug}" not in broker_set
+            ]
             workbenches.append({
                 "id": wb_id,
                 "name": mf.name,
@@ -94,6 +109,7 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
                 "sandbox": mf.sandbox,
                 "skill_count": len(wb_skills),
                 "broker_skill_count": sum(1 for sk in wb_skills if sk["broker"]),
+                "pending_brokers": pending_brokers,
             })
         except (OSError, ValueError, tomllib.TOMLDecodeError):
             workbenches.append({
@@ -104,6 +120,7 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
                 "sandbox": "bwrap",
                 "skill_count": len(wb_skills),
                 "broker_skill_count": sum(1 for sk in wb_skills if sk["broker"]),
+                "pending_brokers": [],
             })
 
     workers_ready = any(

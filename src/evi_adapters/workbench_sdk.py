@@ -1127,10 +1127,26 @@ def update_workstation_account(
     if action == "delete":
         if existing is None:
             raise FileNotFoundError(f"Unknown workstation account: {clean_id}")
+        deleted_auth_ref = str(existing.get("auth_ref", clean_id)).strip() or clean_id
+        shared_ref = any(
+            k != clean_id
+            and isinstance(v, dict)
+            and (str(v.get("auth_ref", k)).strip() or k) == deleted_auth_ref
+            for k, v in accounts.items()
+        )
         updated = _replace_toml_table(raw_text, table_name, {}, quote_keys=False)
         tomllib.loads(updated)
         atomic_write_text(ws_toml, updated, mode=0o600)
-        return {"deleted": True, "account": clean_id}
+        cred_deleted = False
+        if not shared_ref and _WS_ACCOUNT_ID_RE.fullmatch(deleted_auth_ref):
+            creds_dir = wb_root / ".creds"
+            if creds_dir.is_dir() and not creds_dir.is_symlink():
+                cred_file = creds_dir / f"{deleted_auth_ref}.json"
+                if cred_file.exists() and not cred_file.is_symlink():
+                    ensure_within_directory(cred_file.resolve(), creds_dir.resolve())
+                    cred_file.unlink()
+                    cred_deleted = True
+        return {"deleted": True, "account": clean_id, "credential_deleted": cred_deleted}
 
     if action == "set_credential":
         if existing is None:
@@ -1225,6 +1241,15 @@ def update_workstation_account(
         remove_keys.append("ca_bundle")
 
     updated = _set_toml_table_keys(raw_text, table_name, updates, remove_keys=remove_keys)
+    if eff_default:
+        for other_id, other_entry in accounts.items():
+            if (
+                other_id != clean_id
+                and isinstance(other_entry, dict)
+                and str(other_entry.get("domain", "")).strip().lower() == clean_domain
+                and other_entry.get("default") is True
+            ):
+                updated = _set_toml_table_keys(updated, f"accounts.{other_id}", {"default": False})
     tomllib.loads(updated)
     atomic_write_text(ws_toml, updated, mode=0o600)
 

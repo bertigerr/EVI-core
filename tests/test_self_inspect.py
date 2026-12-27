@@ -405,3 +405,113 @@ def test_config_unchanged_by_self_inspect(tmp_path: Path, monkeypatch: pytest.Mo
             self_guide.tool_self_inspect(rt, {"topic": topic})
     assert (home / "kernel.toml").read_text(encoding="utf-8") == before
     assert KernelConfig.load(home).home == home.resolve()
+
+
+def test_self_inspect_exposes_ui_quick_tasks_pending_brokers_and_workstation_connectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EVI_ROOT_API_KEY", "sk-ws-self-inspect-112233")
+    home = init_evi_home(tmp_path / "node").home
+    ws_wb = tmp_path / "workstation"
+    (ws_wb / "skills" / "workstation" / "scripts").mkdir(parents=True)
+    (ws_wb / "skills" / "wiki" / "scripts").mkdir(parents=True)
+    (ws_wb / "workbench.toml").write_text(
+        '[workbench]\nid = "workstation"\nname = "Corporate Workstation"\nrole = "toolbox"\n'
+        '[toolbox]\nbroker_skills = ["workstation", "wiki"]\n',
+        encoding="utf-8",
+    )
+    (ws_wb / "workstation.example.toml").write_text("[defaults]\ntimeout_sec = 15\n", encoding="utf-8")
+    (ws_wb / "skills" / "workstation" / "SKILL.md").write_text(
+        "---\nname: workstation\ndescription: Connector status and ping.\n---\n",
+        encoding="utf-8",
+    )
+    (ws_wb / "skills" / "workstation" / "scripts" / "run.py").write_text("print('{}')\n", encoding="utf-8")
+    (ws_wb / "skills" / "wiki" / "SKILL.md").write_text(
+        "---\nname: wiki\ndescription: Confluence and Notion.\n---\n",
+        encoding="utf-8",
+    )
+    (ws_wb / "skills" / "wiki" / "scripts" / "run.py").write_text("print('{}')\n", encoding="utf-8")
+    mount_workbench(home, ws_wb)
+
+    with open_runtime(home, llm=_ScriptedLLM([]), owner="service") as rt:
+        rt.set_client_surface("evi-ui-v2", _sample_manifest("evi-ui-v2"))
+        rt.active_surface = "evi-ui-v2"
+
+        overview = json.loads(self_guide.tool_self_inspect(rt, {"topic": "overview"}))
+        assert overview["interface"]["client_ui_summary"]["quick_tasks"] == [
+            "Switch model: Top Bar → Model → Switch"
+        ]
+        wb_map = {wb["id"]: wb for wb in overview["workbenches"]}
+        assert wb_map["workstation"]["pending_brokers"] == ["workstation/workstation", "workstation/wiki"]
+
+        sk_map = {sk["ref"]: sk for sk in overview["skills"]}
+        assert sk_map["workstation/wiki"]["declared_broker"] is True
+        assert sk_map["workstation/wiki"]["status"] == "broker_required"
+        assert overview["capabilities"]["skill_counts"]["broker_required"] == 2
+
+        assert len(overview["workstation_connectors"]) == 1
+        conn = overview["workstation_connectors"][0]
+        assert conn["workbench"] == "workstation"
+        assert conn["configured_accounts"] == []
+        assert conn["pending_brokers"] == ["workstation/workstation", "workstation/wiki"]
+        assert "Settings (Ctrl+K) -> Services" in conn["configure_via"]
+
+        assert any(
+            item["feature"] == "broker_connectors" and item["status"] == "broker_required"
+            for item in overview["unlockable"]
+        )
+
+        setup = json.loads(self_guide.tool_self_inspect(rt, {"topic": "setup"}))
+        assert "Settings (Ctrl+K) -> Services" in setup["how_it_works"]["workbenches_and_connectors"]
+        assert setup["workstation_connectors"][0]["workbench"] == "workstation"
+
+
+def test_self_inspect_diagnostics_surfaces_errors_and_scrubs_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "sk-diag-super-secret-778899"
+    monkeypatch.setenv("EVI_ROOT_API_KEY", secret)
+    home = init_evi_home(tmp_path / "node").home
+
+    # Seed recent sanitized core & UI logs containing both noisy info/perf lines and real errors.
+    from datetime import UTC, datetime
+
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    logs_dir = home / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    (logs_dir / "evi-core-log.txt").write_text(
+        f"{now_iso} INFO Routine heartbeat\n"
+        f"{now_iso} ERROR Skill workstation/wiki failed with Bearer {secret} HTTP 401\n",
+        encoding="utf-8",
+    )
+    (logs_dir / "evi-ui-log.txt").write_text(
+        json.dumps({"ts": now_iso, "kind": "perf", "fps": 60})
+        + "\n"
+        + json.dumps({"ts": now_iso, "kind": "api_error", "status": 400, "detail": f"token {secret} rejected"})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with open_runtime(home, llm=_ScriptedLLM([]), owner="service") as rt:
+        run_id = rt.db.start_run("test")
+        op_id = rt.db.intent(run_id, "skill_run", "{}", "skill:workstation/wiki", "root")
+        rt.db.outcome(op_id, "failed", "broker required")
+        rt.db.finish_run(run_id, "failed", "failed")
+
+        raw = self_guide.tool_self_inspect(rt, {"topic": "diagnostics"})
+        assert secret not in raw
+        diag = json.loads(raw)
+        assert diag["topic"] == "diagnostics"
+        assert diag["diagnose"]["home"] == "$EVI_HOME"
+        assert isinstance(diag["security_audit"]["high"], list)
+        assert any(r["status"] == "failed" for r in diag["recent_runs"])
+        assert any(
+            op["kind"] == "skill_run" and op["status"] == "failed"
+            for op in diag["recent_failed_operations"]
+        )
+        assert len(diag["logs_24h"]["core_errors"]) == 1
+        assert "HTTP 401" in diag["logs_24h"]["core_errors"][0]
+        assert len(diag["logs_24h"]["ui_errors"]) == 1
+        assert "api_error" in diag["logs_24h"]["ui_errors"][0]
+        assert "skill_patch" in diag["repair_workflow"]["level_2_skills"]
+        assert "Never patch a live EVI install in-place" in diag["repair_workflow"]["level_3_source_code"]["rules"]
