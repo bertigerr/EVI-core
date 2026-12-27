@@ -216,30 +216,33 @@ def test_pilot_log_refresh_preserves_outer_transaction(ready: Path, monkeypatch:
 
     entry = pilot_log.append_entry(ready, kind="note", title="Tx", body="coral111")
     with open_runtime(ready, llm=_ScriptedLLM([])) as rt:
+        def in_transaction() -> bool:
+            return rt.db.conn.in_transaction
+
         memory.reindex(rt.config, rt.db, rt.scrubber)
-        assert not rt.db.conn.in_transaction
+        assert not in_transaction()
 
         rt.db.conn.execute("INSERT INTO kernel_meta(key,value) VALUES('outer_pending','1')")
-        assert rt.db.conn.in_transaction
+        assert in_transaction()
         pilot_log.update_entry(ready, entry.id, body="cobalt222")
         out = memory.search(rt.db, rt.config, {"query": "cobalt222"}, scrubber=rt.scrubber, record_exposure=False)
         assert "cobalt222" in out
-        assert rt.db.conn.in_transaction
+        assert in_transaction()
         other = sqlite3.connect(str(ready / "runtime/kernel.sqlite"))
         try:
             assert other.execute("SELECT value FROM kernel_meta WHERE key='outer_pending'").fetchone() is None
         finally:
             other.close()
         rt.db.conn.rollback()
-        assert not rt.db.conn.in_transaction
+        assert not in_transaction()
         assert rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_pending'").fetchone() is None
         assert "cobalt222" in memory.search(
             rt.db, rt.config, {"query": "cobalt222"}, scrubber=rt.scrubber, record_exposure=False
         )
-        assert not rt.db.conn.in_transaction
+        assert not in_transaction()
 
         rt.db.conn.execute("INSERT INTO kernel_meta(key,value) VALUES('outer_survives','1')")
-        assert rt.db.conn.in_transaction
+        assert in_transaction()
         pilot_log.update_entry(ready, entry.id, body="crimson333")
 
         def fail_insert(*_args: object, **_kwargs: object) -> None:
@@ -248,7 +251,7 @@ def test_pilot_log_refresh_preserves_outer_transaction(ready: Path, monkeypatch:
         monkeypatch.setattr(memory, "_insert_chunks", fail_insert)
         with pytest.raises(RuntimeError, match="boom"):
             memory.search(rt.db, rt.config, {"query": "crimson333"}, scrubber=rt.scrubber, record_exposure=False)
-        assert rt.db.conn.in_transaction
+        assert in_transaction()
         row = rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_survives'").fetchone()
         assert row is not None
         assert row[0] == "1"
@@ -257,12 +260,12 @@ def test_pilot_log_refresh_preserves_outer_transaction(ready: Path, monkeypatch:
         ).fetchall()
         assert any("cobalt222" in str(r[0]) for r in restored)
         rt.db.conn.rollback()
-        assert not rt.db.conn.in_transaction
+        assert not in_transaction()
         assert rt.db.conn.execute("SELECT value FROM kernel_meta WHERE key='outer_survives'").fetchone() is None
 
         with pytest.raises(RuntimeError, match="boom"):
             memory.search(rt.db, rt.config, {"query": "crimson333"}, scrubber=rt.scrubber, record_exposure=False)
-        assert not rt.db.conn.in_transaction
+        assert not in_transaction()
 
 
 def _pilot_ids(rt: KernelRuntime) -> dict[str, int]:
