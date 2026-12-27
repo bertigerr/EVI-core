@@ -46,7 +46,8 @@ write_evi_app_launcher() {
     launcher=$1
     cat > "$launcher" <<'LAUNCHER'
 #!/bin/sh
-# Single-command launcher for EVI: starts `evi up --ui` + EVI-ui Active Space and opens the browser.
+# Single-command launcher for EVI: starts full EVI (`evi-app-agent up --ui` when installed,
+# or `evi up --ui` with --core) + EVI-ui Active Space and opens the browser.
 set -eu
 
 action="start"
@@ -54,6 +55,7 @@ profile_flag=""
 home_dir=""
 workspace_dir=""
 agent_mode=""
+core_mode=""
 api_port=""
 explicit_api_port=""
 ui_port=""
@@ -69,6 +71,7 @@ while [ $# -gt 0 ]; do
         --personal) profile_flag="--personal"; shift ;;
         --work) profile_flag="--work"; shift ;;
         --agent) agent_mode=1; shift ;;
+        --core) core_mode=1; shift ;;
         --home)
             [ $# -ge 2 ] || { echo "Missing value for --home" >&2; exit 2; }
             home_dir=$2; shift 2 ;;
@@ -85,15 +88,15 @@ while [ $# -gt 0 ]; do
         --verbose) verbose_flag="--verbose"; shift ;;
         -h|--help)
             cat <<'EOF'
-Usage: evi-app [start|stop|restart|status] [--personal | --work | --home DIR]
-               [--agent] [--workspace DIR] [--api-port PORT] [--ui-port PORT]
-               [--no-open] [--verbose]
+Usage: evi [start|stop|restart|status] [--personal | --work | --home DIR]
+           [--workspace DIR] [--core | --agent] [--api-port PORT] [--ui-port PORT]
+           [--no-open] [--verbose]
 
-Starts the local EVI core daemon (`evi up --ui`, or `evi-app-agent up --ui` with --agent)
-and the Active Space web UI together, opens the browser automatically (including Windows
-browser from WSL2), and stops both cleanly on Ctrl+C or terminal close (SIGHUP). Re-running
-`evi-app` safely replaces any previous background EVI service or paused (Ctrl+Z) session
-for the same profile.
+Starts the full local EVI runtime (`evi-app-agent up --ui` when installed, or bare
+`evi up --ui` with --core) and the Active Space web UI together, opens the browser
+automatically (including Windows browser from WSL2), and stops both cleanly on Ctrl+C
+or terminal close (SIGHUP). Re-running `evi` / `evi-app` safely replaces any previous
+background EVI service or paused (Ctrl+Z) session for the same profile.
 EOF
             exit 0 ;;
         *)
@@ -102,8 +105,22 @@ EOF
     esac
 done
 
+if [ -n "$core_mode" ] && [ -n "$agent_mode" ]; then
+    echo "Error: --core and --agent cannot be combined." >&2
+    exit 2
+fi
+
 bin_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ -n "$agent_mode" ]; then
+if [ -n "$core_mode" ]; then
+    evi_bin="$bin_dir/evi"
+    if [ ! -x "$evi_bin" ]; then
+        evi_bin=$(command -v evi || true)
+    fi
+    if [ -z "$evi_bin" ] || [ ! -x "$evi_bin" ]; then
+        echo "Error: evi binary not found. Re-run the installer." >&2
+        exit 1
+    fi
+elif [ -n "$agent_mode" ]; then
     evi_bin="${EVI_BIN:-$bin_dir/evi-app-agent}"
     if [ ! -x "$evi_bin" ]; then
         evi_bin=$(command -v evi-app-agent || true)
@@ -112,8 +129,16 @@ if [ -n "$agent_mode" ]; then
         echo "Error: evi-app-agent not found. Re-run the installer without --skip-agent." >&2
         exit 1
     fi
+elif [ -n "${EVI_BIN:-}" ]; then
+    evi_bin="$EVI_BIN"
+    if [ ! -x "$evi_bin" ]; then
+        echo "Error: EVI_BIN is not executable: $evi_bin" >&2
+        exit 1
+    fi
+elif [ -x "$bin_dir/evi-app-agent" ]; then
+    evi_bin="$bin_dir/evi-app-agent"
 else
-    evi_bin="${EVI_BIN:-$bin_dir/evi}"
+    evi_bin="$bin_dir/evi"
     if [ ! -x "$evi_bin" ]; then
         evi_bin=$(command -v evi || true)
     fi
@@ -122,11 +147,11 @@ else
         exit 1
     fi
 fi
-if [ -n "$workspace_dir" ] && [ -z "$agent_mode" ]; then
+if [ -n "$workspace_dir" ]; then
     case "$(basename -- "$evi_bin")" in
         *agent*) ;;
         *)
-            echo "Error: --workspace requires --agent (or EVI_BIN pointing to evi-app-agent)." >&2
+            echo "Error: --workspace requires EVI-agent (omit --core or reinstall without --skip-agent)." >&2
             exit 2 ;;
     esac
 fi
@@ -908,12 +933,8 @@ install_evi() {
             "${EVI_WORKSTATION_DIR:-$HOME/.local/share/evi/workstation}"
     fi
     if [ -x "$bin/evi-app" ]; then
-        printf 'Start/restart Web UI now:  "%s/evi-app"\n' "$bin"
-        if [ -x "$bin/evi-agent" ]; then
-            printf 'Commands:  evi-app  |  evi-app --agent  |  evi-app stop  |  evi-app status  |  evi  |  evi-agent\n'
-        else
-            printf 'Commands:  evi-app  |  evi-app stop  |  evi-app status  |  evi (terminal)\n'
-        fi
+        printf 'Start/restart EVI now:  "%s/evi"\n' "$bin"
+        printf 'Commands:  evi  |  evi stop  |  evi status  |  evi --work  |  evi chat  (alias: evi-app)\n'
     else
         printf 'Open a new terminal and run: evi\nOr start now: "%s/evi"\n' "$bin"
     fi

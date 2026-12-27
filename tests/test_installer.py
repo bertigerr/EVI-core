@@ -38,6 +38,62 @@ def test_install_sh_syntax() -> None:
     assert res.returncode == 0, res.stderr
 
 
+def test_evi_cli_app_delegation_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from evi_adapters.cli import _find_evi_app, _is_app_invocation
+
+    for app_argv in (
+        [],
+        ["--personal"],
+        ["--work"],
+        ["--core"],
+        ["--agent"],
+        ["--workspace", str(tmp_path / "ws")],
+        ["stop"],
+        ["status", "--work"],
+        ["restart", "--no-open", "--api-port", "7710", "--ui-port", "8790"],
+    ):
+        assert _is_app_invocation(app_argv), f"Expected app delegation for {app_argv!r}"
+
+    for cli_argv in (
+        ["--help"],
+        ["-h"],
+        ["--version"],
+        ["chat"],
+        ["--work", "chat"],
+        ["up", "--ui"],
+        ["--personal", "up", "--ui"],
+        ["diagnose"],
+        ["init"],
+        ["setup"],
+        ["--workspace"],  # missing required flag value
+    ):
+        assert not _is_app_invocation(cli_argv), f"Unexpected app delegation for {cli_argv!r}"
+
+    bin_dir = tmp_path / "bin"
+    ui_dir = tmp_path / "ui"
+    bin_dir.mkdir()
+    ui_dir.mkdir()
+    evi_prog = bin_dir / "evi"
+    evi_app = bin_dir / "evi-app"
+    evi_prog.write_text("#!/bin/sh\n", encoding="utf-8")
+    evi_app.write_text("#!/bin/sh\n", encoding="utf-8")
+    evi_app.chmod(0o755)
+    (ui_dir / "serve.py").write_text("# ui\n", encoding="utf-8")
+
+    monkeypatch.setenv("EVI_UI_DIR", str(ui_dir))
+    monkeypatch.delenv("EVI_NO_APP", raising=False)
+    assert _find_evi_app([], prog=str(evi_prog)) == evi_app
+    assert _find_evi_app([], prog=str(bin_dir / "pytest")) is None
+
+    monkeypatch.setenv("EVI_NO_APP", "1")
+    assert _find_evi_app([], prog=str(evi_prog)) is None
+    monkeypatch.delenv("EVI_NO_APP", raising=False)
+
+    (ui_dir / "serve.py").unlink()
+    assert _find_evi_app([], prog=str(evi_prog)) is None
+    assert _find_evi_app(["stop"], prog=str(evi_prog)) == evi_app
+
+
 def test_bundle_keeps_skill_entrypoints_but_excludes_ui_dev_scripts(tmp_path: Path) -> None:
     """Exercise both packers even in CI without sibling repositories."""
     ui = tmp_path / "ui"
@@ -133,14 +189,14 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         assert lenv_res.returncode == 0
         assert "export EVI_BIN=" in lenv_res.stdout and "evi-app-agent" in lenv_res.stdout
         bad_ws = subprocess.run(
-            [str(evi_app), "--workspace", str(tmp_path / "ws"), "--no-open"],
+            [str(evi_app), "--core", "--workspace", str(tmp_path / "ws"), "--no-open"],
             env=env,
             capture_output=True,
             text=True,
             timeout=15,
         )
         assert bad_ws.returncode == 2
-        assert "--workspace requires --agent" in bad_ws.stderr
+        assert "--workspace requires EVI-agent" in bad_ws.stderr
     assert (ui_installed / "serve.py").is_file()
     assert (ui_installed / "index.html").is_file()
     assert not (ui_installed / ".git").exists()
@@ -154,12 +210,12 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         assert not (ws_installed / "workstation.toml").exists()
         assert not (ws_installed / "tests").exists()
 
-    # Launch both core API and Active Space UI via single command `evi-app`.
+    # Launch full EVI (EVI-agent + EVI-core + Active Space UI) directly via `evi`!
     api_port = _free_port()
     ui_port = _free_port()
     evi_home = fake_home / ".evi"
     proc = subprocess.Popen(
-        [str(evi_app), "--no-open", "--api-port", str(api_port), "--ui-port", str(ui_port)],
+        [str(evi_bin), "--no-open", "--api-port", str(api_port), "--ui-port", str(ui_port)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -217,6 +273,26 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
             assert wb_resp.status == 200
             wb_ids = [w["id"] for w in wb_payload["workbenches"]]
             assert "workstation" in wb_ids
+        if agent_dir is not None:
+            # Plain `evi` must launch EVI-agent by default (exposed via /api/v1/security -> agent).
+            tok = (evi_home / "runtime" / "ui.token").read_text(encoding="utf-8").strip()
+            conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=3.0)
+            conn.request("GET", "/api/v1/security", headers={"Authorization": f"Bearer {tok}"})
+            sec_resp = conn.getresponse()
+            sec_payload = json.loads(sec_resp.read().decode("utf-8"))
+            conn.close()
+            assert sec_resp.status == 200
+            assert isinstance(sec_payload.get("agent"), dict)
+            assert "native_cli" in sec_payload["agent"]
+            # `evi status` delegates cleanly to evi-app.
+            st_evi = subprocess.run(
+                [str(evi_bin), "status", "--api-port", str(api_port), "--ui-port", str(ui_port)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert st_evi.returncode == 0, st_evi.stdout + st_evi.stderr
     finally:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -230,7 +306,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             assert s.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} still open after evi-app stop"
 
-    # When EVI-agent is bundled, `evi-app --agent --workspace ...` launches Agent + UI and stops cleanly.
+    # When EVI-agent is bundled, `evi --workspace ...` launches Agent + UI and `evi stop` stops cleanly.
     if agent_dir is not None:
         agent_ws = tmp_path / "agent-ws"
         agent_ws.mkdir()
@@ -238,8 +314,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         agent_ui_port = _free_port()
         agent_proc = subprocess.Popen(
             [
-                str(evi_app),
-                "--agent",
+                str(evi_bin),
                 "--workspace",
                 str(agent_ws),
                 "--no-open",
@@ -256,7 +331,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
         try:
             _wait_for_ports(agent_api_port, agent_ui_port, agent_proc)
             st = subprocess.run(
-                [str(evi_app), "status", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
+                [str(evi_bin), "status", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -264,7 +339,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
             )
             assert st.returncode == 0, st.stdout + st.stderr
             stop_agent = subprocess.run(
-                [str(evi_app), "stop", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
+                [str(evi_bin), "stop", "--api-port", str(agent_api_port), "--ui-port", str(agent_ui_port)],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -278,7 +353,7 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
                 agent_proc.wait(timeout=5)
         for port in (agent_api_port, agent_ui_port):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                assert s.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} leaked after evi-app --agent stop"
+                assert s.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} leaked after evi stop"
 
 
 def _wait_for_ports(api_port: int, ui_port: int, proc: subprocess.Popen[str], timeout: float = 20.0) -> None:

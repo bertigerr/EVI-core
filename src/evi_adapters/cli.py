@@ -86,7 +86,14 @@ def _add_node_flags(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="evi", description="EVI supervisor CLI")
+    parser = argparse.ArgumentParser(
+        prog="evi",
+        description=(
+            "EVI CLI. Running `evi` with no subcommand (or `evi start|stop|restart|status`) "
+            "launches the full local EVI stack (EVI-agent + EVI-core + Active Space Web UI) "
+            "when installed, or falls back to terminal chat/setup."
+        ),
+    )
     parser.add_argument("--version", action="version", version=f"evi {__version__}")
     top_node = parser.add_mutually_exclusive_group()
     top_node.add_argument(
@@ -1495,9 +1502,57 @@ def _setup(
     return target_home
 
 
+_APP_ACTIONS = frozenset({"start", "stop", "restart", "status"})
+_APP_VALUE_FLAGS = frozenset({"--home", "--workspace", "--api-port", "--ui-port"})
+_APP_BOOL_FLAGS = frozenset({
+    "--personal", "--work", "--agent", "--core", "--no-open", "--verbose", "--stop", "--restart", "--status",
+})
+
+
+def _is_app_invocation(words: Sequence[str]) -> bool:
+    """Return True when argv targets the full EVI launcher (`evi` / `evi stop` / `evi --work`, etc.)."""
+    i = 0
+    n = len(words)
+    while i < n:
+        tok = words[i]
+        if tok in _APP_ACTIONS or tok in _APP_BOOL_FLAGS:
+            i += 1
+        elif tok in _APP_VALUE_FLAGS:
+            if i + 1 >= n:
+                return False
+            i += 2
+        else:
+            return False
+    return True
+
+
+def _find_evi_app(words: Sequence[str], *, prog: str | None = None) -> Path | None:
+    """Locate sibling `evi-app` installed alongside `evi` when Active Space UI is present."""
+    if os.environ.get("EVI_NO_APP") == "1":
+        return None
+    raw_prog = sys.argv[0] if prog is None else prog
+    if not raw_prog:
+        return None
+    prog_path = Path(raw_prog)
+    if prog_path.name != "evi":
+        return None
+    candidate = prog_path.parent / "evi-app"
+    if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+        return None
+    ui_dir = Path(os.environ.get("EVI_UI_DIR") or (Path.home() / ".local" / "share" / "evi" / "ui"))
+    is_stop_or_status = any(w in {"stop", "status", "--stop", "--status"} for w in words)
+    if not is_stop_or_status and not (ui_dir / "serve.py").is_file():
+        return None
+    return candidate
+
+
 def _run(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     words = list(sys.argv[1:] if argv is None else argv)
+    if argv is None and _is_app_invocation(words):
+        app_bin = _find_evi_app(words)
+        if app_bin is not None:
+            os.execv(str(app_bin), [str(app_bin), *words])  # noqa: S606
     if (not words or words in (["--work"], ["--personal"])) and sys.stdin.isatty():
         pre_profile = "work" if words == ["--work"] else "personal" if words == ["--personal"] else None
         home = resolve_evi_home(None, profile=pre_profile)
