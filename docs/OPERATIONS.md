@@ -16,7 +16,7 @@ From the directory containing the release files, verify the checksums, then inst
 sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./evi_core-1.1.0-py3-none-any.whl
+python -m pip install --no-index --no-deps ./evi_core-1.2.0-py3-none-any.whl
 evi --version
 evi init
 ```
@@ -182,3 +182,57 @@ Operational guarantees:
 Configure `[channels.telegram]` with `enabled = true`, the owner's positive `allowed_user_id` and a private `bot_token_ref`. Launch `evi up` or its Telegram-required variant `evi telegram`. Use a dedicated bot and private chat. Only updates with matching sender and chat IDs are accepted. A node pins its first Telegram owner. Create a separate home for a different owner.
 
 Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers sent chunks. If an acknowledgement is lost, only that delivery is held. Polling can advance past its recorded input without repeating the job. Inspect `evi reconcile` locally, even while the service is running. Select any held item with `--owner USER --event EVENT --proof PROOF`. Add `--decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Review holds before reconnecting a restored channel.
+
+## Model request recovery (1.3)
+
+API-key routes (Gemini, Anthropic, OpenAI-compatible) get at most three attempts per
+generation and recipient, sharing the request deadline. Transport failures, incomplete
+SSE, recognized overload events and HTTP 429/500/502/503/504 are retryable. Authentication,
+authorization, cancellation and malformed tool arguments are not. Retries use jittered
+exponential backoff and honor Retry-After (seconds or HTTP date); a delay that does not
+fit the deadline stops the request. Three consecutive transient failures open the
+in-memory circuit for 30 seconds; a longer final server cooldown takes precedence
+(up to one day). One probe is admitted after cooldown. ChatGPT plan calls remain single-shot.
+
+A retry regenerates the request; it does not resume a provider's token cursor.
+Only the first attempt streams live. Later attempts start with empty parser state.
+A successful retry may extend the displayed text only if it matches the exact prefix.
+Divergence stops the turn without executing the regenerated tools. No failed attempt's
+tool fragments are carried forward. The kernel reserves budget per attempt; a lost
+response may still be billable and remains held for reconciliation.
+
+The owner checkpoints an active user message before generation, using the existing
+active epoch plus a digest in SQLite. On restart the service can resume that event once
+within 15 minutes, provided the same input, recipient and conversation are present.
+Before any tool runs, the checkpoint is invalidated. After successful tool results
+are saved, recovery can only generate an answer from those results, not run more tools.
+An in-flight tool, changed snapshot or ambiguous result is not replayed. A normal error
+or cancellation is not a restart: exhausted requests are reported, not retried forever.
+Within a turn EVI also stops identical confirmed or uncertain dispatches of shell,
+skill, spawn, state-write, mutating worker-control and external egress tools, even with
+different call IDs. This is not an exactly-once guarantee for a remote system, different
+arguments, or a new message.
+
+### Optional API-key failover
+
+Disabled unless explicitly configured in kernel.toml. Only enable for a recipient
+authorized to see the entire ROOT context, including history, memory and tool results.
+Use a dedicated environment variable visible to the owner, not a literal key.
+The backup must support the configured context and output limits and the same trust tier.
+It cannot cross the loopback boundary or be used with a ChatGPT plan.
+
+```toml
+[failover]
+enabled = true
+provider = "openai_compat"
+model = "replace-with-authorized-model"
+base_url = "https://gateway.example.invalid/v1"
+api_key_ref = "env://EVI_BACKUP_API_KEY"
+```
+
+With the owner stopped, inspect the new recipient with `evi context` and authorize a
+**fresh epoch** before restarting. Adding, removing or changing the backup (including
+its credential) changes the recipient binding. Only ROOT may fail over, on transient
+failure before any visible deltas and within the original time budget. The backup gets
+its own egress check and metering; opaque provider signatures and cache IDs are not
+forwarded. A fallback is logged and does not change the default provider.

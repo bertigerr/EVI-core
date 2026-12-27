@@ -118,3 +118,34 @@ Run `evi workbench check <path>` (or `--json`) before mounting or committing cha
 2. Symlink hygiene and `SKILL.md` / `skill.toml` strict validation for every skill.
 3. Python AST audit (`eval`/`exec`/`ctypes`/`shell=True` rejected; stdlib + `evi_tool` enforced for offline skills).
 4. Live offline `bwrap` execution of every `smoke.json` case (including `inbox_files` and `expect_outbox_files` validated through the kernel `/outbox` rules).
+
+### Retaining regression checks
+
+When replacing a skill, both `skill_patch` and `skill_distill` keep the installed
+`smoke.json` cases first and append new checks. Matching names do not override tests;
+identical checks with different labels count once when adding proposals. The compiler
+receives the available slot count, not the installed suite. Use synthetic, secret-free
+fixtures: installed checks live in the workbench, **not** in a private vault.
+
+```json
+{"cases": [
+  {"name": "healthy", "args": ["ready"], "expected_exit_code": 0, "expect_output_equals": "UP"}
+]}
+```
+
+`expect_output_equals` checks the kernel's captured text (stdout and stderr combined,
+outer whitespace stripped, secrets scrubbed), not raw bytes. Unlike a substring check,
+`UP` does not match `UP or DOWN`. The two substring lists `expect_stdout_contains`
+and `expect_stdout_not_contains`, `inbox_files` (filename to text), and
+`expect_outbox_files` (filenames) are also supported. Use an integer exit code
+(default 0), string arguments and string assertions. Unsupported case fields and
+over-limit suites fail rather than being ignored: up to 16 cases, 64 arguments
+and 16 entries per assertion list. If full, review and consolidate equivalent
+cases locally before requesting another repair. Each case has a 30-second timeout.
+
+Replacing an installed suite requires a passing `evi skill test <workbench>/<skill>`
+even for offline approval. A modified draft or changed installed skill files invalidate
+the receipt. Regenerate the draft if the installed suite changed, or if an older
+draft does not retain it. Review changes and approve explicitly. First-time offline
+installation without prior tests still permits manual approval. A passing test is
+evidence for these cases, not a guarantee about unseen inputs or other workspace data.

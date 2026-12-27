@@ -929,7 +929,7 @@ def _filter_ui_errors(lines: list[str]) -> list[str]:
     return _bound_lines(matched)
 
 
-def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
+def _collect_diagnostics(rt: KernelRuntime, skill_executors: Mapping[str, str]) -> dict[str, Any]:
     from evi_adapters import bug_report, operator
 
     cfg = rt.config
@@ -953,18 +953,23 @@ def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
                 "status": str(status or ""),
             })
         op_rows = rt.db.conn.execute(
-            "SELECT id, run_id, kind, recipient, status, at FROM operations "
-            "WHERE status IN ('failed', 'unknown') ORDER BY id DESC LIMIT 10"
+            "SELECT o.id, o.run_id, o.kind, o.recipient, o.status, o.at, c.executor "
+            "FROM operations o LEFT JOIN charges c ON c.op = o.id "
+            "WHERE o.status IN ('failed', 'unknown') ORDER BY o.id DESC LIMIT 10"
         ).fetchall()
-        for o_id, r_id, kind, recipient, status, at in op_rows:
-            recent_failed_ops.append({
+        for o_id, r_id, kind, recipient, status, at, executor in op_rows:
+            operation: dict[str, Any] = {
                 "op_id": int(o_id),
                 "run_id": int(r_id) if isinstance(r_id, int) else None,
                 "kind": str(kind or ""),
                 "recipient": str(recipient or ""),
                 "status": str(status or ""),
                 "at": str(at or ""),
-            })
+            }
+            # Preflight failures have no charge. Never infer a target from adjacent runs or logs.
+            if kind == "skill_run" and executor in skill_executors:
+                operation["skill_ref"] = skill_executors[executor]
+            recent_failed_ops.append(operation)
     except sqlite3.Error as exc:
         recent_failed_ops.append({"error": f"sqlite query failed: {type(exc).__name__}"})
 
@@ -1017,7 +1022,9 @@ def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
             },
             "bwrap": {"status": caps["bwrap"], "detail": caps["bwrap_detail"]},
             "workstation_connectors": live["workstation_connectors"],
-            **_collect_diagnostics(rt),
+            **_collect_diagnostics(rt, {
+                "skill:" + sk["ref"]: sk["ref"] for sk in live["skills"] if sk["policy"] == "allow"
+            }),
             "repair_workflow": {
                 "level_1_config_and_connectors": (
                     "Fix connector URLs, credentials, permissions, and broker grants via Settings (Ctrl+K) -> "
