@@ -117,7 +117,11 @@ def run_cases(
                 if rc != item["expected_exit_code"]:
                     failures.append(f"exit_code={rc} (expected {item['expected_exit_code']})")
                 if "expect_output_equals" in item and output != item["expect_output_equals"]:
-                    failures.append("captured output did not match exactly")
+                    expected = item["expect_output_equals"]
+                    if expected != expected.strip():
+                        failures.append("exact expectation has outer whitespace; captured output is stripped")
+                    else:
+                        failures.append("captured output did not match exactly")
                 for needle in item["expect_stdout_contains"]:
                     if needle not in output:
                         failures.append(f"missing expected substring: {needle!r}")

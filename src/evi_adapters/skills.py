@@ -49,6 +49,13 @@ _ALLOWED_SDK_IMPORTS = frozenset({"evi_tool"})
 _NET_IMPORTS = frozenset({"urllib", "http", "socket", "ssl", "imaplib", "smtplib", "ftplib", "poplib", "xmlrpc"})
 _FS_WRITE_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "replace", "rename"})
 
+_SMOKE_GUIDANCE = """
+Installed tests are retained locally. Propose only additional tests within available_smoke_cases.
+For deterministic output prefer the optional "expect_output_equals" string to substring assertions.
+The runner combines stdout and stderr and strips outer whitespace BEFORE checking. For print("UP")
+expect exactly "UP" with NO trailing newline. Never add whitespace to the expected text.
+"""
+
 _DISTILL_SYSTEM_PROMPT = """You are the deterministic skill compiler for EVI.
 Convert a repeated workflow (from scrubbed verbose traces, task traces, or a clear goal) into a compact,
 self-contained, deterministic Python 3.12 standard-library skill.
@@ -78,7 +85,7 @@ Hard rules:
 5. smoke_cases MUST contain at least one real functional offline test case (for example default invocation over
    `/work` or representative non-help arguments). A smoke suite with only `--help`/`-h` is rejected.
 6. Keep script_py concise and focused so the JSON output stays compact and valid.
-"""
+""" + _SMOKE_GUIDANCE
 
 _PATCH_SYSTEM_PROMPT = """You are the deterministic skill repair compiler for EVI.
 Diagnose and fix a concrete bug in an EXISTING deterministic Python 3.12 standard-library skill
@@ -104,10 +111,9 @@ Hard rules:
    from existing SKILL.md and skill.toml unless the fix explicitly requires correcting them.
 2. script_py MUST use Python 3.12 standard library ONLY (plus optional `import evi_tool` Micro-SDK helpers;
    zero third-party imports). NEVER use shell=True, os.system, os.popen, eval, or exec.
-3. Installed tests are retained locally. Propose only additional tests, including a non-help regression
-   case for the fix. For deterministic output, prefer "expect_output_equals" (captured text) to a substring.
+3. Include at least one concrete non-help regression test for the fix.
 4. Keep output deterministic and secret-free. Exit 0 on success and non-zero with clear stderr on error.
-"""
+""" + _SMOKE_GUIDANCE
 
 
 def staging_skills_dir(home: Path) -> Path:

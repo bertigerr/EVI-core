@@ -731,10 +731,14 @@ def test_staged_smoke_enforces_sdk_inbox_and_outbox_checks(
     prior = {"inbox_files": {"x.txt": "UP"}, "expect_output_equals": "UP", "expect_outbox_files": ["y.txt"]}
     (installed / "smoke.json").write_text(json.dumps({"cases": [prior]}))
     code = "import sys\nfrom pathlib import Path\nprint('ok' if sys.argv[1:] else Path('/inbox/x.txt').read_text())"
-    llm = _repair_model(code, {"args": ["other"], "expect_output_equals": "ok"})
+    llm = _repair_model(
+        code, {"args": ["other"], "expect_output_equals": "ok"},
+        {"args": ["newline"], "expect_output_equals": "ok\n"},
+    )
     with KernelRuntime.open(home, llm=llm) as rt:
         report = skills.patch_skill(rt.config, workbench="proj", name="status", symptom="Wrong status", llm=llm)
-        first, second = report["smoke_test"]["cases"]
+        first, second, padded = report["smoke_test"]["cases"]
+        assert not padded["passed"] and "outer whitespace" in padded["failures"][0]
         assert first["output"] == "UP" and second["passed"]
         assert first["failures"] == ["missing expected outbox file 'y.txt'"]
         with pytest.raises(ValueError, match="skill test"):
