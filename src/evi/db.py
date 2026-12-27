@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS inbox_queue (
     event_type TEXT NOT NULL, payload TEXT NOT NULL, status TEXT DEFAULT 'PENDING', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_status_prio ON inbox_queue(status, priority, id);
+CREATE TABLE IF NOT EXISTS turn_checkpoints (
+    event_id INTEGER PRIMARY KEY REFERENCES inbox_queue(id), fingerprint TEXT NOT NULL,
+    tools INTEGER NOT NULL, created REAL NOT NULL, resumed INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS event_log (
     event_id INTEGER REFERENCES inbox_queue(id), role TEXT NOT NULL, ui_id INTEGER UNIQUE REFERENCES ui_log(id),
     PRIMARY KEY(event_id,role)
@@ -217,6 +221,7 @@ class KernelDB:
                 "INSERT INTO deliveries(event_id,target,body) VALUES(?,?,?)",
                 (event_id, target, self.scrub_fn(body) if self.scrub_fn else body),
             )
+            self.conn.execute("DELETE FROM turn_checkpoints WHERE event_id=?", (event_id,))
             self.conn.execute("UPDATE inbox_queue SET status='DONE',payload='' WHERE id=?", (event_id,))
 
     def recover(self) -> None:
@@ -229,7 +234,13 @@ class KernelDB:
             self.conn.execute("UPDATE charges SET state='held' WHERE state IN ('reserved','sent')")
             self.conn.execute("UPDATE operations SET status='unknown' WHERE status='intent'")
             self.conn.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
-            self.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE status='PROCESSING'")
+            # A ready checkpoint only authorizes resuming the model step, never a syscall.
+            self.conn.execute(
+                "UPDATE inbox_queue SET status='DISPATCHING' WHERE status='PROCESSING' AND id IN "
+                "(SELECT event_id FROM turn_checkpoints WHERE resumed=1)")
+            self.conn.execute(
+                "UPDATE inbox_queue SET status='PENDING' WHERE status='PROCESSING' OR "
+                "(status='DISPATCHING' AND id IN (SELECT event_id FROM turn_checkpoints WHERE resumed=0))")
         for done in self.conn.execute(
             "SELECT q.id,u.channel,u.content FROM inbox_queue q JOIN event_log e ON e.event_id=q.id "
             "JOIN ui_log u ON u.id=e.ui_id WHERE e.role='assistant' AND q.status IN ('PENDING','DISPATCHING')"
@@ -487,6 +498,7 @@ class KernelDB:
 
     def complete_inbox(self, event_ids: Sequence[int]) -> None:
         if event_ids:
+            self.conn.executemany("DELETE FROM turn_checkpoints WHERE event_id=?", [(eid,) for eid in event_ids])
             self.conn.executemany(
                 "UPDATE inbox_queue SET status = 'DONE', payload = '' WHERE id = ?", [(eid,) for eid in event_ids])
             self.conn.commit()

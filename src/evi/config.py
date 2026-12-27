@@ -262,6 +262,7 @@ class KernelConfig:
     security: SecurityConfig = SecurityConfig()
     decision: DecisionConfig = DecisionConfig()
     ui: UIConfig = UIConfig()
+    failover: RootConfig | None = None
 
     def effective_recipient_tier(self) -> str:
         """Resolve recipient trust tier, treating loopback ROOT endpoints as local."""
@@ -280,7 +281,18 @@ class KernelConfig:
         identity = root.chatgpt_session.stem if root.chatgpt_session else resolve_secret_ref(
             root.api_key_ref, required=False)
         binding = ("recipient-v2", root.provider, root.model, root.base_url, identity)
-        return hashlib.sha256(repr(binding).encode()).hexdigest()
+        primary = hashlib.sha256(repr(binding).encode()).hexdigest()
+        if self.failover is None:
+            return primary
+        # A new fallback is a new audience. Existing epochs require fresh authorization.
+        return hashlib.sha256(f"paired-v1:{primary}:{self.failover_recipient()}".encode()).hexdigest()
+
+    def failover_recipient(self) -> str:
+        root = self.failover
+        if root is None:
+            raise ValueError("No failover configured")
+        key = resolve_secret_ref(root.api_key_ref, required=False)
+        return hashlib.sha256(repr(("backup-v1", root.provider, root.model, root.base_url, key)).encode()).hexdigest()
 
     @classmethod
     def load(cls, home: Path | str | None = None) -> KernelConfig:
@@ -313,6 +325,11 @@ class KernelConfig:
             str(root_tb.get("base_url", "")),
             allow_insecure_http=allow_insecure_http,
         )
+        backup = _as_table(raw.get("failover"))
+        if backup.get("enabled") is True and backup.get("api_key_ref") == root_tb.get(
+            "api_key_ref", "env://EVI_ROOT_API_KEY"
+        ):
+            raise ValueError("Failover requires a separate key reference")
         session = None
         if provider == "chatgpt":
             account = str(root_tb.get("chatgpt_account", ""))
@@ -410,7 +427,33 @@ class KernelConfig:
             ),
             decision=_parse_decision_config(raw.get("decision")),
             ui=_parse_ui_config(raw.get("ui")),
+            failover=_parse_failover(raw.get("failover"), provider, base_url, ctx_win, max_output, home),
         )
+
+def _parse_failover(
+    raw: object, primary: str, primary_url: str, window: int, output: int, home: Path,
+) -> RootConfig | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or type(raw.get("enabled")) is not bool:
+        raise ValueError("failover.enabled must be a boolean")
+    if not raw["enabled"]:
+        return None
+    if primary == "chatgpt" or raw.get("provider") not in ("gemini", "anthropic", "openai_compat"):
+        raise ValueError("Failover is for API providers only")
+    if set(raw) != {"enabled", "provider", "model", "base_url", "api_key_ref"} or not all(
+        isinstance(raw[k], str) for k in ("model", "base_url", "api_key_ref")
+    ):
+        raise ValueError("Set failover provider, model, base_url and api_key_ref explicitly")
+    url = validate_endpoint_url(raw["base_url"])
+    if (urlsplit(url).hostname in _LOOPBACK_HOSTS) != (urlsplit(primary_url).hostname in _LOOPBACK_HOSTS):
+        raise ValueError("Failover cannot cross the loopback boundary")
+    ref = raw["api_key_ref"]
+    if not raw["model"].strip() or not re.fullmatch(r"env://[A-Za-z_][A-Za-z0-9_]*", ref):
+        raise ValueError("Set failover.model and a dedicated env:// key reference")
+    return RootConfig(provider=raw["provider"], model=raw["model"].strip(), base_url=url, api_key_ref=ref,
+                      context_window_tokens=window, max_output_tokens=output, home=home)
+
 
 @dataclass(frozen=True, slots=True)
 class InitReport:
@@ -581,7 +624,7 @@ def validate_endpoint_url(raw: str, *, allow_insecure_http: bool = False) -> str
 def collect_node_secrets(cfg: KernelConfig, *, extra: Iterable[str] = ()) -> list[str]:
     """Collect all active node secrets (API key, Telegram token, ChatGPT OAuth, UI token)."""
     collected: list[str] = []
-    for ref in (cfg.root.api_key_ref, cfg.telegram.bot_token_ref):
+    for ref in (cfg.root.api_key_ref, cfg.telegram.bot_token_ref, cfg.failover.api_key_ref if cfg.failover else ""):
         try:
             if val := resolve_secret_ref(ref, required=False):
                 collected.append(val)

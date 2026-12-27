@@ -1,4 +1,4 @@
-# EVI (`evi`) — 1.2.0
+# EVI (`evi`) — 1.3.0
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [UI API](docs/UI_API.md) · [Tools & Skills](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 

@@ -1,6 +1,6 @@
 [project]
 name = "evi-core"
-version = "1.2.0"
+version = "1.3.0"
 description = "Minimalist Unix-style supervisor OS for long-lived AI assistants (Python 3.12+ stdlib, Zero Runtime Dependencies)."
 readme = "README.md"
 license = { file = "LICENSE" }
