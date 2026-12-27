@@ -26,6 +26,15 @@ EgressAction = Literal["ALLOW", "REDACT", "ASK", "LOCAL_ONLY", "BLOCK"]
 class LLMError(RuntimeError):
     """Raised when an LLM HTTP call fails or returns a malformed payload."""
 
+class TransientLLMError(LLMError):
+    """Retry budget exhausted before any visible output; eligible for authorized failover."""
+
+
+@runtime_checkable
+class AttemptAwareClient(Protocol):
+    def with_attempt_guard(self, guard: Callable[[], None]) -> LLMClient: ...
+
+
 class TurnCancelledError(LLMError):
     """Raised when the operator cancels an in-flight LLM turn."""
 

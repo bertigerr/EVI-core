@@ -280,7 +280,6 @@ class EpochMMU:
             bullets.append(f"- [{label}] {one_line}")
         if not bullets:
             return current_state
-        selected = bullets[-6:]
         base = current_state.strip()
         if _IDLE_DIGEST_START in base and _IDLE_DIGEST_END in base:
             before, _, rest = base.partition(_IDLE_DIGEST_START)
@@ -296,6 +295,15 @@ class EpochMMU:
         else:
             cleaned_lines = [ln for ln in base.splitlines() if ln.strip() != "- Node initialized."]
             base = "\n".join(cleaned_lines).strip()
+        # Reserve a separator, both delimiters and the heading before adding any bullets.
+        # Idle maintenance must never evict a saved fact or leave an unterminated digest.
+        room = MAX_GLOBAL_STATE_LINES - 1 - len(base.splitlines()) - 4
+        if room < 1:
+            # A compact previous digest may still fit without the blank separator.
+            if len(current_state.rstrip().splitlines()) < MAX_GLOBAL_STATE_LINES:
+                return current_state
+            return base + "\n"
+        selected = bullets[-min(room, 6):]
         digest_block = "\n".join([
             _IDLE_DIGEST_START,
             f"## Auto-Captured (Epoch {closed_epoch_id} idle rollover — fold into main state on next rotation)",

@@ -15,6 +15,7 @@ import shlex
 import stat
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
@@ -62,6 +63,7 @@ from evi.model import (
     ToolCall,
     ToolResult,
     ToolSpec,
+    TransientLLMError,
     TurnCancelledError,
 )
 from evi.procmgr import ProcessManager
@@ -238,6 +240,7 @@ class KernelExtensions:
     ) = None
     security_inspect: Callable[[KernelConfig], dict[str, Any]] | None = None
     security_update: Callable[[KernelConfig, Mapping[str, Any]], dict[str, Any]] | None = None
+    on_offline_result: Callable[[KernelRuntime, str, list[str], int, str], None] | None = None
 
 class RuntimeBusyError(RuntimeError):
     """Raised when another live KernelRuntime already holds the exclusive EVI_HOME lock."""
@@ -381,6 +384,7 @@ class KernelRuntime:
         try:
             self.config, self.db, self.llm = config, db, llm
             self.extensions = extensions or KernelExtensions()
+            self._backup_client: tuple[RootConfig, LLMClient] | None = None
             self._ext_tools = {ext.name: ext for ext in self.extensions.tools}
             self._registered_secrets: list[str] = []
             extra = collect_node_secrets(config)
@@ -620,11 +624,35 @@ class KernelRuntime:
 
     def complete(self, request: LLMRequest, task: str = "root", timeout: float = 120.0,
                  run: int = 0) -> LLMResponse:
-        client = self.llm
-        if isinstance(client, ConfiguredLLMClient):
-            if client.config != self.config.root:
-                raise ContextDenied("Client does not match configured recipient")
-            client = client.with_timeout(timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            return self._complete_on(request, task, timeout, run, self.llm, self.config.root, self.route)
+        except TransientLLMError:
+            backup = self.config.failover
+            factory = self.extensions.llm_factory
+            if (task != "root" or backup is None or factory is None or self._custom_llm
+                    or self.config.root.chatgpt_session or deadline - time.monotonic() <= 0.1):
+                raise
+            self.check_recipient()
+            if self._backup_client is None or self._backup_client[0] != backup:
+                self._backup_client = (backup, factory(backup))
+            # Opaque provider signatures are not portable across recipients.
+            clean = replace(request, messages=tuple(
+                replace(msg, tool_calls=tuple(replace(tc, thought_signature="") for tc in msg.tool_calls))
+                if msg.tool_calls else msg for msg in request.messages
+            ), cache_session_id=None)
+            logging.getLogger(__name__).warning("Primary unavailable; using authorized ROOT fallback")
+            result = self._complete_on(clean, task, deadline - time.monotonic(), run, self._backup_client[1],
+                                       backup, self.config.failover_recipient(), backup=True)
+            return replace(result, tool_calls=tuple(replace(tc, thought_signature="") for tc in result.tool_calls))
+
+    def _complete_on(
+        self, request: LLMRequest, task: str, timeout: float, run: int, client: LLMClient,
+        root: RootConfig, recipient: str, *, backup: bool = False,
+    ) -> LLMResponse:
+        deadline = time.monotonic() + timeout
+        if isinstance(client, ConfiguredLLMClient) and client.config != root:
+            raise ContextDenied("Client does not match configured recipient")
         if task == "root":
             self.check_recipient()
             run = self.run_id
@@ -639,8 +667,8 @@ class KernelRuntime:
                 background=False,
                 epoch_id=self.mmu.epoch_id,
                 run_id=run,
-                recipient_label=self.route,
-                cleared_digests=self._cleared_egress_digests(),
+                recipient_label=recipient,
+                cleared_digests=None if backup else self._cleared_egress_digests(),
             )
             if req_dec.action != "ALLOW":
                 raise EgressDenied(req_dec.action, req_dec.reason, approval_hash=req_dec.approval_hash)
@@ -661,18 +689,22 @@ class KernelRuntime:
                     raise EgressDenied(req_dec.action, req_dec.reason, approval_hash=req_dec.approval_hash)
             worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
             ceiling = meter.micros(worker[0]) if worker else None
-            budget_cfg = meter.policy(self.config.home)
-            op = db.intent(run, "model", json.dumps(asdict(request), ensure_ascii=False), self.route, task)
-            meter.reserve(db, op, budget_cfg, self.route, task_limit=ceiling)
-            try:
-                if task != "probe" and (db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
-                        or KernelConfig.load(self.config.home).recipient() != self.route):
+
+            def authorize() -> None:
+                if task != "probe" and (
+                    db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
+                    or KernelConfig.load(self.config.home).recipient() != self.route
+                ):
                     raise ContextDenied("Recipient changed before dispatch")
-            except Exception:
-                meter.cancel(db, op)
-                raise
-            meter.dispatch(db, op)
+                if time.monotonic() >= deadline:
+                    raise LLMError("LLM request deadline exceeded")
+
+            attempts = meter.ModelAttempts(db, self.config.home, run, request, recipient, task,
+                                           authorize, ceiling=ceiling)
+            if isinstance(client, ConfiguredLLMClient):
+                client = client.with_timeout(deadline - time.monotonic())
             try:
+                client = attempts.bind(client)
                 with self._cancel_lock:
                     cancel = self._cancel_turn if task == "root" else None
                 if task == "root" and (self.event_sink is not None or cancel is not None) and isinstance(
@@ -702,31 +734,9 @@ class KernelRuntime:
                 else:
                     result = client.complete(request)
             except BaseException:
-                meter.uncertain(db, op)
+                attempts.hold()
                 raise
-            usage = result.usage
-            rate_micros = (
-                meter.estimate_token_micros(
-                    budget_cfg,
-                    model=self.config.root.model,
-                    provider=self.config.root.provider,
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    cached_tokens=usage.cached_tokens,
-                    reasoning_tokens=usage.reasoning_tokens,
-                )
-                if usage.reported
-                else None
-            )
-            meter.settle(
-                db,
-                op,
-                units=usage.input_tokens + usage.output_tokens if usage.reported else None,
-                cached=usage.cached_tokens if usage.reported else None,
-                reasoning=usage.reasoning_tokens if usage.reported else None,
-                rate_micros=rate_micros,
-            )
-            db.outcome(op, "responded", self.scrubber.scrub(result.text))
+            attempts.finish(result.usage, root.provider, root.model, self.scrubber.scrub(result.text))
             if task == "probe":
                 db.finish_run(run, "completed", result.text)
             if worker:
@@ -1393,6 +1403,7 @@ class KernelRuntime:
                     reason_tag,
                 )
             with self.db.conn:
+                self.db.conn.execute("DELETE FROM turn_checkpoints WHERE event_id=?", (ev.id,))
                 self.db.conn.execute("UPDATE runs SET status='interrupted' WHERE id=? AND event_id=?",
                                      (self.run_id, ev.id))
             status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
@@ -1411,6 +1422,8 @@ class KernelRuntime:
                     message = "Turn cancelled by operator."
                 elif isinstance(exc, ContextDenied | EgressDenied | meter.BudgetError):
                     message = f"Error: {self.scrubber.scrub(str(exc))}"
+                elif isinstance(exc, TransientLLMError):
+                    message = "Model temporarily unavailable. No tools dispatched. Please try again later."
                 elif isinstance(exc, LLMError) and str(exc).startswith("LLM HTTP "):
                     message = f"Error: {self.scrubber.scrub(str(exc))}. Check provider settings and evi diagnose."
                 elif isinstance(exc, LLMError) and str(exc).startswith("Model hit max_output_tokens"):
@@ -1431,14 +1444,45 @@ class KernelRuntime:
             self.db.complete_inbox([ev.id])
         return turn
 
+    def _fingerprint(self, ev: InboxEvent) -> str:
+        # Bind to this exact saved dialog and payload, not just its last user text.
+        context = asdict(self.mmu.build_request(()))
+        return digest(json.dumps([ev.id, ev.payload, self.route, self.mmu.epoch_id, context], sort_keys=True))
+
+    def _resume_checkpoint(self, ev: InboxEvent) -> int | None:
+        with self.db.conn:
+            row = self.db.conn.execute(
+                "UPDATE turn_checkpoints SET resumed=1 WHERE event_id=? AND resumed=0 "
+                "RETURNING fingerprint,tools,created", (ev.id,)
+            ).fetchone()
+            if row is None:
+                return None
+            if row["tools"]:
+                self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (ev.id,))
+        if (self.mmu.input_event != ev.id or not 0 <= time.time() - row["created"] <= 900
+                or self._fingerprint(ev) != row["fingerprint"]):
+            raise LLMError("Stale or mismatched turn checkpoint; no replay")
+        return int(row["tools"])
+
+    def _checkpoint(self, ev: InboxEvent, tools: int) -> None:
+        if ev.priority != 1 or ev.event_type != "message" or self.config.root.chatgpt_session:
+            return
+        with self.db.conn:
+            self.db.conn.execute(
+                "INSERT OR REPLACE INTO turn_checkpoints(event_id,fingerprint,tools,created) VALUES(?,?,?,?)",
+                (ev.id, self._fingerprint(ev), tools, time.time()),
+            )
+
     def _mark_dispatch(self, eid: int) -> None:
         with self.db.conn:
+            self.db.conn.execute("DELETE FROM turn_checkpoints WHERE event_id=?", (eid,))
             self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (eid,))
 
-    def _answer(self, trace: _TurnTrace) -> LLMResponse | None:
+    def _answer(self, trace: _TurnTrace, *, answer_only: bool = False) -> LLMResponse | None:
         root = self.config.root
         for attempt in range(2):
-            request = self.mmu.build_request(self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL)
+            request = (self.mmu.build_request(()) if answer_only else
+                       self.mmu.build_request(self.active_tools(), session_rotate_tool=SESSION_ROTATE_TOOL))
             # Estimate the entire envelope, including schemas. Not an invoice or a hard token cap.
             size = len(json.dumps(asdict(request), ensure_ascii=False).encode())
             output_reserve = min(root.max_output_tokens, max(1, root.context_window_tokens // 2))
@@ -1500,6 +1544,7 @@ class KernelRuntime:
             trace.record("start", channel=reply_channel, model=self.db.model, event_type=ev.event_type)
             self._emit("turn_start", event_id=ev.id, epoch_id=self.mmu.epoch_id, channel=reply_channel)
             self.check_recipient()
+            resumed = self._resume_checkpoint(ev)
             prior = self.db.event_entry(ev.id, "user")
             if not prior and self.mmu.input_event != ev.id:
                 idle_rec = self.mmu.check_idle_ttl_rollover()
@@ -1549,7 +1594,11 @@ class KernelRuntime:
             ):
                 self._cleared_egress_digests().add(digest(self.mmu.zone_c[-1].content))
             oom_triggered = self.mmu.hard_oom_active
-            total_tools, rotated_to, reply_logged = 0, None, False
+            total_tools, rotated_to, reply_logged = resumed or 0, None, False
+            answer_only = bool(resumed)
+            can_checkpoint = resumed is None
+            if resumed is not None:
+                trace.record("resume", answer_only=answer_only, tools=resumed)
             final_reply = last_clean = last_substantive = ""
             failures: dict[tuple[str, str, object], tuple[str, int]] = {}
             confirmed, stopped, status = "none", "", "completed"
@@ -1559,7 +1608,9 @@ class KernelRuntime:
                 step_allowed = (
                     {"session_rotate"} if self.mmu.hard_oom_active else {t.name for t in self.active_tools()}
                 )
-                resp = self._answer(trace)
+                if can_checkpoint:
+                    self._checkpoint(ev, total_tools)
+                resp = self._answer(trace, answer_only=answer_only)
                 if resp is None:
                     stopped = "context window exceeded; shorten the input or rotate locally"
                     break
@@ -1572,7 +1623,7 @@ class KernelRuntime:
                 if not calls and not last_clean and not cancel_ev.is_set():
                     trace.record("empty_response_retry", step=_step, stop_reason=resp.stop_reason)
                     self._release_wal_before_io()
-                    retry_resp = self._answer(trace)
+                    retry_resp = self._answer(trace, answer_only=answer_only)
                     if retry_resp is not None:
                         resp = retry_resp
                         trace.record("response", response=resp)
@@ -1582,6 +1633,10 @@ class KernelRuntime:
                             json.loads(self.scrubber.scrub(json.dumps(tc.arguments, ensure_ascii=False))),
                             tc.thought_signature,
                         ) for tc in resp.tool_calls)
+                if cancel_ev.is_set():
+                    raise TurnCancelledError("Turn cancelled by operator")
+                if answer_only and calls:
+                    raise LLMError("Recovered turn cannot dispatch additional tools")
                 if self.owner == "cli:chat" and any(tc.name == "proc_spawn" for tc in calls):
                     raise LLMError("Start evi up before delegating work")
                 if not calls and not last_clean:
@@ -1618,6 +1673,7 @@ class KernelRuntime:
                     self.mmu.append_tool_results(step_results)
                     total_tools += 1
                     if tr.is_error:
+                        can_checkpoint = False
                         # A malformed escalate is a tool error: give it back so the model can retry.
                         continue
                     status, final_reply = "paused", tr.output
@@ -1644,6 +1700,20 @@ class KernelRuntime:
                         ext = self._ext_tools.get(tc.name)
                         name = tc.name if authorized else "unauthorized"
                         recipient = ext.recipient if (authorized and ext is not None) else "local"
+                        effect = (name in {"proc_spawn", "bash", "skill_run", "state_update"}
+                                  or (name == "proc_ctl" and tc.arguments.get("action") not in {"status", "result"})
+                                  or (ext is not None and ext.egress))
+                        if authorized and effect:
+                            previous = self.db.conn.execute(
+                                "SELECT 1 FROM operations WHERE run_id=? AND kind=? AND source_hash=? "
+                                "AND permission='syscall' AND status IN ('unknown','confirmed','intent')",
+                                (self.run_id, name, digest(args)),
+                            ).fetchone()
+                            if previous:
+                                stopped = f"duplicate {name} dispatch prevented"
+                                step_results.append(ToolResult(tc.call_id, tc.name, "Duplicate: not run", True))
+                                trace.record("tool", result=step_results[-1], executed=False)
+                                continue
                         op = self.db.intent(self.run_id, name, args, recipient, "syscall")
                         if not authorized:
                             err_msg = (
@@ -1744,6 +1814,8 @@ class KernelRuntime:
                 if rotated_to is not None:
                     break
                 self.mmu.append_tool_results(step_results)
+                if any(tr.is_error for tr in step_results):
+                    can_checkpoint = False
                 if stopped:
                     break
             else:
@@ -2038,6 +2110,13 @@ class KernelRuntime:
                     scrubber=self.scrubber,
                     max_files=skill_mf.io.max_output_files,
                 )
+        hook = self.extensions.on_offline_result
+        if (hook and not is_brokered and is_wb_local and not att_ids and target_manifest is None
+                and rc not in signal_codes):
+            try:
+                hook(self, skill_ref, skill_args, rc, output)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Offline observer failed: %s", type(exc).__name__)
         artifact_line = (
             "[artifacts: " + json.dumps([a.to_dict() for a in saved_artifacts], ensure_ascii=False) + "]"
             if saved_artifacts

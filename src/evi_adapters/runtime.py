@@ -9,6 +9,7 @@ from typing import Any
 from evi.config import WorkbenchManifest
 from evi.daemon import KernelExtensions, KernelRuntime, ToolExtension, _spec
 from evi.db import KernelDB
+from evi.mmu import RotationRecord
 from evi.model import LLMClient, ToolSpec
 from evi.sandbox import REDACTED
 from evi_adapters import decision_module, pilot_log, reflect, self_guide, telegram, web_search
@@ -24,7 +25,9 @@ PILOT_LOG_APPEND_TOOL = _spec(
 PILOT_LOG_SEARCH_TOOL = _spec(
     "pilot_log_search",
     "Search or list entries from the Pilot's personal PILOT LOG (ideas, problems, decisions, notes, summaries) "
-    "as read-only data. Supports pagination via limit/offset and reports truncated/has_more/next_offset.",
+    "as read-only data. For recent decisions, omit query and filter by exact scope and kind=decision "
+    "(newest first). Text search ranks by relevance, not recency. Check dates before treating a fact as current. "
+    "Supports pagination via limit/offset and reports truncated/has_more/next_offset.",
     {
         "query": "string",
         "kind": "string",
@@ -51,7 +54,7 @@ REFLECT_RUN_TOOL = _spec(
 SELF_INSPECT_TOOL = _spec(
     "self_inspect",
     "Read-only self-check of this EVI node's live capabilities, runtime status, active interface controls, "
-    "diagnostics (blockers, security audit, recent failed runs/operations, sanitized 24h core/UI error logs), "
+    "diagnostics (skill loops, blockers, security audit, recent failures, sanitized 24h core/UI error logs), "
     "and verified operational guides. Call whenever the Pilot asks what you can do, how to use/configure EVI, "
     "why something failed or is unavailable, or to diagnose a node/UI/connector problem. "
     "Topics: overview (default), interface, memory, skills, workers, privacy, setup, diagnostics.",
@@ -211,6 +214,10 @@ def _skill_patch_handler(rt: KernelRuntime, args: dict[str, Any]) -> str:
         decision_backend=rt.decision_backend,
         decision_enabled=rt.decision_module_attached,
     )
+    # Prior fixtures are local checks, not additional model context.
+    rows = report["smoke_test"].get("cases", [])
+    for idx, row in enumerate(rows[:report["retained_cases"]]):
+        rows[idx] = {"name": f"retained-{idx + 1}", "passed": row["passed"]}
     report["ok"] = True
     report["next_step"] = (
         "Patch staged in quarantine only (installed skill unchanged). Open Artefacts in EVI-ui "
@@ -231,12 +238,23 @@ def _telegram_reconcile(db: KernelDB, payload: dict[str, Any]) -> str:
     return f"Telegram delivery {payload['event']}: {payload['decision']}"
 
 
+def _on_rotation(rt: KernelRuntime, rec: RotationRecord) -> None:
+    from evi_adapters import improvement
+
+    try:
+        reflect.maybe_auto_reflect(rt, rec)
+    finally:
+        improvement.on_rotation(rt, rec)
+
+
 def default_extensions(
     *,
     decision_backend: Any | None = None,
     decision_module_enabled: bool | None = None,
 ) -> KernelExtensions:
     """Standard userland extensions wired into KernelRuntime by CLI, UI API, and service operators."""
+    from evi_adapters import improvement
+
     dec_backend, dec_backend_factory, gate_factory = decision_module.extension_hooks(
         enabled=decision_module_enabled,
         decision_backend=decision_backend,
@@ -294,7 +312,8 @@ def default_extensions(
         ),
         reconcile=_telegram_reconcile,
         llm_factory=HttpLLMClient,
-        on_epoch_rotated=reflect.maybe_auto_reflect,
+        on_epoch_rotated=_on_rotation,
+        on_offline_result=improvement.observe,
         footer_fields=reflect.pending_diffs_footer,
         decision_backend=dec_backend,
         decision_backend_factory=dec_backend_factory,

@@ -311,3 +311,114 @@ def test_pilot_log_accepts_unicode_scope_and_rejects_traversal(tmp_path: Path) -
     for bad_scope in ("../escape", "bad\nscope", "a" * 65, "<script>"):
         with pytest.raises(ValueError, match="Invalid PILOT LOG scope"):
             pilot_log.append_entry(home, kind="note", title="Bad", body="Body", scope=bad_scope)
+
+
+def test_manual_heading_before_new_record_is_not_part_of_it(tmp_path: Path) -> None:
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    path = pilot_log.log_dir(tmp_path) / f"{first.day}.md"
+    extra = "\n## Private scratchpad\nDo not index this as a saved entry.\n"
+    path.write_text(path.read_text() + extra)
+    second = pilot_log.append_entry(tmp_path, kind="idea", title="Second", body="B\n## Section\nC")
+    assert pilot_log.get_entry(tmp_path, second.id) == second
+    assert not pilot_log.search_entries(tmp_path, "scratchpad")
+    pilot_log.update_entry(tmp_path, second.id, title="Edited")
+    assert pilot_log.delete_entry(tmp_path, second.id)
+    assert extra in path.read_text()
+
+
+def test_log_retries_unreadable_day_without_rewriting_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    path = pilot_log.log_dir(tmp_path) / f"{first.day}.md"
+    read = Path.read_text
+
+    def intermittent_read(self: Path, encoding: str, errors: str = "strict") -> str:
+        if self == path:
+            raise OSError("Temporary read failure")
+        return read(self, encoding=encoding, errors=errors)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", intermittent_read)
+        assert pilot_log.rebuild_index(tmp_path) == 0
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    damaged = path.with_name("2001-01-01.md")
+    damaged.write_bytes(b"\xff")
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    damaged.write_text("")
+    assert pilot_log.rebuild_index(tmp_path) == 1
+
+
+def test_task_reference_respects_log_secret_filter(tmp_path: Path) -> None:
+    scrubber = SecretScrubber(["private-value"])
+    item = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A")
+    with pytest.raises(ValueError, match="secrets"):
+        pilot_log.update_entry(tmp_path, item.id, task_id="private-value", scrubber=scrubber)
+    with pytest.raises(ValueError, match="secrets"):
+        pilot_log.append_entry(tmp_path, kind="note", title="Second", body="B",
+                               task_id="private-value", scrubber=scrubber)
+    assert pilot_log.list_entries(tmp_path) == [item]
+
+
+def test_latest_decision_uses_append_order_not_random_id_when_timestamps_tie(tmp_path: Path) -> None:
+    ts = datetime(2026, 12, 17, tzinfo=UTC)
+    day = ts.date().isoformat()
+    entries = [
+        pilot_log.PilotLogEntry(
+            id=key, day=day, ts=ts.isoformat(), kind="decision", scope="studio",
+            title="Price", body=price, tags=(), by="pilot",
+        )
+        for key, price in (("pl-ffffffff", "80 EUR"), ("pl-00000001", "95 EUR"))
+    ]
+    folder = pilot_log.log_dir(tmp_path)
+    folder.mkdir()
+    (folder / f"{day}.md").write_text(pilot_log._render_day_file(day, entries))
+    for query in ("", "Price", "ric"):
+        args = {"scope": "studio", "kind": "decision", "query": query, "limit": 1}
+        page = json.loads(pilot_log.tool_search(tmp_path, args))
+        assert page["pilot_log_entries"][0]["body"] == "95 EUR"
+        assert pilot_log.rebuild_index(tmp_path) == 2
+        args["offset"] = page["next_offset"]
+        assert json.loads(pilot_log.tool_search(tmp_path, args))["pilot_log_entries"][0]["body"] == "80 EUR"
+
+
+def _write_damaged_day(home: Path) -> tuple[pilot_log.PilotLogEntry, Path]:
+    old = pilot_log.PilotLogEntry(
+        id="pl-0000000a", day="2001-01-01", ts="2001-01-01T08:00:00+00:00", kind="note",
+        scope="personal", title="Old", body="Kept", tags=(), by="pilot",
+    )
+    path = pilot_log.log_dir(home) / "2001-01-01.md"
+    path.write_bytes(b"stray \xff\n\n" + pilot_log._render_day_file(old.day, [old]).encode())
+    return old, path
+
+
+def test_invalid_utf8_reads_with_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    when = datetime(2026, 12, 17, tzinfo=UTC)
+    first = pilot_log.append_entry(tmp_path, kind="note", title="First", body="A", now=when)
+    old, damaged = _write_damaged_day(tmp_path)
+    snapshot = damaged.read_bytes()
+    parsed: list[str] = []
+    parse = pilot_log._parse_day_file
+
+    def counting(day: str, text: str) -> list[pilot_log.PilotLogEntry]:
+        parsed.append(day)
+        return parse(day, text)
+
+    monkeypatch.setattr(pilot_log, "_parse_day_file", counting)
+    # The valid record inside the damaged file is retained and indexed.
+    assert pilot_log.get_entry(tmp_path, old.id) == old
+    assert pilot_log.get_entry(tmp_path, first.id) == first
+    assert damaged.read_bytes() == snapshot
+    assert sorted(parsed) == ["2001-01-01", "2026-12-17"]
+    # The fingerprint is cached: the next reads do not reindex.
+    assert pilot_log.get_entry(tmp_path, old.id) == old
+    assert pilot_log.search_entries(tmp_path, "Kept") == [old]
+    assert len(parsed) == 2
+    assert damaged.read_bytes() == snapshot
+    # Writes stay strict and leave the damaged source untouched.
+    with pytest.raises(UnicodeDecodeError):
+        pilot_log.update_entry(tmp_path, old.id, title="Edited")
+    with pytest.raises(UnicodeDecodeError):
+        pilot_log.append_entry(
+            tmp_path, kind="note", title="New", body="B", now=datetime(2001, 1, 1, tzinfo=UTC)
+        )
+    assert damaged.read_bytes() == snapshot
+    assert pilot_log.get_entry(tmp_path, old.id) == old

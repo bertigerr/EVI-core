@@ -384,6 +384,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_skill = sub.add_parser("skill", help="Compile, inspect, test, approve or reject quarantined skills")
     p_skill.add_argument("--home", default=None)
     sk_sub = p_skill.add_subparsers(dest="skill_action", required=True)
+    loop = sk_sub.add_parser("loop", help="Monitor and repair an opt-in offline Python skill")
+    actions = loop.add_subparsers(dest="loop_action", required=True)
+    for operation in ("watch", "step", "status", "approve", "reject", "rollback", "retry", "stop"):
+        loop_cmd = actions.add_parser(operation)
+        loop_cmd.add_argument("ref", help="<workbench>/<skill>")
+        loop_cmd.add_argument("--home", default=argparse.SUPPRESS)
+        if operation in {"watch", "step"}:
+            loop_cmd.add_argument("--checks", required=operation == "watch", help="JSON file of new exact checks")
+        if operation == "watch":
+            loop_cmd.add_argument("--symptom", required=True, help="Secret-free repair goal for the model")
+            loop_cmd.add_argument("--auto-propose", action="store_true", help="Allow metered proposals at rotation")
+        if operation in {"approve", "rollback"}:
+            loop_cmd.add_argument("--candidate", required=True, help="Exact ID from loop status")
+        if operation == "approve":
+            loop_cmd.add_argument("--auto-rollback", action="store_true", help="Restore on a proven regression")
     sk_distill = sk_sub.add_parser("distill", help="Compile traces/tasks/goal into a quarantined deterministic skill")
     sk_distill.add_argument("--workbench", required=True, help="Target mounted workbench ID")
     sk_distill.add_argument("--name", required=True, help="Skill slug (alphanumeric, -, _)")
@@ -2005,6 +2020,18 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
 
     cfg = KernelConfig.load(args.home)
     action = args.skill_action
+    if action == "loop":
+        from evi_adapters import improvement
+
+        check_file = getattr(args, "checks", None)
+        report = improvement.command(
+            cfg, args.loop_action, args.ref,
+            checks=json.loads(Path(check_file).read_bytes()) if check_file else None,
+            symptom=getattr(args, "symptom", ""), auto_propose=getattr(args, "auto_propose", False),
+            candidate=getattr(args, "candidate", ""), auto_rollback=getattr(args, "auto_rollback", False),
+        )
+        stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        return int(report["phase"] in {"failed_validation", "inconclusive", "regression", "restore_mismatch", "held"})
     if action == "distill":
         report = skills.distill_skill(
             cfg,

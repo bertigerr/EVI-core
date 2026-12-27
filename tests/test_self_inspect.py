@@ -515,3 +515,43 @@ def test_self_inspect_diagnostics_surfaces_errors_and_scrubs_secrets(
         assert "api_error" in diag["logs_24h"]["ui_errors"][0]
         assert "skill_patch" in diag["repair_workflow"]["level_2_skills"]
         assert "Never patch a live EVI install in-place" in diag["repair_workflow"]["level_3_source_code"]["rules"]
+
+
+def test_diagnostics_attribute_only_recognized_skill_charges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from evi import meter
+
+    monkeypatch.setenv("EVI_ROOT_API_KEY", "sk-diagnostic-test-only-123456")
+    home = init_evi_home(tmp_path / "node").home
+    wb = tmp_path / "demo"
+    skill = wb / "skills" / "count"
+    (skill / "scripts").mkdir(parents=True)
+    (wb / "workbench.toml").write_text('[workbench]\nid = "demo"\nname = "Demo"\n')
+    (skill / "SKILL.md").write_text("---\nname: count\ndescription: Count items\n---\n")
+    (skill / "scripts/run.py").write_text("raise ValueError('bad input')\n")
+    mount_workbench(home, wb)
+    with open_runtime(home, llm=_ScriptedLLM([])) as rt:
+        run = rt.db.start_run("probe")
+        for kind, executor, status in (
+            ("skill_run", "skill:demo/count", "failed"),
+            ("skill_run", "skill:demo/count", "unknown"),
+            ("skill_run", "skill:former/hidden", "failed"),
+            ("skill_run", "", "failed"),
+            ("model", "skill:demo/count", "failed"),
+        ):
+            op = rt.db.intent(run, kind, "private argument", "local", "syscall")
+            if executor:
+                meter.reserve(rt.db, op, {}, executor, local=True)
+                meter.dispatch(rt.db, op)
+                if status == "unknown":
+                    meter.uncertain(rt.db, op)
+                    continue
+                meter.settle(rt.db, op, units=1, unit="skills")
+            rt.db.outcome(op, status, "private output")
+        rt.db.finish_run(run, "failed", "")
+        raw = self_guide.tool_self_inspect(rt, {"topic": "diagnostics"})
+        rows = json.loads(raw)["recent_failed_operations"]
+        assert [(r["status"], r.get("skill_ref")) for r in rows] == [
+            ("failed", None), ("failed", None), ("failed", None),
+            ("unknown", "demo/count"), ("failed", "demo/count"),
+        ]
+        assert all(text not in raw for text in ("former/hidden", "private argument", "private output"))
