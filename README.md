@@ -72,7 +72,7 @@ evi log search Atlas
 evi memory search Atlas
 ```
 
-The first command searches the journal. The second searches the broader index, refreshed on rotation. Run `evi memory reindex` to refresh it immediately after an edit or deletion.
+The first command searches the journal. The second searches the broader index. Global searches refresh changed journal files without waiting for rotation. Run `evi memory reindex` after upgrading to remove old cached journal lookup results from the epoch index. Editing a note does not erase the original conversation, archives, or independent mentions of the same fact.
 
 Journal notes can contain Markdown headings, code blocks and literal `Tags:` lines. The CLI, UI and assistant coordinate writes to the same journal. If you edit a day file by hand, avoid concurrent writes and keep the entry metadata comments intact.
 

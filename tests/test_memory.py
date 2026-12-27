@@ -179,3 +179,15 @@ def test_recall_tracks_log_edits_without_rotating_or_rebuilding_history(ready: P
             "SELECT chunk_id FROM memory_chunks WHERE source_path='logs/epochs/epoch_0001.jsonl'"
         ).fetchall() == before
         assert (rt.mmu.zone_a, rt.mmu.zone_b) == frozen
+
+
+def test_archived_search_result_does_not_resurrect_a_deleted_log_entry(ready: Path) -> None:
+    entry = pilot_log.append_entry(ready, kind="note", title="Rates", body="indigo551")
+    call = ToolCall("recall", "pilot_log_search", {"query": "Rates"})
+    llm = _ScriptedLLM([LLMResponse("", (call,), USAGE), LLMResponse("Found it.", (), USAGE)])
+    with open_runtime(ready, llm=llm) as rt:
+        rt.handle_user_message("Look up the rates")
+        assert "indigo551" in llm.requests[-1].messages[-1].tool_results[0].output
+        assert pilot_log.delete_entry(ready, entry.id)
+        rt.mmu.rotate_epoch("# Current\n")
+        assert "indigo551" not in memory.search(rt.db, rt.config, {"query": "indigo551"})

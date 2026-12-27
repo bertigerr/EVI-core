@@ -197,7 +197,8 @@ def _format_epoch_archive(path: Path, scrubber: SecretScrubber) -> tuple[str, st
                     if not isinstance(tr, dict) or tr.get("is_error"):
                         continue
                     tname = str(tr.get("name") or "")
-                    if tname == "mem_search":
+                    # Index the source, not a stale copy of a previous lookup.
+                    if tname in {"mem_search", "pilot_log_search"}:
                         continue
                     out = str(tr.get("output") or "").strip()
                     if out:
