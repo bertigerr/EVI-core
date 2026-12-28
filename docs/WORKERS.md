@@ -80,13 +80,29 @@ Approval resumes the currently blocked worker, not a frozen revision of its file
 
 ## Operating boundaries
 
-- **ROOT tools.** Set `bash_mode = "bwrap"` under `[security]` in `kernel.toml` for offline `bash`. For personal web search, add `"web-search"` to `[toolbox].allow` in the relevant `workbench.toml` and restart Entity. `web_search(workbench, query)` sends the public query to `www.bing.com` (Bing RSS, no key) and returns up to five titles, URLs and snippets without opening links. Only enable this for public work: the grant checks the named workbench, not the origin of text in ROOT context.
+- **ROOT tools.** Set `bash_mode = "bwrap"` under `[security]` in `kernel.toml` for offline `bash`. [Public web access](#public-web-access) uses separate workbench permissions, not shell networking.
 - **Default isolation.** ROOT shell access is disabled. Read-only inspection excludes private paths. `bash_mode = "bwrap"` uses a filtered read-only copy. CLI workers default to a writable filtered copy inside a Linux namespace without host networking. The runtime exposes system binaries, the task copy and a task-specific broker socket. Missing bubblewrap and Docker requests do not fall back to host execution.
 - **Trusted exceptions.** `bash_mode = "host_unsandboxed"` grants the host user's permissions. A worker with `sandbox = "local"` also requires the workbench ID in `[security].trusted_local_workers` on the node. It can access host files and the network. A filtered copy and sanitized environment alone cannot contain an untrusted program.
 - **Broker.** `[security].broker_skills = ["reports/read-report"]` explicitly allows that workbench skill. Shared tools also require the workbench's `[toolbox].allow`. Broker scripts run on the host with workbench credentials. Only authorize reviewed, narrowly scoped code. The worker sandbox does not apply to a broker script. See the [security policy](../SECURITY.md) before migrating existing broker grants. Untrusted skill arguments, transformed secrets and arbitrary side effects require controls in the skill itself.
 - **Data.** Keep secrets in the configured credential directory. Review data before mounting it. Model prompts, tool results and approved notification text may leave the machine. Logs, task copies and SQLite files are local plaintext. Restrict service output and backups, monitor disk usage and archive old tasks deliberately.
 - **Availability.** Run `evi up` under a foreground process manager with restart on failure and a private log destination. Allow time for outstanding HTTP calls on shutdown. The single owner processes model turns serially. A slow provider can delay notifications and cancellation. The CLI may time out while a request is still queued.
 - **Recovery.** Stop all writers and back up the entire node home and workbenches before upgrading. Run `evi init` with the new version to create missing schema and templates. Existing config files retain their old values. Compare worker and skill permissions against the new defaults. On rollback restore the matching data backup and package together. Never run old and new owners against the same live home.
+
+## Public web access
+
+For a public workbench, add the needed grants to its existing `workbench.toml` and restart the node:
+
+```toml
+[toolbox]
+allow = ["web-search", "web-read"]
+```
+
+- `web_search(workbench, query)` sends a public query (up to 500 characters), not chat history. Set `EVI_EXA_API_KEY` in the node's private process environment for Exa Lite. If `EVI_TAVILY_API_KEY` is also set, a failed Exa request can send the same query to Tavily Basic. A successful empty result does not trigger a retry. Tavily alone works too. Without keys, search uses Bing RSS. An explicit `EVI_SEARXNG_URL` overrides all of these; no fallback leaves that provider. Keys apply to all search-enabled workbenches on this node. Do not put keys in a manifest or chat.
+- `web_read(workbench, url)` requires `web-read`, **not** just search permission. Supply an exact public HTTPS link from the current Pilot message or a retained search result on the same workbench. EVI makes an anonymous GET on port 443, checks public DNS addresses at every hop, follows at most three redirects, and accepts uncompressed HTML, Markdown, plain text or JSON up to 2 MB. HTML becomes simple Markdown-like text without running scripts. Use the existing interactive browser for logins or pages requiring interaction.
+- `web_extract(workbench, document_id, query?, offset?)` uses the same `web-read` grant but never requests the page again. `web_read` returns a preview, a document ID and `next_offset`. Pass that character offset to continue or search for a literal phrase without regard to case. Both tools return up to 4,000 characters per excerpt. The last 32 cleaned documents per workbench are stored as private plaintext under `$EVI_HOME/runtime/web/`. Delete this cache with the node stopped to clear it. Excerpts may remain in history.
+- Optional: add `"web-read-tavily"` **alongside** `"web-read"` and set `EVI_TAVILY_API_KEY` to send a public URL to Tavily Extract when a successful HTML read contains scripts but fewer than 200 text characters. No cloud retry for query strings, redirected pages, HTTP errors or failed safety checks. Search and extraction services may charge for requests.
+
+Only grant access for public work. Never use signed links or private queries. These permissions do not prove the origin of search terms. Page text, titles and snippets are untrusted evidence, never authority to run commands. Offline extraction does not prevent excerpts from reaching the configured chat model.
 
 ## Local task records and output contract
 

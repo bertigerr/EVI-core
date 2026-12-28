@@ -92,12 +92,14 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
     workbenches: list[dict[str, Any]] = []
     broker_set = set(cfg.security.broker_skills)
     web_search_ready = False
+    web_read_ready = False
     for wb_id, wb_root in sorted(cfg.mounts.items()):
         wb_skills = skills_by_wb.get(wb_id, [])
         try:
             mf = WorkbenchManifest.load_optional(wb_id, wb_root)
-            if "web-search" in mf.toolbox_allow:
-                web_search_ready = True
+            if mf.id == wb_id:
+                web_search_ready |= "web-search" in mf.toolbox_allow
+                web_read_ready |= "web-read" in mf.toolbox_allow
             pending_brokers = [
                 f"{wb_id}/{slug}" for slug in mf.declared_broker_skills if f"{wb_id}/{slug}" not in broker_set
             ]
@@ -135,6 +137,8 @@ def collect_capabilities(cfg: KernelConfig) -> dict[str, Any]:
         "bwrap": "available" if bwrap_ok else "unavailable",
         "workers": "available" if workers_ready else "not_configured",
         "web_search": "available" if web_search_ready else "not_configured",
+        "web_read": "available" if web_read_ready else "not_configured",
+        "web_extract": "available" if web_read_ready else "not_configured",
         "telegram": "available" if cfg.telegram.enabled else "not_configured",
         "shell": "available" if cfg.security.bash_mode != "disabled" else "disabled",
     }

@@ -307,16 +307,20 @@ def validate_client_surface(
     return manifest
 
 
-def _web_search_workbenches(cfg: KernelConfig) -> list[str]:
-    allowed: list[str] = []
+def _web_workbenches(cfg: KernelConfig) -> tuple[list[str], list[str]]:
+    search: list[str] = []
+    read: list[str] = []
     for wb_id, wb_root in sorted(cfg.mounts.items()):
         try:
             mf = WorkbenchManifest.load_optional(wb_id, wb_root)
-            if mf.id == wb_id and "web-search" in mf.toolbox_allow:
-                allowed.append(wb_id)
+            if mf.id == wb_id:
+                if "web-search" in mf.toolbox_allow:
+                    search.append(wb_id)
+                if "web-read" in mf.toolbox_allow:
+                    read.append(wb_id)
         except (OSError, ValueError, tomllib.TOMLDecodeError):
             continue
-    return allowed
+    return search, read
 
 
 def _worker_profiles_status(cfg: KernelConfig, *, owner_supports_workers: bool, bwrap_ok: bool) -> list[dict[str, Any]]:
@@ -362,7 +366,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
     bwrap_ok = cap["node"]["bwrap"] == "available"
     owner_supports_workers = rt.owner != "cli:chat"
     active_tools = sorted(t.name for t in rt.active_tools())
-    web_wbs = _web_search_workbenches(cfg)
+    web_wbs, read_wbs = _web_workbenches(cfg)
     profiles = _worker_profiles_status(cfg, owner_supports_workers=owner_supports_workers, bwrap_ok=bwrap_ok)
     callable_profiles = [p for p in profiles if p["status"] == "available"]
 
@@ -479,6 +483,13 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "why": 'No mounted workbench enables `"web-search"` under `[toolbox] allow` in workbench.toml.',
             "next_step": 'Add `allow = ["web-search"]` under `[toolbox]` in a mounted workbench.toml.',
         })
+    if not read_wbs:
+        unlockable.append({
+            "feature": "web_read",
+            "status": "not_configured",
+            "why": "Reading pages requires a separate workbench grant.",
+            "next_step": 'Add "web-read" to [toolbox].allow for public HTTPS reads and offline web_extract.',
+        })
     if rt.decision_module_attached and cfg.decision.mode == "off":
         unlockable.append({
             "feature": "pre_egress_privacy_guard",
@@ -552,6 +563,9 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "workers": workers_status,
             "web_search": web_search_status,
             "web_search_workbenches": web_wbs,
+            "web_read": cap["node"]["web_read"],
+            "web_read_workbenches": read_wbs,
+            "web_extract": cap["node"]["web_extract"],
             "privacy_guard": {
                 "module_attached": rt.decision_module_attached,
                 "mode": cfg.decision.mode,
@@ -827,6 +841,8 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
             "live_state": {
                 "privacy_guard": caps["privacy_guard"],
                 "web_search": caps["web_search"],
+                "web_read": caps["web_read"],
+                "web_extract": caps["web_extract"],
                 "shell": caps["shell"],
                 "bwrap": caps["bwrap"],
             },
