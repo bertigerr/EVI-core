@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import time
 from collections.abc import Sequence
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -205,48 +204,20 @@ def cold_complete(
             if dec.action != "ALLOW":
                 db.finish_run(run_id, "denied", f"Egress {dec.action}: {dec.reason}")
                 raise EgressDenied(dec.action, dec.reason, approval_hash=dec.approval_hash)
-        budget_cfg = meter.policy(cfg.home)
-        op = db.intent(run_id, "model", json.dumps(asdict(request), ensure_ascii=False), route, task)
-        meter.reserve(db, op, budget_cfg, route)
-        try:
+
+        def authorize() -> None:
             if db.get_meta("recipient") != route or KernelConfig.load(cfg.home).recipient() != route:
                 raise ContextDenied("Recipient changed before dispatch")
-        except Exception:
-            meter.cancel(db, op)
-            db.finish_run(run_id, "cancelled", "")
-            raise
-        meter.dispatch(db, op)
-        db.conn.commit()
+
+        attempts = meter.ModelAttempts(db, cfg.home, run_id, request, route, task, authorize)
         try:
-            response = client.complete(request)
-        except BaseException:
-            meter.uncertain(db, op)
-            db.finish_run(run_id, "interrupted", "")
+            response = attempts.bind(client).complete(request)
+        except BaseException as exc:
+            attempts.hold()
+            db.finish_run(run_id, "cancelled" if isinstance(exc, ContextDenied) else "interrupted", "")
             raise
-        usage = response.usage
-        rate_micros = (
-            meter.estimate_token_micros(
-                budget_cfg,
-                model=cfg.root.model,
-                provider=cfg.root.provider,
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cached_tokens=usage.cached_tokens,
-                reasoning_tokens=usage.reasoning_tokens,
-            )
-            if usage.reported
-            else None
-        )
-        meter.settle(
-            db,
-            op,
-            units=usage.input_tokens + usage.output_tokens if usage.reported else None,
-            cached=usage.cached_tokens if usage.reported else None,
-            reasoning=usage.reasoning_tokens if usage.reported else None,
-            rate_micros=rate_micros,
-        )
         clean_text = scrubber.scrub(response.text)
-        db.outcome(op, "responded", clean_text)
+        attempts.finish(response.usage, cfg.root.provider, cfg.root.model, clean_text)
         db.finish_run(run_id, "completed", clean_text)
         return response
 

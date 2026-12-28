@@ -197,7 +197,8 @@ def _format_epoch_archive(path: Path, scrubber: SecretScrubber) -> tuple[str, st
                     if not isinstance(tr, dict) or tr.get("is_error"):
                         continue
                     tname = str(tr.get("name") or "")
-                    if tname == "mem_search":
+                    # Index the source, not a stale copy of a previous lookup.
+                    if tname in {"mem_search", "pilot_log_search"}:
                         continue
                     out = str(tr.get("output") or "").strip()
                     if out:
@@ -224,17 +225,68 @@ def global_documents(cfg: KernelConfig, scrubber: SecretScrubber) -> Iterable[Ch
             if body.strip():
                 yield from chunks("global", f"logs/epochs/{path.name}", body, stamp)
 
-    pilot_dir = cfg.home / "pilot-log"
-    if pilot_dir.is_dir() and not pilot_dir.is_symlink():
-        for path in sorted(pilot_dir.iterdir()):
-            if not path.is_file() or path.is_symlink() or not _DAY_FILE_RE.fullmatch(path.name):
-                continue
-            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
-            clean = scrubber.scrub(visible)
-            if clean.strip():
+    yield from _pilot_documents(cfg.home, scrubber)
+
+
+def _pilot_files(home: Path) -> Iterable[Path]:
+    folder = home / "pilot-log"
+    if folder.is_dir() and not folder.is_symlink():
+        for path in sorted(folder.iterdir()):
+            if _DAY_FILE_RE.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+                yield path
+
+
+def _pilot_signatures(home: Path) -> dict[str, list[int]]:
+    result: dict[str, list[int]] = {}
+    for path in _pilot_files(home):
+        st = path.stat()
+        result[path.name] = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    return result
+
+
+def _encode_signatures(days: dict[str, list[int]]) -> str:
+    return json.dumps({"days": days, "v": 2}, sort_keys=True, separators=(",", ":"))
+
+
+def _decode_signatures(value: str | None) -> dict[str, list[int]] | None:
+    """Per-day signatures, or None for an empty, malformed or legacy (sha) value."""
+    if not value:
+        return None
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("v") != 2 or not isinstance(data.get("days"), dict):
+        return None
+    days: dict[str, list[int]] = {}
+    for name, sig in data["days"].items():
+        if not _DAY_FILE_RE.fullmatch(name) or not isinstance(sig, list) or len(sig) != 4:
+            return None
+        if not all(type(n) is int for n in sig):
+            return None
+        days[name] = list(sig)
+    return days
+
+
+def _pilot_version(home: Path) -> str:
+    return _encode_signatures(_pilot_signatures(home))
+
+
+def _pilot_documents(home: Path, scrubber: SecretScrubber, only: set[str] | None = None) -> Iterable[Chunk]:
+    for path in _pilot_files(home):
+        if only is not None and path.name not in only:
+            continue
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        visible = "\n".join(line for line in raw_lines if not _PILOT_META_RE.match(line.strip()))
+        clean = scrubber.scrub(visible)
+        if clean.strip():
+            # A day file is one logical source. Copying or correcting it must
+            # not move all of its entries to a different calendar day.
+            try:
+                stamp = datetime.fromisoformat(path.stem).replace(tzinfo=UTC).isoformat()
+            except ValueError:
                 stamp = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat(timespec="seconds")
-                yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
+            yield from chunks("global", f"pilot-log/{path.name}", clean, stamp)
 
 
 def _current_versions(rows: list[Row]) -> list[Row]:
@@ -273,11 +325,12 @@ def history_documents(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber)
 def reindex(cfg: KernelConfig, db: KernelDB, scrubber: SecretScrubber | None = None) -> int:
     """Rebuild memory_chunks/memory_fts from workbench docs, global state, closed epochs, PILOT LOG, and ledger."""
     active_scrubber = scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)
+    pilot_version = _pilot_version(cfg.home)
     items: list[Chunk] = []
     items.extend(documents(cfg, active_scrubber))
     items.extend(global_documents(cfg, active_scrubber))
     items.extend(history_documents(cfg, db, active_scrubber))
-    rebuild(db, items, build_key(cfg))
+    rebuild(db, items, build_key(cfg), pilot_version=pilot_version)
     return len(items)
 
 
@@ -297,19 +350,74 @@ def rare(db: KernelDB, binding: str, query: str, private: bool) -> set[int]:
     return {uid for group in sorted(lists, key=len)[:4] for uid in group}
 
 
-def rebuild(db: KernelDB, items: Iterable[Chunk], version: str) -> None:
+def _insert_chunks(db: KernelDB, data: list[Chunk]) -> None:
+    for item in data:
+        binding, path, _, _, text, _, _ = item
+        uid = db.conn.execute(
+            "INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,embedding,valid_from) "
+            "VALUES(?,?,?,?,?,?,?)", item,
+        ).lastrowid
+        private = int(not is_public_or_auto(path))
+        db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)",
+                            ((binding, gram, private, uid) for gram in grams(text)))
+
+
+def rebuild(db: KernelDB, items: Iterable[Chunk], version: str, *, pilot_version: str = "") -> None:
     data = list(items)  # No filesystem I/O under the write lock.
     with db.conn:
         db.conn.execute("DELETE FROM memory_chunks")
-        db.conn.executemany("INSERT INTO memory_chunks(workbench,source_path,line_start,line_end,content,"
-                            "embedding,valid_from) VALUES(?,?,?,?,?,?,?)", data)
         db.conn.execute("DELETE FROM memory_grams")
-        postings = ((scope_val, gram, int(not is_public_or_auto(path)), uid)
-                    for uid, scope_val, path, text in db.conn.execute(
-                        "SELECT chunk_id,workbench,source_path,content FROM memory_chunks")
-                    for gram in grams(text))
-        db.conn.executemany("INSERT INTO memory_grams VALUES(?,?,?,?)", postings)
+        _insert_chunks(db, data)
+        db.conn.execute(
+            "INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_pilot_version',?)", (pilot_version,),
+        )
+
         db.conn.execute("INSERT OR REPLACE INTO kernel_meta(key,value) VALUES('memory_build',?)", (version,))
+
+
+def _refresh_pilot_log(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber | None) -> None:
+    # CLI edits and manual Markdown changes bypass the running node. Refresh only
+    # the log, never the private ledger's recipient/version or the frozen prefix.
+    # Stat signatures are taken before reading, so a concurrent edit only causes a later re-read.
+    old = db.get_meta("memory_pilot_version")
+    signatures = _pilot_signatures(cfg.home)
+    version = _encode_signatures(signatures)
+    if old == version:
+        return
+    previous = _decode_signatures(old)
+    changed: set[str] | None = None
+    if previous is not None:
+        changed = {n for n in signatures.keys() | previous.keys() if signatures.get(n) != previous.get(n)}
+    active = scrubber or SecretScrubber.from_environment_and_mounts(cfg.mounts)
+    data = list(_pilot_documents(cfg.home, active, changed))
+    paths = None if changed is None else json.dumps([f"pilot-log/{name}" for name in sorted(changed)])
+    # Keep a caller's pending writes independent of this refresh. Claim the old
+    # version atomically so concurrent readers cannot overwrite a newer delta.
+    db.conn.execute("SAVEPOINT refresh_pilot_log")
+    try:
+        claimed = db.conn.execute(
+            "INSERT INTO kernel_meta(key,value) VALUES('memory_pilot_version',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE kernel_meta.value IS ?", (version, old),
+        ).rowcount
+        if claimed:
+            db.conn.execute(
+                "DELETE FROM memory_grams WHERE scope='global' AND chunk IN "
+                "(SELECT chunk_id FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md' "
+                "AND (? IS NULL OR source_path IN (SELECT value FROM json_each(?))))", (paths, paths),
+            )
+            db.conn.execute(
+                "DELETE FROM memory_chunks WHERE workbench='global' AND source_path LIKE 'pilot-log/%.md' "
+                "AND (? IS NULL OR source_path IN (SELECT value FROM json_each(?)))", (paths, paths),
+            )
+            _insert_chunks(db, data)
+        elif db.get_meta("memory_pilot_version") != version:
+            raise ValueError("Journal changed during memory refresh; retry search")
+        db.conn.execute("RELEASE SAVEPOINT refresh_pilot_log")
+    except BaseException:
+        if db.conn.in_transaction:
+            db.conn.execute("ROLLBACK TO SAVEPOINT refresh_pilot_log")
+            db.conn.execute("RELEASE SAVEPOINT refresh_pilot_log")
+        raise
 
 
 def boundary(value: object, upper: bool) -> str:
@@ -348,6 +456,8 @@ def search(db: KernelDB, cfg: KernelConfig, args: Row, *, worker: str | None = N
         raise ValueError("Invalid time range")
     version = db.get_meta("memory_build")
     allow_auto = int(worker is None and binding == "global")
+    if allow_auto:
+        _refresh_pilot_log(db, cfg, scrubber)
     params = binding, lo, hi, int(private), *PUBLIC, allow_auto
     match = " OR ".join(f'"{w}"' for w in words[:24])
     q = vector(query)

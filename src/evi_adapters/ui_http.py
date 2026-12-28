@@ -521,14 +521,28 @@ class UIBackend:
         return {"cards": cards.get("open", []), "workers": workers}
 
     def get_pilot_log(
-        self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30
+        self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30, offset: int = 0
     ) -> dict[str, Any]:
-        bounded = max(1, min(limit, 100))
-        if query.strip():
-            entries = pilot_log.search_entries(self.home, query.strip(), kind=kind, scope=scope, limit=bounded)
+        if not 0 <= offset <= 2**53 - 1:
+            raise ValueError("Invalid journal offset")
+        query = query.strip()
+        bounded = max(1, min(limit, 50 if query else 100))
+        if query:
+            entries = pilot_log.search_entries(
+                self.home, query, kind=kind, scope=scope, limit=bounded + 1, offset=offset
+            )
         else:
-            entries = pilot_log.list_entries(self.home, kind=kind, scope=scope, limit=bounded)
-        return {"entries": [e.to_dict() for e in entries]}
+            entries = pilot_log.list_entries(self.home, kind=kind, scope=scope, limit=bounded + 1, offset=offset)
+        more = len(entries) > bounded
+        # The ranked search reader itself caps requests at 50, including lookahead.
+        if query and len(entries) == bounded == 50:
+            more = bool(pilot_log.search_entries(
+                self.home, query, kind=kind, scope=scope, limit=1, offset=offset + bounded
+            ))
+        return {
+            "entries": [e.to_dict() for e in entries[:bounded]],
+            "offset": offset, "has_more": more, "next_offset": offset + bounded if more else None,
+        }
 
     def add_pilot_log(self, body: Mapping[str, Any]) -> dict[str, Any]:
         scrubber = self._scrubber()
@@ -2853,6 +2867,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                         kind=(query.get("kind") or [""])[0],
                         scope=(query.get("scope") or [""])[0],
                         limit=limit,
+                        offset=int((query.get("offset") or ["0"])[0]),
                     ),
                     origin=origin,
                 )

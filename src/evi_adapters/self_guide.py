@@ -307,16 +307,20 @@ def validate_client_surface(
     return manifest
 
 
-def _web_search_workbenches(cfg: KernelConfig) -> list[str]:
-    allowed: list[str] = []
+def _web_workbenches(cfg: KernelConfig) -> tuple[list[str], list[str]]:
+    search: list[str] = []
+    read: list[str] = []
     for wb_id, wb_root in sorted(cfg.mounts.items()):
         try:
             mf = WorkbenchManifest.load_optional(wb_id, wb_root)
-            if mf.id == wb_id and "web-search" in mf.toolbox_allow:
-                allowed.append(wb_id)
+            if mf.id == wb_id:
+                if "web-search" in mf.toolbox_allow:
+                    search.append(wb_id)
+                if "web-read" in mf.toolbox_allow:
+                    read.append(wb_id)
         except (OSError, ValueError, tomllib.TOMLDecodeError):
             continue
-    return allowed
+    return search, read
 
 
 def _worker_profiles_status(cfg: KernelConfig, *, owner_supports_workers: bool, bwrap_ok: bool) -> list[dict[str, Any]]:
@@ -362,7 +366,7 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
     bwrap_ok = cap["node"]["bwrap"] == "available"
     owner_supports_workers = rt.owner != "cli:chat"
     active_tools = sorted(t.name for t in rt.active_tools())
-    web_wbs = _web_search_workbenches(cfg)
+    web_wbs, read_wbs = _web_workbenches(cfg)
     profiles = _worker_profiles_status(cfg, owner_supports_workers=owner_supports_workers, bwrap_ok=bwrap_ok)
     callable_profiles = [p for p in profiles if p["status"] == "available"]
 
@@ -479,6 +483,13 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "why": 'No mounted workbench enables `"web-search"` under `[toolbox] allow` in workbench.toml.',
             "next_step": 'Add `allow = ["web-search"]` under `[toolbox]` in a mounted workbench.toml.',
         })
+    if not read_wbs:
+        unlockable.append({
+            "feature": "web_read",
+            "status": "not_configured",
+            "why": "Reading pages requires a separate workbench grant.",
+            "next_step": 'Add "web-read" to [toolbox].allow for public HTTPS reads and offline web_extract.',
+        })
     if rt.decision_module_attached and cfg.decision.mode == "off":
         unlockable.append({
             "feature": "pre_egress_privacy_guard",
@@ -552,6 +563,9 @@ def _collect_live_state(rt: KernelRuntime) -> dict[str, Any]:
             "workers": workers_status,
             "web_search": web_search_status,
             "web_search_workbenches": web_wbs,
+            "web_read": cap["node"]["web_read"],
+            "web_read_workbenches": read_wbs,
+            "web_extract": cap["node"]["web_extract"],
             "privacy_guard": {
                 "module_attached": rt.decision_module_attached,
                 "mode": cfg.decision.mode,
@@ -827,6 +841,8 @@ def _topic_payload(live: dict[str, Any], topic: str) -> dict[str, Any]:
             "live_state": {
                 "privacy_guard": caps["privacy_guard"],
                 "web_search": caps["web_search"],
+                "web_read": caps["web_read"],
+                "web_extract": caps["web_extract"],
                 "shell": caps["shell"],
                 "bwrap": caps["bwrap"],
             },
@@ -929,8 +945,8 @@ def _filter_ui_errors(lines: list[str]) -> list[str]:
     return _bound_lines(matched)
 
 
-def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
-    from evi_adapters import bug_report, operator
+def _collect_diagnostics(rt: KernelRuntime, skill_executors: Mapping[str, str]) -> dict[str, Any]:
+    from evi_adapters import bug_report, improvement, operator
 
     cfg = rt.config
     home_str = str(cfg.home)
@@ -953,18 +969,23 @@ def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
                 "status": str(status or ""),
             })
         op_rows = rt.db.conn.execute(
-            "SELECT id, run_id, kind, recipient, status, at FROM operations "
-            "WHERE status IN ('failed', 'unknown') ORDER BY id DESC LIMIT 10"
+            "SELECT o.id, o.run_id, o.kind, o.recipient, o.status, o.at, c.executor "
+            "FROM operations o LEFT JOIN charges c ON c.op = o.id "
+            "WHERE o.status IN ('failed', 'unknown') ORDER BY o.id DESC LIMIT 10"
         ).fetchall()
-        for o_id, r_id, kind, recipient, status, at in op_rows:
-            recent_failed_ops.append({
+        for o_id, r_id, kind, recipient, status, at, executor in op_rows:
+            operation: dict[str, Any] = {
                 "op_id": int(o_id),
                 "run_id": int(r_id) if isinstance(r_id, int) else None,
                 "kind": str(kind or ""),
                 "recipient": str(recipient or ""),
                 "status": str(status or ""),
                 "at": str(at or ""),
-            })
+            }
+            # Preflight failures have no charge. Never infer a target from adjacent runs or logs.
+            if kind == "skill_run" and executor in skill_executors:
+                operation["skill_ref"] = skill_executors[executor]
+            recent_failed_ops.append(operation)
     except sqlite3.Error as exc:
         recent_failed_ops.append({"error": f"sqlite query failed: {type(exc).__name__}"})
 
@@ -977,6 +998,7 @@ def _collect_diagnostics(rt: KernelRuntime) -> dict[str, Any]:
             "high": list(sec.get("high") or []),
             "warnings": list(sec.get("warnings") or []),
         },
+        "skill_loops": improvement.diagnostics(cfg),
         "recent_runs": recent_runs,
         "recent_failed_operations": recent_failed_ops,
         "logs_24h": {
@@ -1017,7 +1039,9 @@ def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
             },
             "bwrap": {"status": caps["bwrap"], "detail": caps["bwrap_detail"]},
             "workstation_connectors": live["workstation_connectors"],
-            **_collect_diagnostics(rt),
+            **_collect_diagnostics(rt, {
+                "skill:" + sk["ref"]: sk["ref"] for sk in live["skills"] if sk["policy"] == "allow"
+            }),
             "repair_workflow": {
                 "level_1_config_and_connectors": (
                     "Fix connector URLs, credentials, permissions, and broker grants via Settings (Ctrl+K) -> "
@@ -1026,7 +1050,8 @@ def tool_self_inspect(rt: KernelRuntime, args: Mapping[str, Any]) -> str:
                 "level_2_skills": (
                     "Repair broken Python workbench skills via `skill_patch(workbench, name, symptom, "
                     "failure_output?)`, which stages a quarantine diff + regression smoke test for Pilot "
-                    "approval in Artefacts."
+                    "approval in Artefacts. For an enrolled skill, check skill_loops first. Never bypass "
+                    "independent checks or approve a loop candidate; refer the Pilot to evi skill loop status."
                 ),
                 "level_3_source_code": {
                     "mounted_project_workbenches": project_wbs,
