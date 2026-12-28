@@ -234,6 +234,8 @@ def run_sandboxed_skill(
                 shutil.rmtree(dest_skill)
             dest_skill.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             copy_workspace(staged_dir, dest_skill, set())
+            # Mirror the installed read-only tool mount, but only from the filtered copy.
+            tool_mount = dest_skill
             rel_entry = Path("skills") / slug / entrypoint.resolve().relative_to(staged_dir.resolve())
             sandbox_entry = f"/work/{rel_entry.as_posix()}"
         elif target_workbench is None and entrypoint.resolve().is_relative_to(workbench.root.resolve()):

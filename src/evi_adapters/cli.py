@@ -2024,6 +2024,10 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
         from evi_adapters import improvement
 
         check_file = getattr(args, "checks", None)
+        if check_file and any(
+            Path(check_file).resolve().is_relative_to(root.resolve()) for root in cfg.mounts.values()
+        ):
+            raise ValueError("Keep independent checks outside mounted workbenches")
         report = improvement.command(
             cfg, args.loop_action, args.ref,
             checks=json.loads(Path(check_file).read_bytes()) if check_file else None,
@@ -2031,6 +2035,10 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
             candidate=getattr(args, "candidate", ""), auto_rollback=getattr(args, "auto_rollback", False),
         )
         stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        if args.loop_action == "approve":
+            return int(report["phase"] != "monitoring")
+        if args.loop_action == "rollback":
+            return int(report["phase"] != "rolled_back")
         return int(report["phase"] in {"failed_validation", "inconclusive", "regression", "restore_mismatch", "held"})
     if action == "distill":
         report = skills.distill_skill(
