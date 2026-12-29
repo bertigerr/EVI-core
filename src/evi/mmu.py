@@ -155,8 +155,25 @@ class EpochMMU:
         p = self.config.home / rel
         return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
 
+    def _node_index(self) -> str:
+        return self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
+
+    def _tool_key(self, index: str) -> str:
+        access = self.config.security
+        payload = json.dumps([
+            index, sorted((k, str(v)) for k, v in self.config.mounts.items()),
+            sorted(access.broker_skills), sorted(access.skill_policies),
+        ])
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def refresh_tool_status(self) -> None:
+        """Compare live access and discovery with the frozen epoch without rewriting the prefix."""
+        self.tools_rotate_required = self._tool_key(self._node_index()) != self._epoch_tool_key
+
     def _assemble_zone_a(self) -> str:
-        idx = self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
+        idx = self._node_index()
+        self._epoch_tool_key = self._tool_key(idx)
+        self.tools_rotate_required = False
         parts = [
             KERNEL_SYSTEM_CONSTITUTION.strip(),
             f"<soul>\n{self._read_opt('identity/SOUL.md')}\n</soul>",
@@ -449,6 +466,7 @@ class EpochMMU:
     def _persist_active_epoch(self) -> None:
         payload = {
             "epoch_id": self.epoch_id, "zone_a": self.zone_a, "zone_b": self.zone_b,
+            "epoch_tool_key": self._epoch_tool_key,
             "input_event": self.input_event, "prefix_version": self.prefix_version,
             "zone_c": [asdict(m) for m in self._zone_c], "recipient": self.recipient,
             "started_at_ts": self.started_at_ts, "last_activity_ts": self.last_activity_ts,
@@ -479,6 +497,13 @@ class EpochMMU:
         self.input_event = raw.get("input_event")
         self.recipient = str(raw.get("recipient", ""))
         self.zone_a, self.zone_b = str(raw["zone_a"]), str(raw["zone_b"])
+        # Older snapshots contain the original index, but no record of broker grants.
+        if "epoch_tool_key" in raw:
+            self._epoch_tool_key = str(raw["epoch_tool_key"])
+        else:
+            index = self.zone_a.partition("<node_index>\n")[2].partition("\n</node_index>")[0]
+            self._epoch_tool_key = self._tool_key(index)
+        self.refresh_tool_status()
         self._zone_c = [_deserialize_msg(x) for x in raw["zone_c"]] if isinstance(raw.get("zone_c"), list) else []
         self.started_at_ts = float(raw.get("started_at_ts", self.started_at_ts))
         self.last_activity_ts = float(raw.get("last_activity_ts", self.started_at_ts))

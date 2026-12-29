@@ -90,6 +90,15 @@ def test_declare_and_approve_only_selected_broker(tmp_path: Path, capsys: pytest
     assert WorkbenchManifest.load(wb).declared_broker_skills == ("other", "tracker")
 
 
+def test_missing_broker_path_is_a_setup_blocker(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    home, wb = _prepare(tmp_path)
+    _wizard(capsys, home, wb, "tracker", "--declare-broker", "--mount", "--approve-broker")
+    with (wb / "workbench.toml").open("a") as out:
+        out.write('\n[toolbox.broker_env]\ntracker = ["EVI_BROKER_CONFIG"]\n')
+    checks = _wizard(capsys, home, wb, "tracker", ok=False)
+    assert checks[3]["status"] == "blocked" and "[security.broker_env]" in checks[3]["detail"]
+
+
 def test_never_approve_scaffold_or_policy_denied_skill(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     home, wb = _prepare(tmp_path)
     checks = _wizard(capsys, home, wb, "new", "--create", "--declare-broker", "--approve-broker", "--mount", ok=False)

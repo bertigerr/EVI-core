@@ -32,9 +32,11 @@ from evi.config import (
     _set_toml_table_keys,
     add_broker_skill,
     atomic_write_text,
+    kernel_config_lock,
     load_skill_manifest,
     mount_workbench,
     remove_broker_skills,
+    render_index_md,
     resolve_evi_home,
     unmount_workbench,
 )
@@ -1270,6 +1272,10 @@ def sync_workbench(
                 diff_stat = diff_proc.stdout.strip()
 
         check = check_workbench(wb_root, run_bwrap=run_bwrap)
+    if old_rev != new_rev:
+        with kernel_config_lock(cfg.home):
+            cfg = KernelConfig.load(cfg.home)
+            atomic_write_text(cfg.home / "index.md", render_index_md(cfg.mounts), mode=0o600)
     declared, approved, pending = _broker_summary(cfg, wb_id, wb_root)
     return {
         "synced": True,

@@ -132,6 +132,8 @@ const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
 Each frame follows standard SSE (`event: <name>\ndata: <json>\n\n`), with `: ping\n\n` every 15s:
 
 - `snapshot`: initial `GET /api/v1/state` payload immediately upon connect.
+- `config_reloaded`: one `event_id` per applied reload, delivered to each subscriber, followed by a fresh `snapshot`. Consecutive pending UI reloads with the same options share one queue entry. The state and reload event include `tools_rotate_required`: when true, the live tool index or access differs from the active epoch. Offer **Rotate epoch** (`POST /api/v1/rotate`), not session token rotation. The current prefix stays frozen and access checks apply immediately.
+- `POST /api/v1/skills/run` returns a scrubbed `action_failed` error for sandbox violations. An offline non-signal failure includes `diagnostic` alongside the original `output` and optional parsed `json`.
 - `turn_start`: `{"event_id": 12, "epoch_id": 3, "channel": "cli"}`
 - `thinking_delta`: `{"text": "reasoning chunk..."}` *(scrubbed live chain-of-thought / reasoning summary delta when emitted by the provider; never triggers tool calls)*
 - `text_delta`: `{"text": "chunk..."}` *(scrubbed preview delta; never triggers tool calls)*

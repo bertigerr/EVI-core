@@ -145,9 +145,14 @@ def _approval(
         result = workbench_sdk.approve_workbench_brokers(cfg.home, wb.id, [args.slug])
         report.changed |= bool(result["newly_approved"])
         granted = ref in result["approved_brokers"]
+        cfg = KernelConfig.load(cfg.home)
     if not granted:
         return "blocked", (f"Review {ref}: host execution with workbench credentials. After fixing blockers, "
                            "use --approve-broker (with --mount if needed).")
+    try:
+        cfg.security.broker_env_for(ref, wb)
+    except ValueError as exc:
+        return "blocked", f"{exc}. Review [security.broker_env] in kernel.toml."
     return "ok", f"Host grant for {ref} on disk. Invocation policy: {policy}."
 
 
@@ -171,6 +176,9 @@ def _credentials(wb: WorkbenchManifest, args: argparse.Namespace, report: _Repor
         report.credentials = "skipped", "Sandboxed skills do not receive host credentials."
         return True
     report.credentials = tool_credentials.check(wb.root / wb.secrets_dir, auth_ref, workstation=bool(args.account))
+    if wb.id == "workstation" and args.slug == "mcp" and report.credentials[0] != "blocked":
+        if not (wb.root / wb.secrets_dir / "mcp.servers.json").is_file():
+            report.credentials = "blocked", "Configure the allowed local servers and tools in .creds/mcp.servers.json."
     if report.credentials[0] == "blocked":
         if create_account:
             report.files = "blocked", "Account not saved. Prepare its credential file, then repeat --create."

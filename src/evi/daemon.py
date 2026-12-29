@@ -1275,7 +1275,11 @@ class KernelRuntime:
                         self._egress_cleared.clear()
                     else:
                         self.egress_gate.config = new_cfg
-                    self._emit("config_reloaded", mounts=sorted(new_cfg.mounts))
+                    self.mmu.refresh_tool_status()
+                    self._emit(
+                        "config_reloaded", event_id=ev.id, mounts=sorted(new_cfg.mounts),
+                        tools_rotate_required=self.mmu.tools_rotate_required,
+                    )
                     notice = f"[P0 interrupt] Reloaded node config ({len(new_cfg.mounts)} mount(s))"
                     if payload.get("silent") is True:
                         suppress_ui_log = True
@@ -2065,6 +2069,8 @@ class KernelRuntime:
                 base_secrets = collect_node_secrets(self.config, extra=self._registered_secrets)
                 rc, output = run_brokered_skill(
                     workbench=manifest,
+                    skill_ref=skill_ref,
+                    security=self.config.security,
                     entrypoint=entrypoint,
                     skill_args=skill_args,
                     scratch_home=scratch,
@@ -2132,6 +2138,11 @@ class KernelRuntime:
                 else entrypoint.name
             )
             diag = f"[skill_failed exit_code={rc} skill={wb_id}/{skill_name} entrypoint={rel_entry}]"
+            if not is_brokered:
+                diag += (
+                    "\nRan offline in bwrap without host credentials or network. "
+                    "For a trusted connector, declare and approve its exact broker skill."
+                )
             return (f"{diag}\n{output}" if output else diag), True
         # Keep the data boundary even for compact or truncated broker envelopes.
         if is_brokered and output.lstrip().startswith("{") and '"evi.workstation.v1"' in output:
