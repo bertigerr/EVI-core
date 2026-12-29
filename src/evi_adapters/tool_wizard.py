@@ -23,6 +23,7 @@ from evi.config import (
 )
 from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint
 from evi.db import KernelDB
+from evi.mmu import saved_tools_need_rotation
 from evi.sandbox import SecretScrubber
 from evi_adapters import skills, tool_credentials, workbench_sdk
 from evi_adapters.operator import _owner_status
@@ -38,6 +39,7 @@ class _Report:
     declaration: _Check = _SKIPPED
     approval: _Check = _SKIPPED
     mount: _Check = _SKIPPED
+    rotation: _Check = _SKIPPED
     changed: bool = False
 
     def checks(self) -> list[dict[str, str]]:
@@ -45,8 +47,7 @@ class _Report:
             ("Skill / workstation.toml", self.files), ("Credentials", self.credentials),
             ("workbench.toml declaration", self.declaration), ("kernel.toml approval", self.approval),
             ("Mount & reload", self.mount),
-            ("Session Rotate", ("required", "After reload, run /rotate in chat to refresh the frozen index. "
-                                "No session was rotated.")),
+            ("Session Rotate", self.rotation),
         )
         return [{"step": name, "status": status, "detail": detail} for name, (status, detail) in steps]
 
@@ -339,6 +340,15 @@ def run(args: argparse.Namespace, stdout: TextIO) -> int:
         except (OSError, ValueError, RuntimeError):
             report.files = "blocked", "Check paths, permissions and TOML, then repeat the command."
         _reload(cfg, report)
+        if report.mount[0] in {"queued", "ok"}:
+            latest = KernelConfig.load(cfg.home) if report.changed else cfg
+            stale = saved_tools_need_rotation(latest)
+            if stale is None:
+                report.rotation = "unknown", "No comparable epoch. Check the chat banner after reload."
+            elif stale:
+                report.rotation = "required", "After reload, use /rotate in chat to refresh the frozen tool list."
+            else:
+                report.rotation = "ok", "The saved epoch already matches the tool list on disk."
     checks = report.checks()
     ok = not any(step["status"] == "blocked" for step in checks)
     if args.as_json:

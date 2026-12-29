@@ -27,7 +27,6 @@ def _wizard(
     assert not captured.err
     report = json.loads(captured.out)
     assert report["ok"] is ok and len(report["checks"]) == 6
-    assert report["checks"][5]["status"] == "required" and "/rotate" in report["checks"][5]["detail"]
     checks: list[dict[str, Any]] = report["checks"]
     return checks
 
@@ -61,7 +60,11 @@ def test_scaffold_queue_once_and_keep_active_epoch(tmp_path: Path, capsys: pytes
                 assert (wb / "skills/report" / name).is_file()
             checks = _wizard(capsys, home, wb, "report")
             assert "unverified" in checks[4]["detail"]
-            assert EpochMMU(KernelConfig.load(home), db).zone_a == previous
+            restored = EpochMMU(KernelConfig.load(home), db)
+            assert restored.zone_a == previous
+            assert checks[5]["status"] == "required" and "/rotate" in checks[5]["detail"]
+            restored.rotate_epoch("Catalog refreshed")
+            assert _wizard(capsys, home, wb, "report")[5]["status"] == "ok"
             events = db.conn.execute("SELECT source, event_type, payload FROM inbox_queue").fetchall()
             assert len(events) == 1 and events[0]["source"] == "operator" and events[0]["event_type"] == "reload_config"
             assert json.loads(events[0]["payload"]) == {"silent": True, "tools_changed": True}

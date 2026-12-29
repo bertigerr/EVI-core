@@ -48,6 +48,31 @@ You are ROOT, the supervisor process of an EVI node. Operate under these system 
    unavailable—call self_inspect(topic?) if present and ground your answer in this node's live state and
    active interface. Do not volunteer feature tours during ordinary tasks."""
 
+def _tool_key(cfg: KernelConfig, index: str) -> str:
+    payload = json.dumps([
+        index, sorted((k, str(v)) for k, v in cfg.mounts.items()),
+        sorted(cfg.security.broker_skills), sorted(cfg.security.skill_policies),
+    ])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def saved_tools_need_rotation(cfg: KernelConfig) -> bool | None:
+    """Compare the on-disk catalog with the last saved epoch, without becoming its owner."""
+    runtime = cfg.home / "runtime"
+    snapshot = runtime / "active_epoch.json"
+    try:
+        if snapshot.is_symlink():
+            return None
+        raw = json.loads(snapshot.read_bytes())
+        key = raw.get("epoch_tool_key") if isinstance(raw, dict) else None
+        if not key:
+            return None
+        index = (cfg.home / "index.md").read_text(encoding="utf-8").strip()
+        return key != _tool_key(cfg, index or render_index_md(cfg.mounts).strip())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def snapshot_kv_hit_pct(raw: dict[str, Any]) -> float | None:
     # Before per-counter telemetry, zero also meant the provider omitted cache usage.
     hit = raw.get("last_kv_hit_pct")
@@ -158,21 +183,13 @@ class EpochMMU:
     def _node_index(self) -> str:
         return self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
 
-    def _tool_key(self, index: str) -> str:
-        access = self.config.security
-        payload = json.dumps([
-            index, sorted((k, str(v)) for k, v in self.config.mounts.items()),
-            sorted(access.broker_skills), sorted(access.skill_policies),
-        ])
-        return hashlib.sha256(payload.encode()).hexdigest()
-
     def refresh_tool_status(self) -> None:
         """Compare live access and discovery with the frozen epoch without rewriting the prefix."""
-        self.tools_rotate_required = self._tool_key(self._node_index()) != self._epoch_tool_key
+        self.tools_rotate_required = _tool_key(self.config, self._node_index()) != self._epoch_tool_key
 
     def _assemble_zone_a(self) -> str:
         idx = self._node_index()
-        self._epoch_tool_key = self._tool_key(idx)
+        self._epoch_tool_key = _tool_key(self.config, idx)
         self.tools_rotate_required = False
         parts = [
             KERNEL_SYSTEM_CONSTITUTION.strip(),
@@ -502,7 +519,7 @@ class EpochMMU:
             self._epoch_tool_key = str(raw["epoch_tool_key"])
         else:
             index = self.zone_a.partition("<node_index>\n")[2].partition("\n</node_index>")[0]
-            self._epoch_tool_key = self._tool_key(index)
+            self._epoch_tool_key = _tool_key(self.config, index)
         self.refresh_tool_status()
         self._zone_c = [_deserialize_msg(x) for x in raw["zone_c"]] if isinstance(raw.get("zone_c"), list) else []
         self.started_at_ts = float(raw.get("started_at_ts", self.started_at_ts))

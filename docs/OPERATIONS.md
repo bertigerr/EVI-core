@@ -309,10 +309,10 @@ Read each status in order:
    owner with `evi up`; if a running service does not pick up the change,
    restart it. When a step is blocked, earlier successful edits can remain
    on disk. Fix the indicated issue and rerun the same command.
-6. **Session Rotate.** After reload, use `/rotate` in chat (or Rotate in
-   Active Space) to refresh a pre-existing session's frozen index. The
-   reminder is unconditional: the wizard does not inspect conversation
-   history or certify that any particular session has rotated.
+6. **Session Rotate.** The wizard compares the saved epoch's catalog
+   fingerprint with the on-disk configuration. If required, use `/rotate`
+   in chat or **Rotate epoch** in Active Space after reload. `unknown`
+   means there is no comparable snapshot. No automatic rotation occurs.
 
 ## Skill improvement loop
 
