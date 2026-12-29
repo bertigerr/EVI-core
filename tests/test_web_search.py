@@ -14,6 +14,45 @@ from evi_adapters import web_search
 from evi_adapters.runtime import open_runtime
 
 
+@pytest.fixture(autouse=True)
+def _isolated_web(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in (web_search.SEARXNG_ENV, web_search.EXA_ENV, web_search.TAVILY_ENV):
+        monkeypatch.delenv(variable, raising=False)
+
+
+def test_exa_then_tavily_only_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(web_search.EXA_ENV, "example-exa")
+    monkeypatch.setenv(web_search.TAVILY_ENV, "example-tavily")
+    with patch.object(web_search, "HTTPSConnection") as conn:
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"results":[{"url":"https://example.org/","highlights":["A","B"]}]}'
+        out = json.loads(web_search.search("public"))
+        assert out["provider"] == "Exa" and out["untrusted_web_results"][0]["snippet"] == "A B"
+        assert conn.return_value.request.call_args.args[3]["x-api-key"] == "example-exa"
+        response.read.return_value = b'{"results":[]}'
+        assert json.loads(web_search.search("other"))["untrusted_web_results"] == []
+        assert conn.call_count == 2
+
+        conn.return_value.getresponse.side_effect = [type("Limited", (), {"status": 429})(), response]
+        response.read.return_value = b'{"results":[{"url":"https://example.org/","content":"backup"}]}'
+        out = json.loads(web_search.search("public"))
+        assert out["provider"] == "Tavily" and out["untrusted_web_results"][0]["snippet"] == "backup"
+        assert [c.args[0] for c in conn.call_args_list[-2:]] == ["api.exa.ai", "api.tavily.com"]
+        headers = conn.return_value.request.call_args.args[3]
+        assert headers["Authorization"] == "Bearer example-tavily" and "x-api-key" not in headers
+
+
+def test_searx_never_falls_through_to_cloud(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(web_search.SEARXNG_ENV, "http://localhost:8888")
+    monkeypatch.setenv(web_search.EXA_ENV, "example-exa")
+    with patch.object(web_search, "HTTPConnection") as local, patch.object(web_search, "HTTPSConnection") as cloud:
+        local.return_value.getresponse.return_value.status = 503
+        with pytest.raises(ValueError, match="503"):
+            web_search.search("public")
+        cloud.assert_not_called()
+
+
 def test_search_grants_and_dispatch(tmp_path: Path) -> None:
     home = init_evi_home(tmp_path / "home").home
     wb = tmp_path / "public"

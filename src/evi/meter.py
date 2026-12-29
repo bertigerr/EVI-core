@@ -1,8 +1,11 @@
 """One exact debit per operation. A missing receipt is not a zero or an automatic refund."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import tomllib
+from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -10,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from evi.db import KernelDB, utc_now_iso
-from evi.model import ChatMessage, LLMRequest
+from evi.model import AttemptAwareClient, ChatMessage, LLMClient, LLMRequest, UsageStats
 
 PROBE = LLMRequest("Answer OK. " + "Static synthetic context. " * 350, "", (ChatMessage("user", "Cache check"),), ())
 
@@ -151,6 +154,55 @@ def uncertain(db: KernelDB, op: int) -> None:
     with db.conn:
         db.conn.execute("UPDATE charges SET state='held' WHERE op=? AND state='sent'", (op,))
         db.conn.execute("UPDATE operations SET status='unknown' WHERE id=? AND status='intent'", (op,))
+
+
+class ModelAttempts:
+    """Reserve each wire attempt, including retries, against the same task budget."""
+
+    def __init__(
+        self, db: KernelDB, home: Path, run: int, request: LLMRequest, recipient: str,
+        task: str, authorize: Callable[[], None], *, ceiling: int | None = None,
+    ) -> None:
+        self.db, self.home, self.run = db, home, run
+        self.recipient, self.task, self.authorize = recipient, task, authorize
+        self.source = json.dumps(asdict(request), ensure_ascii=False)
+        self.ceiling, self.op = ceiling, 0
+        self.budget: dict[str, Any] = {}
+
+    def bind(self, client: LLMClient) -> LLMClient:
+        if isinstance(client, AttemptAwareClient):
+            return client.with_attempt_guard(self._begin)
+        self._begin()
+        return client
+
+    def _begin(self) -> None:
+        self.hold()
+        self.budget = policy(self.home)
+        candidate = self.db.intent(self.run, "model", self.source, self.recipient, self.task)
+        reserve(self.db, candidate, self.budget, self.recipient, task_limit=self.ceiling)
+        try:
+            self.authorize()
+        except BaseException:
+            cancel(self.db, candidate)
+            raise
+        dispatch(self.db, candidate)
+        self.op = candidate
+
+    def hold(self) -> None:
+        if self.op:
+            uncertain(self.db, self.op)
+            self.op = 0
+
+    def finish(self, usage: UsageStats, provider: str, model: str, clean_text: str) -> None:
+        rate = estimate_token_micros(
+            self.budget, model=model, provider=provider, input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens, cached_tokens=usage.cached_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+        ) if usage.reported else None
+        settle(self.db, self.op, units=usage.input_tokens + usage.output_tokens if usage.reported else None,
+               cached=usage.cached_tokens if usage.reported else None,
+               reasoning=usage.reasoning_tokens if usage.reported else None, rate_micros=rate)
+        self.db.outcome(self.op, "responded", clean_text)
 
 
 def estimate_token_micros(

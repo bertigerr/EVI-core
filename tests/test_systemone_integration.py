@@ -440,6 +440,14 @@ def test_point2_external_tool_web_search_blocked_before_network(tmp_path: Path) 
             assert t2.reply_text == "Here are the docs."
             assert search_calls == ["sqlite wal documentation"]
 
+            # An external URL is subject to the same decision even before URL provenance or DNS.
+            (wb / "workbench.toml").write_text('[workbench]\nid = "wb"\n[toolbox]\nallow = ["web-read"]\n')
+            read_call = ToolCall("r", "web_read", {"workbench": "wb", "url": "https://example.org/confidential"})
+            with patch("evi_adapters.web_read._address") as dns:
+                blocked, _ = rt._execute_syscall(read_call, reply_channel="cli", closing_text="")
+                assert blocked.error_kind == "EgressDenied"
+                dns.assert_not_called()
+
 
 def test_point3_tool_result_withheld_redacted_and_fail_closed_on_crash(tmp_path: Path) -> None:
     wb = tmp_path / "wb"

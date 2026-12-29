@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import ast
 import difflib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import sys
-from collections.abc import Sequence
+import tempfile
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,21 +22,24 @@ from evi.config import (
     WorkbenchManifest,
     add_broker_skill,
     atomic_write_text,
+    load_skill_manifest,
     remove_broker_skills,
     render_index_md,
 )
-from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
+from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint
 from evi.db import utc_now_iso
 from evi.model import ChatMessage, LLMClient, LLMRequest
 from evi.sandbox import (
     REDACTED,
     SandboxViolationError,
     SecretScrubber,
+    copy_workspace,
     ensure_within_directory,
     probe_bwrap_namespaces,
     resolve_workbench_secrets_dir,
+    sensitive_path,
 )
-from evi_adapters import reflect
+from evi_adapters import _skill_smoke, reflect
 from evi_adapters.operator import node_scrubber
 
 _TASK_PID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
@@ -44,6 +50,13 @@ _BANNED_IMPORTS = frozenset({"ctypes", "_ctypes", "importlib", "pty", "marshal",
 _ALLOWED_SDK_IMPORTS = frozenset({"evi_tool"})
 _NET_IMPORTS = frozenset({"urllib", "http", "socket", "ssl", "imaplib", "smtplib", "ftplib", "poplib", "xmlrpc"})
 _FS_WRITE_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir", "mkdir", "replace", "rename"})
+
+_SMOKE_GUIDANCE = """
+Installed tests are retained locally. Propose only additional tests within available_smoke_cases.
+For deterministic output prefer the optional "expect_output_equals" string to substring assertions.
+The runner combines stdout and stderr and strips outer whitespace BEFORE checking. For print("UP")
+expect exactly "UP" with NO trailing newline. Never add whitespace to the expected text.
+"""
 
 _DISTILL_SYSTEM_PROMPT = """You are the deterministic skill compiler for EVI.
 Convert a repeated workflow (from scrubbed verbose traces, task traces, or a clear goal) into a compact,
@@ -74,7 +87,7 @@ Hard rules:
 5. smoke_cases MUST contain at least one real functional offline test case (for example default invocation over
    `/work` or representative non-help arguments). A smoke suite with only `--help`/`-h` is rejected.
 6. Keep script_py concise and focused so the JSON output stays compact and valid.
-"""
+""" + _SMOKE_GUIDANCE
 
 _PATCH_SYSTEM_PROMPT = """You are the deterministic skill repair compiler for EVI.
 Diagnose and fix a concrete bug in an EXISTING deterministic Python 3.12 standard-library skill
@@ -100,10 +113,9 @@ Hard rules:
    from existing SKILL.md and skill.toml unless the fix explicitly requires correcting them.
 2. script_py MUST use Python 3.12 standard library ONLY (plus optional `import evi_tool` Micro-SDK helpers;
    zero third-party imports). NEVER use shell=True, os.system, os.popen, eval, or exec.
-3. Preserve existing valid offline smoke_cases when present AND include at least one concrete non-help
-   regression smoke test case verifying the fix.
+3. Include at least one concrete non-help regression test for the fix.
 4. Keep output deterministic and secret-free. Exit 0 on success and non-zero with clear stderr on error.
-"""
+""" + _SMOKE_GUIDANCE
 
 
 def staging_skills_dir(home: Path) -> Path:
@@ -252,40 +264,42 @@ def _validate_skill_md(skill_md: str, scrubber: SecretScrubber) -> str:
     return clean
 
 
-def _validate_smoke_cases(raw_cases: Any, scrubber: SecretScrubber) -> list[dict[str, Any]]:
-    if not isinstance(raw_cases, list) or not raw_cases:
-        raise ValueError("Compiled skill must provide at least one smoke test case")
-    validated: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_cases[:16]):
-        if not isinstance(item, dict):
-            raise ValueError(f"Smoke case #{idx} must be a JSON object")
-        name = str(item.get("name") or f"case-{idx + 1}").strip()[:64]
-        raw_args = item.get("args", [])
-        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
-            raise ValueError(f"Smoke case {name!r}: 'args' must be a list of strings")
-        args = [scrubber.scrub(a) for a in raw_args[:64]]
-        raw_rc = item.get("expected_exit_code", 0)
-        if not isinstance(raw_rc, int) or isinstance(raw_rc, bool):
-            raise ValueError(f"Smoke case {name!r}: 'expected_exit_code' must be an integer")
-        raw_inc = item.get("expect_stdout_contains", [])
-        raw_exc = item.get("expect_stdout_not_contains", [])
-        if not isinstance(raw_inc, list) or not isinstance(raw_exc, list):
-            raise ValueError(f"Smoke case {name!r}: stdout expectations must be lists of strings")
-        validated.append(
-            {
-                "name": name,
-                "args": args,
-                "expected_exit_code": raw_rc,
-                "expect_stdout_contains": [scrubber.scrub(str(s)) for s in raw_inc[:16] if str(s)],
-                "expect_stdout_not_contains": [scrubber.scrub(str(s)) for s in raw_exc[:16] if str(s)],
-            }
-        )
-    if not any(
-        not case["args"] or any(arg.strip().lower() not in {"-h", "--help", "help"} for arg in case["args"])
-        for case in validated
-    ):
-        raise ValueError("Compiled skill must include at least one non-help functional smoke test case")
-    return validated
+def _installed_smoke(installed: Path, scrubber: SecretScrubber) -> tuple[str | None, list[dict[str, Any]]]:
+    path = installed / "smoke.json"
+    if path.is_symlink():
+        raise SandboxViolationError("Symlinked installed smoke.json")
+    if not path.exists():
+        return None, []
+    if not path.is_file():
+        raise ValueError("Installed smoke.json must be a regular file")
+    data = path.read_bytes()
+    doc = json.loads(data.decode("utf-8"))
+    cases = _skill_smoke.validate_cases(
+        doc.get("cases") if isinstance(doc, dict) else doc, scrubber, require_functional=False,
+    )
+    return hashlib.sha256(data).hexdigest(), cases
+
+
+def _remaining_slots(prior: list[dict[str, Any]]) -> int:
+    available = _skill_smoke.MAX_CASES - len(prior)
+    if not available:
+        raise ValueError("All 16 smoke slots are occupied; review the installed suite before proposing a repair")
+    return available
+
+
+def _merge_smoke(
+    prior: list[dict[str, Any]], proposed: Any, scrubber: SecretScrubber,
+) -> list[dict[str, Any]]:
+    def contract(case: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in case.items() if key != "name"}
+
+    merged = prior.copy()
+    for case in _skill_smoke.validate_cases(proposed, scrubber):
+        if not any(contract(case) == contract(old) for old in merged):
+            merged.append(case)
+    if len(merged) > _skill_smoke.MAX_CASES:
+        raise ValueError(f"Retained and proposed smoke cases exceed {_skill_smoke.MAX_CASES}; propose fewer cases")
+    return merged
 
 
 def _read_task_traces(home: Path, pids: Sequence[str], scrubber: SecretScrubber) -> list[dict[str, Any]]:
@@ -339,13 +353,16 @@ def distill_skill(
 
     existing: dict[str, str] = {}
     installed_dir = _installed_skill_dir(cfg, wb_id, slug)
+    base_sha, prior = _installed_smoke(installed_dir, active_scrubber)
     if installed_dir.is_dir():
+        _check_no_symlinks_tree(installed_dir)
         for rel in ("SKILL.md", "scripts/run.py"):
             cand = installed_dir / rel
             if cand.is_file() and not cand.is_symlink():
                 existing[rel] = active_scrubber.scrub(cand.read_text(encoding="utf-8", errors="replace"))[:8000]
 
     prompt_payload = {
+        "available_smoke_cases": _remaining_slots(prior),
         "workbench": wb_id,
         "skill_name": slug,
         "goal": clean_goal,
@@ -372,9 +389,11 @@ def distill_skill(
 
     skill_md = _validate_skill_md(str(parsed.get("skill_md") or ""), active_scrubber)
     script_py = _validate_script_py(str(parsed.get("script_py") or ""), active_scrubber)
-    smoke_cases = _validate_smoke_cases(parsed.get("smoke_cases"), active_scrubber)
+    smoke_cases = _merge_smoke(prior, parsed.get("smoke_cases"), active_scrubber)
 
     staged_dir = _staged_skill_dir(cfg, wb_id, slug)
+    _check_no_symlinks_tree(staged_dir)
+    (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
     (staged_dir / "scripts").mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic_write_text(staged_dir / "SKILL.md", skill_md, mode=0o600)
     atomic_write_text(staged_dir / "scripts/run.py", script_py, mode=0o700)
@@ -388,6 +407,7 @@ def distill_skill(
             "tasks": [t["pid"] for t in task_traces],
             "goal": bool(clean_goal),
         },
+        "base_smoke_sha256": base_sha,
         "cases": smoke_cases,
     }
     atomic_write_text(staged_dir / "smoke.json", json.dumps(smoke_doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
@@ -405,7 +425,7 @@ def distill_skill(
     }
 
 
-def patch_skill(
+def compile_repair(
     cfg: KernelConfig,
     *,
     workbench: str,
@@ -413,12 +433,11 @@ def patch_skill(
     symptom: str,
     failure_output: str = "",
     fix_goal: str = "",
-    run_tests: bool = True,
     llm: LLMClient | None = None,
     scrubber: SecretScrubber | None = None,
     decision_backend: Any | None = None,
     decision_enabled: bool | None = None,
-) -> dict[str, Any]:
+) -> tuple[str, str, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
     """Compile a quarantined bug-fix patch + regression smoke test for an existing installed skill."""
     wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
     if wb_id not in cfg.mounts:
@@ -444,7 +463,8 @@ def patch_skill(
         )
 
     existing: dict[str, str] = {}
-    for rel, limit in (("SKILL.md", 12_000), ("skill.toml", 8_000), ("smoke.json", 8_000)):
+    base_sha, prior = _installed_smoke(installed_dir, active_scrubber)
+    for rel, limit in (("SKILL.md", 12_000), ("skill.toml", 8_000)):
         cand = installed_dir / rel
         if cand.is_file() and not cand.is_symlink():
             existing[rel] = active_scrubber.scrub(cand.read_text(encoding="utf-8", errors="replace"))[:limit]
@@ -452,6 +472,7 @@ def patch_skill(
     existing[rel_entry] = active_scrubber.scrub(entrypoint.read_text(encoding="utf-8", errors="replace"))[:24_000]
 
     prompt_payload = {
+        "available_smoke_cases": _remaining_slots(prior),
         "workbench": wb_id,
         "skill_name": slug,
         "symptom": clean_symptom,
@@ -478,13 +499,40 @@ def patch_skill(
 
     skill_md = _validate_skill_md(str(parsed.get("skill_md") or ""), active_scrubber)
     script_py = _validate_script_py(str(parsed.get("script_py") or ""), active_scrubber)
-    smoke_cases = _validate_smoke_cases(parsed.get("smoke_cases"), active_scrubber)
+    smoke_cases = _merge_smoke(prior, parsed.get("smoke_cases"), active_scrubber)
 
+    return skill_md, script_py, base_sha, prior, smoke_cases
+
+
+def patch_skill(
+    cfg: KernelConfig,
+    *,
+    workbench: str,
+    name: str,
+    symptom: str,
+    failure_output: str = "",
+    fix_goal: str = "",
+    run_tests: bool = True,
+    llm: LLMClient | None = None,
+    scrubber: SecretScrubber | None = None,
+    decision_backend: Any | None = None,
+    decision_enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Stage a compiled repair for manual review and optional offline smoke testing."""
+    wb_id, slug = parse_skill_ref(f"{workbench}/{name}")
+    active_scrubber = scrubber or node_scrubber(cfg)
+    clean_symptom = active_scrubber.scrub(symptom.strip())[:4000]
+    skill_md, script_py, base_sha, prior, smoke_cases = compile_repair(
+        cfg, workbench=wb_id, name=slug, symptom=clean_symptom, failure_output=failure_output,
+        fix_goal=fix_goal, llm=llm, scrubber=active_scrubber,
+        decision_backend=decision_backend, decision_enabled=decision_enabled,
+    )
     staged_dir = _staged_skill_dir(cfg, wb_id, slug)
+    _check_no_symlinks_tree(staged_dir)
+    (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
     (staged_dir / "scripts").mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic_write_text(staged_dir / "SKILL.md", skill_md, mode=0o600)
     atomic_write_text(staged_dir / "scripts/run.py", script_py, mode=0o700)
-    (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
     smoke_doc = {
         "workbench": wb_id,
         "skill": slug,
@@ -492,6 +540,7 @@ def patch_skill(
         "symptom": clean_symptom[:300],
         "created_at": utc_now_iso(),
         "model": f"{cfg.root.provider}/{cfg.root.model}",
+        "base_smoke_sha256": base_sha,
         "cases": smoke_cases,
     }
     atomic_write_text(
@@ -517,6 +566,7 @@ def patch_skill(
         "ref": ref,
         "staging_dir": str(staged_dir),
         "smoke_cases": len(smoke_cases),
+        "retained_cases": len(prior),
         "smoke_test": smoke_test,
         "audit": staged_view["audit"],
         "diffs": staged_view["diffs"],
@@ -528,22 +578,62 @@ def patch_skill(
     }
 
 
-def _is_smoke_passed(staged_dir: Path) -> bool:
-    receipt_path = staged_dir / "smoke_passed.json"
-    script_path = staged_dir / "scripts/run.py"
-    if (
-        not receipt_path.is_file()
-        or receipt_path.is_symlink()
-        or not script_path.is_file()
-        or script_path.is_symlink()
-    ):
+def _snapshot(staged: Path) -> dict[str, bytes]:
+    _check_no_symlinks_tree(staged)
+    return {rel: (staged / rel).read_bytes() for rel in ("SKILL.md", "scripts/run.py", "smoke.json")}
+
+
+def _hashes(files: dict[str, bytes]) -> dict[str, str]:
+    return {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()}
+
+
+def _hidden_dirs(cfg: KernelConfig) -> set[Path]:
+    return {cfg.home, *(resolve_workbench_secrets_dir(p) for p in cfg.mounts.values())}
+
+
+def _installed_state(cfg: KernelConfig, installed: Path) -> dict[str, str]:
+    """Bind the receipt to local skill resources, not just the generated script."""
+    hidden = _hidden_dirs(cfg)
+    state: dict[str, str] = {}
+    if not installed.is_dir():
+        return state
+    for root, dirs, names in installed.walk():
+        dirs[:] = [d for d in dirs if not sensitive_path(Path(d)) and root / d not in hidden]
+        for name in names:
+            path = root / name
+            if (sensitive_path(Path(name)) or path in hidden or path.is_symlink() or not path.is_file()):
+                continue
+            with path.open("rb") as stream:
+                state[path.relative_to(installed).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return state
+
+
+def _remove_legacy_scripts(root: Path, slug: str) -> None:
+    for legacy_name in {f"{slug}.py", f"{slug.replace('-', '_')}.py"}:
+        legacy = root / "scripts" / legacy_name
+        if legacy.is_file() and not legacy.is_symlink() and legacy.name != "run.py":
+            legacy.unlink()
+
+
+def _is_smoke_passed(
+    cfg: KernelConfig, staged: Path, installed: Path | None, files: dict[str, bytes] | None = None,
+) -> bool:
+    receipt = staged / "smoke_passed.json"
+    if installed is None or not receipt.is_file() or receipt.is_symlink():
         return False
     try:
-        script_sha = hashlib.sha256(script_path.read_bytes()).hexdigest()
-        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        rec = json.loads(receipt.read_text(encoding="utf-8"))
+        path = installed / "smoke.json"
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            return False
+        return (
+            isinstance(rec, dict) and rec.get("passed") is True
+            and rec.get("ref") == f"{staged.parent.name}/{staged.name}"
+            and rec.get("installed") == _installed_state(cfg, installed)
+            and rec.get("files") == _hashes(files if files is not None else _snapshot(staged))
+        )
+    except (OSError, ValueError, SandboxViolationError):
         return False
-    return isinstance(rec, dict) and rec.get("passed") is True and rec.get("script_sha256") == script_sha
 
 
 def list_staged_skills(cfg: KernelConfig) -> list[dict[str, Any]]:
@@ -570,7 +660,9 @@ def list_staged_skills(cfg: KernelConfig) -> list[dict[str, Any]]:
             if slug_dir.is_symlink() or not slug_dir.is_dir():
                 continue
             wb_id, slug = wb_dir.name, slug_dir.name
-            installed_exists = wb_id in cfg.mounts and (cfg.mounts[wb_id] / "skills" / slug).is_dir()
+            installed = None
+            if wb_id in cfg.mounts and WB_ID_RE.fullmatch(wb_id) and SKILL_NAME_RE.fullmatch(slug):
+                installed = _installed_skill_dir(cfg, wb_id, slug)
             items.append(
                 {
                     "ref": f"{wb_id}/{slug}",
@@ -580,8 +672,8 @@ def list_staged_skills(cfg: KernelConfig) -> list[dict[str, Any]]:
                     "has_script": (slug_dir / "scripts/run.py").is_file()
                     and not (slug_dir / "scripts/run.py").is_symlink(),
                     "has_smoke": (slug_dir / "smoke.json").is_file() and not (slug_dir / "smoke.json").is_symlink(),
-                    "smoke_passed": _is_smoke_passed(slug_dir),
-                    "installed_exists": installed_exists,
+                    "smoke_passed": _is_smoke_passed(cfg, slug_dir, installed),
+                    "installed_exists": installed is not None and installed.is_dir(),
                 }
             )
     return items
@@ -631,7 +723,7 @@ def show_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
         "files": files_out,
         "diffs": diffs_out,
         "audit": audit_out,
-        "smoke_passed": _is_smoke_passed(staged_dir),
+        "smoke_passed": _is_smoke_passed(cfg, staged_dir, installed_dir),
         "existing_installed": existing_installed,
     }
 
@@ -647,60 +739,48 @@ def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
         raise FileNotFoundError(f"Staged skill not found: {wb_id}/{slug}")
     _check_no_symlinks_tree(staged_dir)
 
-    entrypoint = resolve_skill_entrypoint(staged_dir, slug)
-    if entrypoint.suffix == ".py":
-        _validate_script_py(entrypoint.read_text(encoding="utf-8"), active_scrubber)
-    smoke_path = staged_dir / "smoke.json"
-    if not smoke_path.is_file() or smoke_path.is_symlink():
-        raise FileNotFoundError(f"Missing smoke.json in staged skill {wb_id}/{slug}")
-    smoke_doc = json.loads(smoke_path.read_text(encoding="utf-8"))
-    cases = _validate_smoke_cases(smoke_doc.get("cases") if isinstance(smoke_doc, dict) else smoke_doc, active_scrubber)
+    (staged_dir / "smoke_passed.json").unlink(missing_ok=True)
+    installed = _installed_skill_dir(cfg, wb_id, slug)
+    base_sha, prior = _installed_smoke(installed, active_scrubber)
+    files = _snapshot(staged_dir)
+    skill_md = _validate_skill_md(files["SKILL.md"].decode(), active_scrubber)
+    script_py = _validate_script_py(files["scripts/run.py"].decode(), active_scrubber)
+    doc = json.loads(files["smoke.json"].decode())
+    base = doc.get("base_smoke_sha256") if isinstance(doc, dict) else None
+    cases = _skill_smoke.validate_cases(doc.get("cases") if isinstance(doc, dict) else doc, active_scrubber)
+    if base != base_sha or cases[:len(prior)] != prior:
+        raise ValueError("Installed smoke checks changed or were dropped; regenerate the staged skill")
 
-    wb_root = cfg.mounts[wb_id].resolve()
-    manifest = WorkbenchManifest.load_optional(wb_id, wb_root)
-    hidden_secrets = [resolve_workbench_secrets_dir(p) for p in cfg.mounts.values()]
-    scratch = cfg.home / "runtime/scratch"
-
-    results: list[dict[str, Any]] = []
-    all_passed = True
-    for case in cases:
-        rc, output = run_sandboxed_skill(
-            workbench=manifest,
-            entrypoint=entrypoint,
-            skill_args=case["args"],
-            evi_home=cfg.home,
-            scratch_home=scratch,
-            scrubber=active_scrubber,
-            hidden_secret_dirs=hidden_secrets,
-            staged_override=(slug, staged_dir),
+    manifest = WorkbenchManifest.load_optional(wb_id, cfg.mounts[wb_id].resolve())
+    hidden = _hidden_dirs(cfg)
+    state = _installed_state(cfg, installed)
+    if state.get("smoke.json") != base_sha:
+        raise ValueError("Installed smoke checks changed; regenerate the staged skill")
+    # Run the validated promotion payload, not a mutable draft or its answer key.
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = Path(tmp) / slug
+        if installed.is_dir():
+            _check_no_symlinks_tree(installed)
+            copy_workspace(installed, payload, hidden | {installed / "smoke.json", installed / "smoke_passed.json"})
+            _remove_legacy_scripts(payload, slug)
+        (payload / "scripts").mkdir(parents=True, exist_ok=True)
+        (payload / "SKILL.md").write_text(skill_md, encoding="utf-8")
+        entrypoint = payload / "scripts/run.py"
+        entrypoint.write_text(script_py, encoding="utf-8")
+        results = _skill_smoke.run_cases(
+            manifest, payload, entrypoint, cases, scrubber=active_scrubber, staged=True,
+            hidden_secret_dirs=list(hidden), max_output_files=load_skill_manifest(payload, slug).io.max_output_files,
         )
-        failures: list[str] = []
-        if rc != case["expected_exit_code"]:
-            failures.append(f"exit_code={rc} (expected {case['expected_exit_code']})")
-        for needle in case["expect_stdout_contains"]:
-            if needle not in output:
-                failures.append(f"missing expected substring: {needle!r}")
-        for forbidden in case["expect_stdout_not_contains"]:
-            if forbidden in output:
-                failures.append(f"found forbidden substring: {forbidden!r}")
-        passed = not failures
-        all_passed = all_passed and passed
-        results.append(
-            {
-                "name": case["name"],
-                "args": case["args"],
-                "exit_code": rc,
-                "passed": passed,
-                "failures": failures,
-                "output": output,
-            }
-        )
-    if all_passed and entrypoint.is_file():
+    all_passed = all(row["passed"] for row in results)
+    if _snapshot(staged_dir) != files or _installed_state(cfg, installed) != state:
+        raise ValueError("Skill inputs changed during smoke testing; rerun the test")
+    if all_passed:
         receipt = {
             "ref": f"{wb_id}/{slug}",
             "passed": True,
             "tested_at": utc_now_iso(),
-            "script_sha256": hashlib.sha256(entrypoint.read_bytes()).hexdigest(),
+            "files": _hashes(files),
+            "installed": state,
             "cases": len(results),
         }
         atomic_write_text(
@@ -713,7 +793,29 @@ def test_staged_skill(cfg: KernelConfig, ref: str, *, scrubber: SecretScrubber |
     return {"ref": f"{wb_id}/{slug}", "passed": all_passed, "cases": results}
 
 
+@contextmanager
+def promotion_lock(home: Path, ref: str = "") -> Iterator[None]:
+    """Never race a loop or block the runtime behind an operator's test run."""
+    name = f"skill-{hashlib.sha256(ref.encode()).hexdigest()}.lock" if ref else "skill-promotion.lock"
+    with (home / "runtime" / name).open("a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Skill review in progress; try again once it completes") from None
+        yield
+
+
 def approve_staged_skill(
+    cfg: KernelConfig, ref: str, *, broker: bool = False, scrubber: SecretScrubber | None = None,
+) -> dict[str, Any]:
+    with promotion_lock(cfg.home), promotion_lock(cfg.home, ref.strip()):
+        wb, slug = parse_skill_ref(ref)
+        if (cfg.home / "runtime/improvement" / wb / f"{slug}.json").exists():
+            raise ValueError("Enrolled in skill loop; review and stop that loop before ordinary promotion")
+        return _promote(cfg, ref, broker=broker, scrubber=scrubber)
+
+
+def _promote(
     cfg: KernelConfig,
     ref: str,
     *,
@@ -732,33 +834,36 @@ def approve_staged_skill(
     script_path = staged_dir / "scripts/run.py"
     if not skill_md_path.is_file() or not script_path.is_file():
         raise ValueError(f"Staged skill {wb_id}/{slug} must contain SKILL.md and scripts/run.py")
-    skill_md = _validate_skill_md(skill_md_path.read_text(encoding="utf-8"), active_scrubber)
-    script_py = _validate_script_py(script_path.read_text(encoding="utf-8"), active_scrubber)
+    dest_dir = _installed_skill_dir(cfg, wb_id, slug)
+    if dest_dir.exists():
+        _check_no_symlinks_tree(dest_dir)
+    files = {"SKILL.md": skill_md_path.read_bytes(), "scripts/run.py": script_path.read_bytes()}
+    skill_md = _validate_skill_md(files["SKILL.md"].decode(), active_scrubber)
+    script_py = _validate_script_py(files["scripts/run.py"].decode(), active_scrubber)
     smoke_path = staged_dir / "smoke.json"
-    smoke_text = smoke_path.read_text(encoding="utf-8") if smoke_path.is_file() else ""
-    if smoke_text and (active_scrubber.scrub(smoke_text) != smoke_text or REDACTED in smoke_text):
-        raise ValueError("Refusing to approve smoke.json containing secrets")
+    smoke_text = ""
+    if smoke_path.is_file():
+        files["smoke.json"] = smoke_path.read_bytes()
+        smoke_text = files["smoke.json"].decode()
+        if active_scrubber.scrub(smoke_text) != smoke_text or REDACTED in smoke_text:
+            raise ValueError("Refusing to approve smoke.json containing secrets")
+        doc = json.loads(smoke_text)
+        if isinstance(doc, dict) and doc.get("base_smoke_sha256") and not (dest_dir / "smoke.json").exists():
+            raise ValueError("Installed smoke checks disappeared; regenerate the staged skill")
 
-    if broker and not _is_smoke_passed(staged_dir):
+    if (broker or (dest_dir / "smoke.json").exists()) and not _is_smoke_passed(cfg, staged_dir, dest_dir, files):
         raise ValueError(
-            f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before approving with --broker"
+            f"Run 'evi skill test {wb_id}/{slug}' and pass all smoke cases before replacing tests or granting --broker"
         )
     skill_ref = f"{wb_id}/{slug}"
     # Offline approval must never leave an existing broker authorization attached to newly promoted code.
     if not broker and skill_ref in cfg.security.broker_skills:
         remove_broker_skills(cfg.home, (skill_ref,))
 
-    dest_dir = _installed_skill_dir(cfg, wb_id, slug)
-    if dest_dir.exists():
-        _check_no_symlinks_tree(dest_dir)
     (dest_dir / "scripts").mkdir(parents=True, exist_ok=True, mode=0o700)
     atomic_write_text(dest_dir / "SKILL.md", skill_md, mode=0o600)
     atomic_write_text(dest_dir / "scripts/run.py", script_py, mode=0o700)
-    # Remove legacy shadowing entrypoints (e.g. scripts/<slug>.py) when promoting scripts/run.py.
-    for legacy_name in {f"{slug}.py", f"{slug.replace('-', '_')}.py"}:
-        legacy = dest_dir / "scripts" / legacy_name
-        if legacy.is_file() and not legacy.is_symlink() and legacy.name != "run.py":
-            legacy.unlink()
+    _remove_legacy_scripts(dest_dir, slug)
     if smoke_text:
         atomic_write_text(dest_dir / "smoke.json", smoke_text, mode=0o600)
 

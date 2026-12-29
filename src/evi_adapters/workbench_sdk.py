@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from evi import skill_io
 from evi.config import (
     SUPPORTED_SKILL_KINDS,
     SUPPORTED_WB_ROLES,
@@ -33,15 +32,15 @@ from evi.config import (
     _set_toml_table_keys,
     add_broker_skill,
     atomic_write_text,
-    init_evi_home,
+    kernel_config_lock,
     load_skill_manifest,
     mount_workbench,
     remove_broker_skills,
+    render_index_md,
     resolve_evi_home,
     unmount_workbench,
 )
-from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint, run_sandboxed_skill
-from evi.db import KernelDB
+from evi.ctl import SKILL_NAME_RE, resolve_skill_entrypoint
 from evi.sandbox import (
     SandboxViolationError,
     SecretScrubber,
@@ -49,7 +48,7 @@ from evi.sandbox import (
     evi_sdk_dir,
     probe_bwrap_namespaces,
 )
-from evi_adapters import decision_module, skills
+from evi_adapters import _skill_smoke, decision_module, skills
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _BANNED_BROKER_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
@@ -337,85 +336,23 @@ def _run_smoke_cases_offline(
     *,
     max_output_files: int,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    raw = json.loads(smoke_path.read_text(encoding="utf-8"))
-    raw_cases = raw.get("cases", []) if isinstance(raw, dict) else []
-    if not isinstance(raw_cases, list) or not raw_cases:
-        return [], ["smoke.json must define a non-empty 'cases' list"]
-
-    results: list[dict[str, Any]] = []
-    errors: list[str] = []
     scrubber = SecretScrubber()
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_root = Path(tmp)
-        evi_home = init_evi_home(tmp_root / "node").home
-        scratch = evi_home / "runtime" / "scratch"
-        with KernelDB(evi_home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-            for idx, item in enumerate(raw_cases[:16]):
-                if not isinstance(item, dict):
-                    errors.append(f"smoke.json case #{idx} must be a JSON object")
-                    continue
-                cname = str(item.get("name") or f"case-{idx + 1}")
-                cargs = [str(a) for a in item.get("args", [])] if isinstance(item.get("args"), list) else []
-                expected_rc = int(item.get("expected_exit_code", 0))
-                inbox_pairs: list[tuple[Path, str]] = []
-                raw_inbox = item.get("inbox_files")
-                if isinstance(raw_inbox, dict):
-                    in_dir = tmp_root / f"inbox_{idx}"
-                    in_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    for fname, content in raw_inbox.items():
-                        safe = skill_io.sanitize_filename(str(fname))
-                        fpath = in_dir / safe
-                        fpath.write_text(str(content), encoding="utf-8")
-                        inbox_pairs.append((fpath, safe))
-                outbox_dir = tmp_root / f"outbox_{idx}"
-                outbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                rc, output = run_sandboxed_skill(
-                    workbench=wb,
-                    entrypoint=entrypoint,
-                    skill_args=cargs,
-                    evi_home=evi_home,
-                    scratch_home=scratch,
-                    scrubber=scrubber,
-                    skill_dir=skill_dir,
-                    inbox_files=inbox_pairs,
-                    outbox_dir=outbox_dir,
-                    timeout_sec=30,
-                )
-                case_errors: list[str] = []
-                if rc != expected_rc:
-                    case_errors.append(f"exit_code={rc}, expected {expected_rc}")
-                for needle in item.get("expect_stdout_contains", []):
-                    if str(needle) not in output:
-                        case_errors.append(f"stdout missing {needle!r}")
-                for forbidden in item.get("expect_stdout_not_contains", []):
-                    if str(forbidden) in output:
-                        case_errors.append(f"stdout contained forbidden {forbidden!r}")
-                saved_names: list[str] = []
-                try:
-                    saved = skill_io.collect_outbox(
-                        evi_home,
-                        db,
-                        outbox_dir,
-                        source=f"smoke:{wb.id}/{skill_dir.name}",
-                        scrubber=scrubber,
-                        max_files=max_output_files,
-                    )
-                    saved_names = [a.name for a in saved]
-                except (SandboxViolationError, ValueError) as exc:
-                    case_errors.append(f"outbox validation failed: {exc}")
-                for exp_file in item.get("expect_outbox_files", []):
-                    if str(exp_file) not in saved_names:
-                        case_errors.append(f"missing expected outbox file {exp_file!r}")
-                passed = not case_errors
-                if not passed:
-                    errors.append(f"smoke case {cname!r} failed: {'; '.join(case_errors)}")
-                results.append({
-                    "name": cname,
-                    "passed": passed,
-                    "exit_code": rc,
-                    "outbox_files": saved_names,
-                    "errors": case_errors,
-                })
+    try:
+        raw = json.loads(smoke_path.read_text(encoding="utf-8"))
+        cases = _skill_smoke.validate_cases(
+            raw.get("cases") if isinstance(raw, dict) else raw, scrubber, require_functional=False,
+        )
+    except (OSError, ValueError) as exc:
+        return [], [f"Invalid smoke.json: {exc}"]
+    results = _skill_smoke.run_cases(
+        wb, skill_dir, entrypoint, cases, max_output_files=max_output_files, scrubber=scrubber,
+    )
+    errors: list[str] = []
+    for row in results:
+        del row["args"], row["output"]
+        row["errors"] = row.pop("failures")
+        if not row["passed"]:
+            errors.append(f"smoke case {row['name']!r} failed: {'; '.join(row['errors'])}")
     return results, errors
 
 
@@ -1335,6 +1272,10 @@ def sync_workbench(
                 diff_stat = diff_proc.stdout.strip()
 
         check = check_workbench(wb_root, run_bwrap=run_bwrap)
+    if old_rev != new_rev:
+        with kernel_config_lock(cfg.home):
+            cfg = KernelConfig.load(cfg.home)
+            atomic_write_text(cfg.home / "index.md", render_index_md(cfg.mounts), mode=0o600)
     declared, approved, pending = _broker_summary(cfg, wb_id, wb_root)
     return {
         "synced": True,

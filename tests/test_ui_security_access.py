@@ -9,9 +9,10 @@ import stat
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_ui_onboarding import _http_json
 
-from evi.config import KernelConfig, init_evi_home, mount_workbench
+from evi.config import KernelConfig, add_broker_skill, init_evi_home, mount_workbench
 from evi_adapters.runtime import open_runtime
 from evi_adapters.ui_http import serve_ui
 
@@ -56,6 +57,68 @@ def _req(
 ) -> tuple[int, dict[str, Any]]:
     code, _, data = _http_json(port, method, path, token=token, body=body)
     return code, data
+
+
+def test_repeated_broker_approval_and_epoch_refresh(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    mount_workbench(home, _make_workstation_wb(tmp_path))
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, tok_path, tick):
+        token = tok_path.read_text().strip()
+        frozen = rt.mmu.zone_a, rt.mmu.zone_b
+        assert not _req(port, token, "GET", "/api/v1/state")[1]["tools_rotate_required"]
+        for _ in range(3):
+            code, _result = _req(port, token, "POST", "/api/v1/workbenches/workstation/approve-brokers", {})
+            assert code == 200
+        assert rt.db.conn.execute(
+            "SELECT count(*) FROM inbox_queue WHERE event_type='reload_config' AND status='PENDING'"
+        ).fetchone()[0] == 1
+        _tick_once(rt, tick)
+        assert _req(port, token, "GET", "/api/v1/state")[1]["tools_rotate_required"]
+        assert frozen == (rt.mmu.zone_a, rt.mmu.zone_b)
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, tok_path, tick):
+        token = tok_path.read_text().strip()
+        assert _req(port, token, "GET", "/api/v1/state")[1]["tools_rotate_required"]
+        assert _req(port, token, "POST", "/api/v1/rotate", {})[0] == 202
+        _tick_once(rt, tick)
+        assert not _req(port, token, "GET", "/api/v1/state")[1]["tools_rotate_required"]
+
+
+def test_skill_sandbox_error_keeps_actionable_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    mount_workbench(home, _make_workstation_wb(tmp_path))
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, tok_path, _tick):
+        token = tok_path.read_text().strip()
+        monkeypatch.setenv("PATH", str(tmp_path))
+        code, error = _req(
+            port, token, "POST", "/api/v1/skills/run", {"workbench": "workstation", "skill": "reader"}
+        )
+        assert code == 400
+        assert "bwrap" in error["message"]
+
+
+def test_granted_config_in_root_and_ui_broker(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    wb = _make_workstation_wb(tmp_path)
+    config = tmp_path / "settings.conf"
+    config.write_text("test-only")
+    config.chmod(0o600)
+    with (wb / "workbench.toml").open("a") as out:
+        out.write('[toolbox.broker_env]\ntracker = ["EVI_BROKER_CONFIG"]\n')
+    (wb / "skills/tracker/scripts/run.py").write_text(
+        "import os, pathlib\n"
+        "path = pathlib.Path(os.environ['EVI_BROKER_CONFIG'])\n"
+        "print('ready' if path.read_text() == 'test-only' else 'wrong file')\n"
+    )
+    mount_workbench(home, wb)
+    add_broker_skill(home, "workstation/tracker")
+    with (home / "kernel.toml").open("a") as out:
+        out.write(f'\n[security.broker_env]\n"workstation/tracker" = {{ EVI_BROKER_CONFIG = "{config}" }}\n')
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, tok_path, _tick):
+        args = {"workbench": "workstation", "skill": "tracker"}
+        result, failed = rt._syscall_skill_run(args)
+        assert not failed and result.strip() == "ready"
+        code, response = _req(port, tok_path.read_text().strip(), "POST", "/api/v1/skills/run", args)
+        assert code == 200 and response["output"].strip() == "ready"
 
 
 def test_security_api_relax_confirm_tighten_and_live_reload(tmp_path: Path) -> None:

@@ -28,6 +28,7 @@ MAX_OUTPUT_CHARS = 16_000
 MAX_READ_FILE_BYTES = 262_144
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
+# Used by opt-in native CLI sessions in EVI-agent, not by broker subprocesses.
 SAFE_NETWORK_ENV_PASSTHROUGH = (
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
@@ -86,29 +87,26 @@ def _extract_json_secret_values(obj: Any, *, key_name: str = "") -> list[str]:
     return found
 
 
-def _resolve_json_secret_refs(obj: Any) -> tuple[Any, bool]:
-    """Recursively resolve supported secret_ref strings (`env://`, `file://`) inside a JSON cred structure."""
+def _broker_secret(ref: str) -> str:
+    """An invalid reference must not disable scrubbing of other accounts on the node."""
+    try:
+        return resolve_secret_ref(ref, required=False)
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _resolve_json_secret_refs(obj: Any, values: list[str]) -> None:
+    """Scrub resolved references even in normally public metadata such as usernames."""
     if isinstance(obj, dict):
-        changed = False
-        out_dict: dict[Any, Any] = {}
-        for k, v in obj.items():
-            nv, c = _resolve_json_secret_refs(v)
-            out_dict[k] = nv
-            changed = changed or c
-        return out_dict, changed
-    if isinstance(obj, list):
-        changed = False
-        out_list: list[Any] = []
-        for item in obj:
-            ni, c = _resolve_json_secret_refs(item)
-            out_list.append(ni)
-            changed = changed or c
-        return out_list, changed
-    if isinstance(obj, str):
-        stripped = obj.strip()
-        if stripped and is_supported_secret_ref(stripped):
-            return resolve_secret_ref(stripped, required=False), True
-    return obj, False
+        for value in obj.values():
+            _resolve_json_secret_refs(value, values)
+    elif isinstance(obj, list):
+        for value in obj:
+            _resolve_json_secret_refs(value, values)
+    elif isinstance(obj, str) and is_supported_secret_ref(obj):
+        resolved = _broker_secret(obj)
+        if len(resolved) >= MIN_SECRET_LEN:
+            values.append(resolved)
 
 
 def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[str]]:
@@ -130,10 +128,8 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                resolved_obj, had_refs = _resolve_json_secret_refs(parsed)
                 values.extend(_extract_json_secret_values(parsed))
-                if had_refs:
-                    values.extend(_extract_json_secret_values(resolved_obj))
+                _resolve_json_secret_refs(parsed, values)
                 continue
         values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
         saw_kv = False
@@ -144,7 +140,7 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
             m = ENV_ASSIGN_RE.match(cleaned)
             if m:
                 key, val = cleaned.partition("=")[0].strip(), m.group(1).strip().strip("'\"")
-                if is_supported_secret_ref(val):
+                if val.startswith(("env://", "file://")):
                     val = resolve_secret_ref(val, required=False)
                 if ENV_KEY_RE.match(key):
                     env_vars[key], saw_kv = val, True
@@ -154,7 +150,7 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
                 values.append(val)
         if not saw_kv and text.strip() and (stem := re.sub(r"[^A-Za-z0-9_]", "_", cred_file.stem).upper().strip("_")):
             raw_val = text.strip()
-            if is_supported_secret_ref(raw_val):
+            if raw_val.startswith(("env://", "file://")):
                 raw_val = resolve_secret_ref(raw_val, required=False)
                 if len(raw_val) >= MIN_SECRET_LEN:
                     values.append(raw_val)
@@ -330,15 +326,9 @@ def safe_read_file(
     end = "EOF" if offset == st.st_size else f"truncated; repeat with cursor={token(offset, line, column)}"
     return "\n".join([f"[lines={coverage} version={version} {end}]", *rows])
 
-def build_sanitized_env(
-    scratch_home: Path, *, environ: Mapping[str, str] | None = None, include_network_env: bool = False
-) -> dict[str, str]:
+def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
     clean = {k: source[k] for k in SAFE_ENV_PASSTHROUGH if source.get(k)}
-    if include_network_env:
-        for k in SAFE_NETWORK_ENV_PASSTHROUGH:
-            if source.get(k):
-                clean[k] = source[k]
     for k, v in source.items():
         if k.startswith("LC_") and not any(m in k.upper() for m in SENSITIVE_ENV_TOKENS):
             clean.setdefault(k, v)

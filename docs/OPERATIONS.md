@@ -16,7 +16,7 @@ From the directory containing the release files, verify the checksums, then inst
 sha256sum -c SHA256SUMS
 python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps ./evi_core-1.1.0-py3-none-any.whl
+python -m pip install --no-index --no-deps ./evi_core-1.2.0-py3-none-any.whl
 evi --version
 evi init
 ```
@@ -172,7 +172,7 @@ Operational guarantees:
 
 - **Monotonicity:** `b0` secret detections always `BLOCK` and can never be downgraded by the semantic model or a one-shot operator grant.
 - **Fail-closed:** if `llama-server` is unreachable, times out, returns HTTP != 200 (including `501` for a non-decision model), produces invalid probabilities, or exceeds `max_chunks`, EVI blocks the outbound call with zero bytes sent to the remote LLM or external tool.
-- **Local vs external tiers:** `recipient_tier = "auto"` treats loopback `root.base_url` endpoints as `local` (skipping the classifier for local LLM calls) and remote endpoints as `public_cloud`. If your loopback `base_url` is a local proxy forwarding to a cloud model (for example LiteLLM on `127.0.0.1:4000`), set `recipient_tier = "public_cloud"` or `"trusted_zdr"` explicitly (`evi security check` warns when `auto` bypasses a loopback proxy). External `egress=True` tools (`web_search`) are always inspected regardless of the ROOT tier.
+- **Local vs external tiers:** `recipient_tier = "auto"` treats loopback `root.base_url` endpoints as `local` (skipping the classifier for local LLM calls) and remote endpoints as `public_cloud`. If your loopback `base_url` is a local proxy forwarding to a cloud model (for example LiteLLM on `127.0.0.1:4000`), set `recipient_tier = "public_cloud"` or `"trusted_zdr"` explicitly (`evi security check` warns when `auto` bypasses a loopback proxy). With the guard enabled, external tools (`web_search`, `web_read`) are inspected regardless of the ROOT tier. [Public web access](WORKERS.md#public-web-access) is opt-in. `web_extract` reads local data only; text included in a subsequent model request still follows the model's egress policy.
 - **One-shot `ASK` override:** when a decision returns `ASK` with an `approval_hash`, the operator can grant a short-lived one-shot override via `/allow-once <hash>` in `evi chat` or `POST /api/v1/egress/grant` in UI API (never bypasses deterministic `B0` secret blocks).
 - **KV-cache and WAL safety:** rejected user turns are blocked before `Zone C` mutation, preserving byte-identical `Zone A/B` prefixes; classifier HTTP calls run outside SQLite WAL transactions, with chunk scores cached in `decision_cache` and hashed audit records written to `operations`.
 - **Preflight:** `evi diagnose` checks `GET /v1/models` on loopback when `mode = "systemone"` and reports a blocker if the server is down or the loaded model does not advertise the `"decisions"` output modality.
@@ -182,3 +182,215 @@ Operational guarantees:
 Configure `[channels.telegram]` with `enabled = true`, the owner's positive `allowed_user_id` and a private `bot_token_ref`. Launch `evi up` or its Telegram-required variant `evi telegram`. Use a dedicated bot and private chat. Only updates with matching sender and chat IDs are accepted. A node pins its first Telegram owner. Create a separate home for a different owner.
 
 Telegram jobs return to their owner. CLI jobs stay local. The outbox remembers sent chunks. If an acknowledgement is lost, only that delivery is held. Polling can advance past its recorded input without repeating the job. Inspect `evi reconcile` locally, even while the service is running. Select any held item with `--owner USER --event EVENT --proof PROOF`. Add `--decision confirm` only with independent evidence, or `--decision cancel` to abandon it. An explicit `--decision retry --accept-duplicate-risk` can duplicate an unknown delivery but does not rerun the model or job. Review holds before reconnecting a restored channel.
+
+## Model request recovery (1.3)
+
+API-key routes (Gemini, Anthropic, OpenAI-compatible) get at most three attempts per
+generation and recipient, sharing the request deadline. Transport failures, incomplete
+SSE, recognized overload events and HTTP 429/500/502/503/504 are retryable. Authentication,
+authorization, cancellation and malformed tool arguments are not. Retries use jittered
+exponential backoff and honor Retry-After (seconds or HTTP date); a delay that does not
+fit the deadline stops the request. Three consecutive transient failures open the
+in-memory circuit for 30 seconds; a longer final server cooldown takes precedence
+(up to one day). One probe is admitted after cooldown. ChatGPT plan calls remain single-shot.
+
+A retry regenerates the request; it does not resume a provider's token cursor.
+Only the first attempt streams live. Later attempts start with empty parser state.
+A successful retry may extend the displayed text only if it matches the exact prefix.
+Divergence stops the turn without executing the regenerated tools. No failed attempt's
+tool fragments are carried forward. The kernel reserves budget per attempt; a lost
+response may still be billable and remains held for reconciliation.
+
+The owner checkpoints an active user message before generation, using the existing
+active epoch plus a digest in SQLite. On restart the service can resume that event once
+within 15 minutes, provided the same input, recipient and conversation are present.
+Before any tool runs, the checkpoint is invalidated. After successful tool results
+are saved, recovery can only generate an answer from those results, not run more tools.
+An in-flight tool, changed snapshot or ambiguous result is not replayed. A normal error
+or cancellation is not a restart: exhausted requests are reported, not retried forever.
+Within a turn EVI also stops identical confirmed or uncertain dispatches of shell,
+skill, spawn, state-write, mutating worker-control and external egress tools, even with
+different call IDs. This is not an exactly-once guarantee for a remote system, different
+arguments, or a new message.
+
+### Optional API-key failover
+
+Disabled unless explicitly configured in kernel.toml. Only enable for a recipient
+authorized to see the entire ROOT context, including history, memory and tool results.
+Use a dedicated environment variable visible to the owner, not a literal key.
+The backup must support the configured context and output limits and the same trust tier.
+It cannot cross the loopback boundary or be used with a ChatGPT plan.
+
+```toml
+[failover]
+enabled = true
+provider = "openai_compat"
+model = "replace-with-authorized-model"
+base_url = "https://gateway.example.invalid/v1"
+api_key_ref = "env://EVI_BACKUP_API_KEY"
+```
+
+With the owner stopped, inspect the new recipient with `evi context` and authorize a
+**fresh epoch** before restarting. Adding, removing or changing the backup (including
+its credential) changes the recipient binding. Only ROOT may fail over, on transient
+failure before any visible deltas and within the original time budget. The backup gets
+its own egress check and metering; opaque provider signatures and cache IDs are not
+forwarded. A fallback is logged and does not change the default provider.
+
+## Add a tool or connector
+
+Run `evi workbench add-tool PATH SLUG` against the intended node (`--home DIR`,
+`--work` or `--personal`). With no action flags it **only inspects**. It does
+not call a provider, execute the skill, change its policy, restart the service
+or rotate the conversation. `--json` returns the same six checks. Exit 1 means
+a blocker; exit 0 means no local blocker, **not** live activation.
+
+For a new offline skill, start with a spare directory outside the node home:
+
+```sh
+evi workbench add-tool ./reports summarize --create --mount
+evi workbench add-tool ./reports summarize
+```
+
+`--create` uses the SDK to scaffold a missing workbench and local skill
+(`SKILL.md`, `skill.toml`, `scripts/run.py` and smoke cases). Edit the generated
+example, run `evi workbench check ./reports` for isolated smoke tests, then
+repeat with `--mount` to refresh the index. Existing code is never overwritten.
+For an existing, reviewed host connector with its own local skill, inspect first:
+
+```sh
+evi workbench add-tool ./reports lookup --auth-ref lookup
+evi workbench add-tool ./reports lookup --auth-ref lookup --declare-broker --mount --approve-broker
+```
+
+For Workstation, the slug is the installed domain skill. Use `--account ID`
+to check an existing account. To create a **read-only** account, first prepare
+its private credential file, then supply the provider and a URL without
+credentials, query or fragment:
+
+```sh
+evi workbench add-tool ./workstation tracker --account issues --create \
+  --provider jira --base-url https://issues.example.invalid --auth-ref issues \
+  --mount --approve-broker
+evi workbench add-tool ./workstation tracker --account issues
+```
+
+Read each status in order:
+
+1. **Skill / account.** Static checks cover the local entry point and skill
+   metadata. Account setup does not overwrite an existing endpoint or
+   re-enable a disabled account. No remote login or capability test is made.
+2. **Credentials.** `--auth-ref issues` means `.creds/issues.json`, not a
+   secret. Keep this directory private (`chmod 700`), outside version control.
+   The wizard checks the whole broker credential directory because other
+   files there can affect a host process. Use owned, regular files of at most
+   65,536 bytes, mode `0600`, no hard links or symlinks. Never pass a token
+   on the command line. Workstation JSON can refer to an existing private
+   file, e.g. `{"type":"bearer","token":"dotenv:///abs/path/config.env#ISSUES_TOKEN"}`.
+   The named variable must have one nonempty literal assignment. Optional
+   `export`, single or double quotes and trailing whitespace-separated `#`
+   comments are accepted. Nothing is sourced or expanded. `file:///abs/path`
+   reads one private value. `env://` is **not** supported in Workstation JSON;
+   the broker does not inherit your shell. This is separate from node API
+   key settings or legacy explicit environment assignments. A skipped check
+   on a generic broker means no credential was selected or found; specify
+   `--auth-ref` to require a JSON file.
+3. **workbench.toml.** `--declare-broker` adds only this slug to
+   `[toolbox].broker_skills`. Local sandboxed skills need no declaration.
+4. **kernel.toml.** Only after reviewing the code and its dependencies,
+   `--approve-broker` grants this **one skill**, not just one account, host
+   execution with access to workbench credentials. It does not approve
+   neighboring tools or remove `deny` or `require_approval`. A newly
+   scaffolded skill needs a separate review and approval invocation.
+5. **Mount & reload.** `--mount` registers the directory and rebuilds
+   `index.md` on disk. A new mount must exist before a host grant can be
+   installed; both flags can be used together. Changes queue one reload in
+   an initialized node database. **Queued is not active.** Start a stopped
+   owner with `evi up`; if a running service does not pick up the change,
+   restart it. When a step is blocked, earlier successful edits can remain
+   on disk. Fix the indicated issue and rerun the same command.
+6. **Session Rotate.** The wizard compares the saved epoch's catalog
+   fingerprint with the on-disk configuration. If required, use `/rotate`
+   in chat or **Rotate epoch** in Active Space after reload. `unknown`
+   means there is no comparable snapshot. No automatic rotation occurs.
+
+## Skill improvement loop
+
+Disabled by default. Use on a **deterministic, side-effect-free**, local
+`scripts/run.py` skill only. No broker, network, attached files, shared toolbox,
+privilege changes or kernel edits. The operator supplies a symptom and a JSON
+array of 2–16 distinct synthetic examples. Keep the file **outside all mounted
+workbenches**. Use only secret-free arguments and exact, nonempty expected
+output (combined stdout/stderr, stripped, exit 0). Example for an uppercase tool:
+
+```json
+[
+  {"args":["MiX"], "expect_output_equals":"MIX"},
+  {"args":["ok"], "expect_output_equals":"OK"}
+]
+```
+
+```sh
+evi skill loop watch demo/upper --checks checks.json --symptom "Uppercase the entire argument"
+evi skill loop step demo/upper
+evi skill loop status demo/upper
+# Read the diff, then substitute the full candidate ID reported by status:
+evi skill loop approve demo/upper --candidate ID --auto-rollback
+# Optional: add a previously unseen test, never a replacement for the existing checks.
+evi skill loop step demo/upper --checks extra.json
+```
+
+- **Watch** runs the independent checks locally. During normal ROOT chat,
+  matching inputs are compared locally; one mismatch or non-signal errors
+  in two separate runs trigger investigation. Unknown successes do not count
+  as verified matches. A declared signal is normal on unknown inputs, but
+  violates the explicit exit-zero contract on a known input. The observer retains counters, not live input/output.
+  No original call is retried. Direct UI, worker and cross-workbench calls
+  are not observed. Read summaries with `self_inspect(topic=diagnostics)`.
+- **Step** may spend model tokens. Requires a reproducible failure and a
+  passing control. The model sees the scrubbed skill source, metadata, symptom
+  and counts, not the independent fixtures or observed outputs. The existing
+  recipient, budget, egress and JSON-repair rules apply. To authorize automatic
+  proposals, add `--auto-propose` to **watch**. Work runs synchronously at a
+  non-recipient epoch rotation, at most one eligible skill per rotation and
+  one automatic proposal per node per 24 hours, not one HTTP attempt. Manual
+  steps are separate. A failed provider request is held, not resubmitted every rotation.
+  Use **retry** to request a new proposal after a provider failure. A source
+  longer than 24,000 characters is held rather than sent partially. An unreadable
+  cooldown disables automatic proposals but does not stop recovery checks.
+- **Approval** is CLI-only, never automatic. This quarantine is separate from
+  ordinary drafts. Installed smoke cases, generated cases and independent
+  checks must pass on the proposed script in offline bwrap. The ID binds the
+  base files, proposed script and checks. Approval repeats the comparison,
+  snapshots and atomically replaces only the script, then checks the installation.
+  Monitoring means checks passed, not that any real call has succeeded.
+- **Regression**: at the next rotation after a detection or on manual step,
+  compare reproducible failures with the previous version under equivalent
+  staging conditions. A new failure on which the old script consistently
+  succeeds can trigger a verified restore if `--auto-rollback` was given at
+  approval. Both independent and smoke cases count. If the previous version
+  would add failures beyond its known baseline or increase the total number
+  of distinct failing contracts, a manual decision is required. Review `previous_failed`,
+  `previous_failed_suite`, `rollback_breaks` and `rollback_breaks_suite`.
+  For manual recovery inspect `regression` and use
+  `evi skill loop rollback demo/upper --candidate ID` to authorize that check
+  and restore. A shared failure alone is inconclusive; observation continues
+  and **step --checks** can add evidence without dropping earlier cases.
+  Identical checks with different names run separately but count once in
+  the failure total. A rollback can reopen
+  the original defect; inspect zero-based `failed_checks` and `failed_suite`.
+  A failed or immediately reverted approval returns nonzero. A restore cannot undo data
+  writes or external effects. After `rolled_back` or `failed_validation`,
+  **retry** explicitly requests a fresh proposal with all operator checks retained.
+- **Reject** ends a pending proposal. **Stop** archives the local record without
+  restoring or changing the installed skill. Stop before replacing it via the
+  ordinary draft workflow. Local state (including checks, scripts, recent
+  transitions and the prior snapshot) is private to the profile under
+  `runtime/improvement/`. After an interruption during a swap, inspect the
+  script and run **step**. It compares both recorded versions, resumes verification
+  without replaying the write, or stops on unexpected changes. Use **step**
+  after correcting a sandbox outage in probation, restore verification or an
+  installed hold. Manual rollback with the candidate ID also rechecks evidence
+  after an installed hold; it never forces a blind restore.
+  Re-enroll after manual changes. Missing sandbox support is not
+  a passing check and never enables host execution.

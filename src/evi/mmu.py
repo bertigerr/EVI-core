@@ -48,6 +48,31 @@ You are ROOT, the supervisor process of an EVI node. Operate under these system 
    unavailable—call self_inspect(topic?) if present and ground your answer in this node's live state and
    active interface. Do not volunteer feature tours during ordinary tasks."""
 
+def _tool_key(cfg: KernelConfig, index: str) -> str:
+    payload = json.dumps([
+        index, sorted((k, str(v)) for k, v in cfg.mounts.items()),
+        sorted(cfg.security.broker_skills), sorted(cfg.security.skill_policies),
+    ])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def saved_tools_need_rotation(cfg: KernelConfig) -> bool | None:
+    """Compare the on-disk catalog with the last saved epoch, without becoming its owner."""
+    runtime = cfg.home / "runtime"
+    snapshot = runtime / "active_epoch.json"
+    try:
+        if snapshot.is_symlink():
+            return None
+        raw = json.loads(snapshot.read_bytes())
+        key = raw.get("epoch_tool_key") if isinstance(raw, dict) else None
+        if not isinstance(key, str) or not key:
+            return None
+        index = (cfg.home / "index.md").read_text(encoding="utf-8").strip()
+        return key != _tool_key(cfg, index or render_index_md(cfg.mounts).strip())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def snapshot_kv_hit_pct(raw: dict[str, Any]) -> float | None:
     # Before per-counter telemetry, zero also meant the provider omitted cache usage.
     hit = raw.get("last_kv_hit_pct")
@@ -155,8 +180,17 @@ class EpochMMU:
         p = self.config.home / rel
         return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
 
+    def _node_index(self) -> str:
+        return self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
+
+    def refresh_tool_status(self) -> None:
+        """Compare live access and discovery with the frozen epoch without rewriting the prefix."""
+        self.tools_rotate_required = _tool_key(self.config, self._node_index()) != self._epoch_tool_key
+
     def _assemble_zone_a(self) -> str:
-        idx = self._read_opt("index.md") or render_index_md(self.config.mounts).strip()
+        idx = self._node_index()
+        self._epoch_tool_key = _tool_key(self.config, idx)
+        self.tools_rotate_required = False
         parts = [
             KERNEL_SYSTEM_CONSTITUTION.strip(),
             f"<soul>\n{self._read_opt('identity/SOUL.md')}\n</soul>",
@@ -280,7 +314,6 @@ class EpochMMU:
             bullets.append(f"- [{label}] {one_line}")
         if not bullets:
             return current_state
-        selected = bullets[-6:]
         base = current_state.strip()
         if _IDLE_DIGEST_START in base and _IDLE_DIGEST_END in base:
             before, _, rest = base.partition(_IDLE_DIGEST_START)
@@ -296,6 +329,15 @@ class EpochMMU:
         else:
             cleaned_lines = [ln for ln in base.splitlines() if ln.strip() != "- Node initialized."]
             base = "\n".join(cleaned_lines).strip()
+        # Reserve a separator, both delimiters and the heading before adding any bullets.
+        # Idle maintenance must never evict a saved fact or leave an unterminated digest.
+        room = MAX_GLOBAL_STATE_LINES - 1 - len(base.splitlines()) - 4
+        if room < 1:
+            # A compact previous digest may still fit without the blank separator.
+            if len(current_state.rstrip().splitlines()) < MAX_GLOBAL_STATE_LINES:
+                return current_state
+            return base + "\n"
+        selected = bullets[-min(room, 6):]
         digest_block = "\n".join([
             _IDLE_DIGEST_START,
             f"## Auto-Captured (Epoch {closed_epoch_id} idle rollover — fold into main state on next rotation)",
@@ -441,6 +483,7 @@ class EpochMMU:
     def _persist_active_epoch(self) -> None:
         payload = {
             "epoch_id": self.epoch_id, "zone_a": self.zone_a, "zone_b": self.zone_b,
+            "epoch_tool_key": self._epoch_tool_key,
             "input_event": self.input_event, "prefix_version": self.prefix_version,
             "zone_c": [asdict(m) for m in self._zone_c], "recipient": self.recipient,
             "started_at_ts": self.started_at_ts, "last_activity_ts": self.last_activity_ts,
@@ -471,6 +514,13 @@ class EpochMMU:
         self.input_event = raw.get("input_event")
         self.recipient = str(raw.get("recipient", ""))
         self.zone_a, self.zone_b = str(raw["zone_a"]), str(raw["zone_b"])
+        # Older snapshots contain the original index, but no record of broker grants.
+        if "epoch_tool_key" in raw:
+            self._epoch_tool_key = str(raw["epoch_tool_key"])
+        else:
+            index = self.zone_a.partition("<node_index>\n")[2].partition("\n</node_index>")[0]
+            self._epoch_tool_key = _tool_key(self.config, index)
+        self.refresh_tool_status()
         self._zone_c = [_deserialize_msg(x) for x in raw["zone_c"]] if isinstance(raw.get("zone_c"), list) else []
         self.started_at_ts = float(raw.get("started_at_ts", self.started_at_ts))
         self.last_activity_ts = float(raw.get("last_activity_ts", self.started_at_ts))

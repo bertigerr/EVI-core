@@ -47,6 +47,7 @@ from evi.config import (
     collect_node_secrets,
     kernel_config_lock,
     load_skill_manifest,
+    render_index_md,
     resolve_secret_ref,
     update_security_settings,
     validate_endpoint_url,
@@ -408,6 +409,7 @@ class UIBackend:
             "cached_tokens": mmu.last_cached_tokens,
             "reasoning_tokens": mmu.last_reasoning_tokens,
             "soft_rotate_due": mmu.soft_rotate_due,
+            "tools_rotate_required": mmu.tools_rotate_required,
             "hard_oom_active": mmu.hard_oom_active,
             "mounts": sorted(cfg.mounts),
             "telegram_enabled": cfg.telegram.enabled,
@@ -521,14 +523,28 @@ class UIBackend:
         return {"cards": cards.get("open", []), "workers": workers}
 
     def get_pilot_log(
-        self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30
+        self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30, offset: int = 0
     ) -> dict[str, Any]:
-        bounded = max(1, min(limit, 100))
-        if query.strip():
-            entries = pilot_log.search_entries(self.home, query.strip(), kind=kind, scope=scope, limit=bounded)
+        if not 0 <= offset <= 2**53 - 1:
+            raise ValueError("Invalid journal offset")
+        query = query.strip()
+        bounded = max(1, min(limit, 50 if query else 100))
+        if query:
+            entries = pilot_log.search_entries(
+                self.home, query, kind=kind, scope=scope, limit=bounded + 1, offset=offset
+            )
         else:
-            entries = pilot_log.list_entries(self.home, kind=kind, scope=scope, limit=bounded)
-        return {"entries": [e.to_dict() for e in entries]}
+            entries = pilot_log.list_entries(self.home, kind=kind, scope=scope, limit=bounded + 1, offset=offset)
+        more = len(entries) > bounded
+        # The ranked search reader itself caps requests at 50, including lookahead.
+        if query and len(entries) == bounded == 50:
+            more = bool(pilot_log.search_entries(
+                self.home, query, kind=kind, scope=scope, limit=1, offset=offset + bounded
+            ))
+        return {
+            "entries": [e.to_dict() for e in entries[:bounded]],
+            "offset": offset, "has_more": more, "next_offset": offset + bounded if more else None,
+        }
 
     def add_pilot_log(self, body: Mapping[str, Any]) -> dict[str, Any]:
         scrubber = self._scrubber()
@@ -587,6 +603,16 @@ class UIBackend:
         scrubber = self._scrubber()
         payload = json.dumps({"silent": True}) if silent else "{}"
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            # Reuse only a pending tail event. A claimed reload may have read the
+            # previous file, and a queued rotate must not move ahead of new grants.
+            db.conn.execute("BEGIN IMMEDIATE")
+            tail = db.conn.execute(
+                "SELECT id, source, event_type, payload FROM inbox_queue "
+                "WHERE status='PENDING' AND priority=0 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if tail and tuple(tail[1:]) == ("operator", "reload_config", payload):
+                db.conn.commit()
+                return int(tail[0])
             return db.enqueue_inbox(priority=0, source="operator", event_type="reload_config", payload=payload)
 
     def get_workbenches(self) -> dict[str, Any]:
@@ -661,7 +687,10 @@ class UIBackend:
         scrubber = self._scrubber()
         try:
             if action == "sync":
-                return workbench_sdk.sync_workbench(self.home, clean_wb)
+                res = workbench_sdk.sync_workbench(self.home, clean_wb)
+                if res["updated"]:
+                    self._enqueue_reload_config(silent=True)
+                return res
             if action == "check":
                 cfg = self._load_cfg()
                 if clean_wb not in cfg.mounts:
@@ -684,7 +713,8 @@ class UIBackend:
                     "ui_broker_approve",
                     {"workbench": clean_wb, "newly_approved": res.get("newly_approved", [])},
                 )
-                self._enqueue_reload_config(silent=True)
+                if res["newly_approved"]:
+                    self._enqueue_reload_config(silent=True)
                 return res
             if action == "revoke-brokers":
                 raw_skills = body.get("skills")
@@ -698,7 +728,8 @@ class UIBackend:
                     "ui_broker_revoke",
                     {"workbench": clean_wb, "revoked": res.get("revoked", [])},
                 )
-                self._enqueue_reload_config(silent=True)
+                if res["revoked"]:
+                    self._enqueue_reload_config(silent=True)
                 return res
             if action == "unmount":
                 res = workbench_sdk.unmount_existing_workbench(self.home, clean_wb)
@@ -1350,13 +1381,17 @@ class UIBackend:
         summary = str(body.get("summary") or "").strip()
         scrubber = self._scrubber()
         try:
-            return workbench_sdk.create_skill(
+            result = workbench_sdk.create_skill(
                 cfg.mounts[clean_wb],
                 raw_slug.strip(),
                 kind=kind,
                 title=title,
                 summary=summary,
             )
+            with kernel_config_lock(self.home):
+                atomic_write_text(self.home / "index.md", render_index_md(self._load_cfg().mounts), mode=0o600)
+            self._enqueue_reload_config(silent=True)
+            return result
         except (ValueError, FileExistsError, SandboxViolationError, OSError) as exc:
             raise _ActionError(scrubber.scrub(str(exc))) from None
 
@@ -1726,6 +1761,8 @@ class UIBackend:
                     base_secrets = collect_node_secrets(cfg, extra=(self.token,))
                     rc, raw_out = run_brokered_skill(
                         workbench=manifest,
+                        skill_ref=skill_ref,
+                        security=cfg.security,
                         entrypoint=entrypoint,
                         skill_args=skill_args,
                         scratch_home=scratch,
@@ -1806,6 +1843,11 @@ class UIBackend:
         }
         if target_wb_id:
             result["target_workbench"] = target_wb_id
+        if not succeeded and not is_brokered:
+            result["diagnostic"] = (
+                "Ran offline in bwrap without host credentials or network. "
+                "For a trusted connector, declare and approve its exact broker skill."
+            )
         if parsed_json is not None:
             result["json"] = parsed_json
         return result
@@ -2853,6 +2895,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                         kind=(query.get("kind") or [""])[0],
                         scope=(query.get("scope") or [""])[0],
                         limit=limit,
+                        offset=int((query.get("offset") or ["0"])[0]),
                     ),
                     origin=origin,
                 )
@@ -3079,7 +3122,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(201, backend.add_pilot_log(body), origin=origin)
                 return
             if path == "/api/v1/skills/run":
-                self._send_json(200, backend.run_skill(body), origin=origin)
+                try:
+                    result = backend.run_skill(body)
+                except SandboxViolationError as exc:
+                    raise _ActionError(backend.rt.scrubber.scrub(str(exc))) from None
+                self._send_json(200, result, origin=origin)
                 return
             if path == "/api/v1/skills/distill":
                 self._send_json(200, backend.distill_staged_skill(body), origin=origin)

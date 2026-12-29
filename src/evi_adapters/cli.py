@@ -288,6 +288,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wb_snew.add_argument("--title", default="", help="Human-readable skill title")
     p_wb_snew.add_argument("--summary", default="", help="One-line skill summary")
+    tool = wb_sub.add_parser(
+        "add-tool", help="Set up one skill or Workstation account with six local checks",
+        description="Inspect without changing files by default. Never runs the skill, restarts or rotates the node.",
+        allow_abbrev=False,
+    )
+    tool.add_argument("path", help="Workbench directory")
+    tool.add_argument("slug", help="Local skill name (for Workstation, the domain such as tracker)")
+    tool.add_argument("--home", default=None)
+    _add_node_flags(tool)
+    tool.add_argument("--create", action="store_true", help="Scaffold a missing skill or add a read-only account")
+    tool.add_argument("--kind", choices=("tool", "connector", "document", "transform", "generate"),
+                      help="Kind of new skill (default: tool)")
+    tool.add_argument("--account", help="Workstation account ID in workstation.toml")
+    tool.add_argument("--provider", help="Provider for a new Workstation account")
+    tool.add_argument("--base-url", help="Service URL for a new account; no credentials or query string")
+    tool.add_argument("--auth-ref", help="Existing .creds JSON file stem, not a secret or URL")
+    tool.add_argument("--declare-broker", action="store_true", help="Declare only this skill in workbench.toml")
+    tool.add_argument("--approve-broker", action="store_true",
+                      help="Authorize this reviewed skill to run on the host with workbench credentials")
+    tool.add_argument("--mount", action="store_true", help="Mount or refresh the workbench and queue a reload")
+    tool.add_argument("--json", dest="as_json", action="store_true", help="Print all six statuses as JSON")
     p_wb_chk = wb_sub.add_parser("check", help="Validate workbench.toml, skills, AST safety, and bwrap smoke cases")
     p_wb_chk.add_argument("path", nargs="?", default=".", help="Path to workbench directory (default: .)")
     p_wb_chk.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke execution")
@@ -384,6 +405,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_skill = sub.add_parser("skill", help="Compile, inspect, test, approve or reject quarantined skills")
     p_skill.add_argument("--home", default=None)
     sk_sub = p_skill.add_subparsers(dest="skill_action", required=True)
+    loop = sk_sub.add_parser("loop", help="Monitor and repair an opt-in offline Python skill")
+    actions = loop.add_subparsers(dest="loop_action", required=True)
+    for operation in ("watch", "step", "status", "approve", "reject", "rollback", "retry", "stop"):
+        loop_cmd = actions.add_parser(operation)
+        loop_cmd.add_argument("ref", help="<workbench>/<skill>")
+        loop_cmd.add_argument("--home", default=argparse.SUPPRESS)
+        if operation in {"watch", "step"}:
+            loop_cmd.add_argument("--checks", required=operation == "watch", help="JSON file of new exact checks")
+        if operation == "watch":
+            loop_cmd.add_argument("--symptom", required=True, help="Secret-free repair goal for the model")
+            loop_cmd.add_argument("--auto-propose", action="store_true", help="Allow metered proposals at rotation")
+        if operation in {"approve", "rollback"}:
+            loop_cmd.add_argument("--candidate", required=True, help="Exact ID from loop status")
+        if operation == "approve":
+            loop_cmd.add_argument("--auto-rollback", action="store_true", help="Restore on a proven regression")
     sk_distill = sk_sub.add_parser("distill", help="Compile traces/tasks/goal into a quarantined deterministic skill")
     sk_distill.add_argument("--workbench", required=True, help="Target mounted workbench ID")
     sk_distill.add_argument("--name", required=True, help="Skill slug (alphanumeric, -, _)")
@@ -782,6 +818,10 @@ def run_chat_cli(
 
 def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
     try:
+        if args.wb_command == "add-tool":
+            from evi_adapters import tool_wizard
+
+            return tool_wizard.run(args, stdout)
         if args.wb_command == "mount":
             from evi.config import add_broker_skill
             from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint
@@ -2005,6 +2045,26 @@ def _cmd_skill(args: argparse.Namespace, *, stdout: TextIO) -> int:
 
     cfg = KernelConfig.load(args.home)
     action = args.skill_action
+    if action == "loop":
+        from evi_adapters import improvement
+
+        check_file = getattr(args, "checks", None)
+        if check_file and any(
+            Path(check_file).resolve().is_relative_to(root.resolve()) for root in cfg.mounts.values()
+        ):
+            raise ValueError("Keep independent checks outside mounted workbenches")
+        report = improvement.command(
+            cfg, args.loop_action, args.ref,
+            checks=json.loads(Path(check_file).read_bytes()) if check_file else None,
+            symptom=getattr(args, "symptom", ""), auto_propose=getattr(args, "auto_propose", False),
+            candidate=getattr(args, "candidate", ""), auto_rollback=getattr(args, "auto_rollback", False),
+        )
+        stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        if args.loop_action == "approve":
+            return int(report["phase"] != "monitoring")
+        if args.loop_action == "rollback":
+            return int(report["phase"] != "rolled_back")
+        return int(report["phase"] in {"failed_validation", "inconclusive", "regression", "restore_mismatch", "held"})
     if action == "distill":
         report = skills.distill_skill(
             cfg,
