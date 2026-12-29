@@ -65,7 +65,7 @@ def saved_tools_need_rotation(cfg: KernelConfig) -> bool | None:
             return None
         raw = json.loads(snapshot.read_bytes())
         key = raw.get("epoch_tool_key") if isinstance(raw, dict) else None
-        if not key:
+        if not isinstance(key, str) or not key:
             return None
         index = (cfg.home / "index.md").read_text(encoding="utf-8").strip()
         return key != _tool_key(cfg, index or render_index_md(cfg.mounts).strip())
