@@ -66,6 +66,9 @@ _ARG_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 _ARG_FLAG_RE = re.compile(r"^--?[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 _MAX_SKILL_TOML_BYTES = 32_768
 WB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_BROKER_ENV_NAMES = frozenset({"EVI_BROKER_CONFIG", "EVI_BROKER_SOCKET"})
+_BROKER_SKILL_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+type _BrokerGrants = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 DEFAULT_TG_ENV_REF = "env://EVI_TG_TOKEN"
 DEFAULT_GLOBAL_STATE_MD = (
@@ -157,6 +160,37 @@ class SecurityConfig:
     broker_skills: tuple[str, ...] = ()
     skill_policies: tuple[tuple[str, str], ...] = ()
     lock_ui_relaxations: bool = False
+    broker_env: _BrokerGrants = ()
+
+    def broker_env_for(self, skill_ref: str, manifest: WorkbenchManifest) -> dict[str, str]:
+        """Match a workbench's requested names to this exact approved skill, never to its target."""
+        wb_id, _, slug = skill_ref.partition("/")
+        if wb_id != manifest.id or skill_ref not in self.broker_skills:
+            raise ValueError(f"Skill {skill_ref} requires host broker approval for this workbench")
+        names = next((v for k, v in manifest.declared_broker_env if k == slug), ())
+        paths = dict(next((v for k, v in self.broker_env if k == skill_ref), ()))
+        if paths.keys() != set(names):
+            raise ValueError(
+                f"Skill {skill_ref}: [security.broker_env] in kernel.toml must match "
+                "[toolbox.broker_env] in workbench.toml exactly"
+            )
+        # Sockets can appear after node startup. Validate both types on every dispatch.
+        for key, raw in paths.items():
+            path = Path(raw)
+            label = f"Skill {skill_ref}: {key}"
+            try:
+                for component in (*reversed(path.parents), path):
+                    mode = component.lstat().st_mode
+                    if stat.S_ISLNK(mode):
+                        raise ValueError(f"{label} must not use symlinks")
+                if key == "EVI_BROKER_CONFIG":
+                    if not stat.S_ISREG(mode) or not os.access(path, os.R_OK):
+                        raise ValueError(f"{label} must point to a readable regular file")
+                elif not stat.S_ISSOCK(mode):
+                    raise ValueError(f"{label} must point to a Unix socket")
+            except OSError as exc:
+                raise ValueError(f"{label} unavailable ({exc.strerror}); check kernel.toml and the service") from None
+        return paths
 
     def policy_for_skill(self, ref: str) -> str:
         for key, policy in self.skill_policies:
@@ -193,6 +227,7 @@ class WorkbenchManifest:
     secrets_dir: str = ".creds"
     expose_git_ro: bool = False
     role: str = "project"
+    declared_broker_env: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def load(cls, workbench_root: Path | str) -> WorkbenchManifest:
@@ -219,6 +254,10 @@ class WorkbenchManifest:
         wb_tb, tb_tb = _as_table(raw.get("workbench")), _as_table(raw.get("toolbox"))
         ver_tb, sec_tb = _as_table(raw.get("verification")), _as_table(raw.get("security"))
         _check_legacy_broker_settings(sec_tb)
+        if "broker_env" in sec_tb:
+            raise ValueError("Only kernel.toml may grant security.broker_env; declare names in toolbox.broker_env")
+        if "broker_skills" in sec_tb:
+            raise ValueError("Declare broker skills in workbench.toml [toolbox].broker_skills, not [security]")
         wb_id = str(wb_tb.get("id", fallback_id)).strip()
         if not WB_ID_RE.match(wb_id):
             raise ValueError(f"Invalid workbench.id={wb_id!r}; expected alphanumeric slug")
@@ -239,11 +278,24 @@ class WorkbenchManifest:
         role = str(wb_tb.get("role", "project")).strip().lower() or "project"
         if role not in SUPPORTED_WB_ROLES:
             raise ValueError(f"Unsupported workbench.role={role!r}; expected {sorted(SUPPORTED_WB_ROLES)}")
+        declared = _parse_broker_skills(tb_tb.get("broker_skills", []), qualified=False)
+        requested = tb_tb.get("broker_env", {})
+        if not isinstance(requested, dict):
+            raise ValueError("toolbox.broker_env must be a table of skill names to variable lists")
+        declarations = []
+        for slug, names in requested.items():
+            if slug not in declared:
+                raise ValueError(f"toolbox.broker_env requires a declared toolbox.broker_skills entry for {slug!r}")
+            if (not isinstance(names, list) or not names
+                    or not all(isinstance(n, str) and n in _BROKER_ENV_NAMES for n in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError(f"toolbox.broker_env.{slug} must list distinct names from {sorted(_BROKER_ENV_NAMES)}")
+            declarations.append((slug, tuple(names)))
         return cls(
             id=wb_id, name=str(wb_tb.get("name", wb_id)).strip() or wb_id, root=wb_dir,
             default_profile=str(wb_tb.get("default_profile", "text_only")).strip() or "text_only",
             toolbox_allow=_str_tuple(tb_tb.get("allow")),
-            declared_broker_skills=_str_tuple(tb_tb.get("broker_skills")),
+            declared_broker_skills=declared, declared_broker_env=tuple(declarations),
             verifier_cmd=str(ver_tb.get("verifier_cmd", "")).strip(),
             sandbox=sandbox, secrets_dir=secrets_rel,
             expose_git_ro=expose_git_ro, role=role,
@@ -316,6 +368,10 @@ class KernelConfig:
         if type(lock_ui_relaxations) is not bool:
             raise ValueError("security.lock_ui_relaxations must be a boolean")
         skill_policies = _parse_skill_policies(sec_tb.get("skill_policies"))
+        if {"broker_skills", "broker_env"} & _as_table(raw.get("toolbox")).keys():
+            raise ValueError("Configure broker permissions in kernel.toml [security], not [toolbox]")
+        brokers = _parse_broker_skills(sec_tb.get("broker_skills", []), qualified=True)
+        broker_env = _parse_broker_env(sec_tb.get("broker_env", {}), brokers)
         if (provider := str(root_tb.get("provider", "anthropic"))) not in SUPPORTED_ROOT_PROVIDERS:
             raise ValueError(f"Unsupported root.provider={provider!r}; expected {sorted(SUPPORTED_ROOT_PROVIDERS)}")
         allow_insecure_http = root_tb.get("allow_insecure_http", False)
@@ -422,8 +478,8 @@ class KernelConfig:
             supervisor=SupervisorConfig(int(sup_tb.get("max_concurrent_workers", 5)),
                                         int(sup_tb.get("max_spawn_depth", 1))),
             harnesses=harnesses, profiles=profiles, mounts=mounts, security=SecurityConfig(
-                bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), _str_tuple(sec_tb.get("broker_skills")),
-                skill_policies, lock_ui_relaxations,
+                bash_mode, _str_tuple(sec_tb.get("trusted_local_workers")), brokers,
+                skill_policies, lock_ui_relaxations, broker_env,
             ),
             decision=_parse_decision_config(raw.get("decision")),
             ui=_parse_ui_config(raw.get("ui")),
@@ -475,6 +531,44 @@ def _check_legacy_broker_settings(security: Mapping[str, Any]) -> None:
             raise ValueError(f"security.{key} is no longer enforced; review broker permissions before removing it")
     if security.get("broker_sandbox", "host") != "host":
         raise ValueError("security.broker_sandbox is no longer supported; approved broker skills run on the host")
+
+
+def _parse_broker_skills(raw: object, *, qualified: bool) -> tuple[str, ...]:
+    """A malformed broker declaration must never turn a connector into an offline skill."""
+    expected = ("security.broker_skills must list 'workbench/skill'" if qualified
+                else "toolbox.broker_skills must list slugs")
+    if not isinstance(raw, list):
+        raise ValueError(expected)
+    skills = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(expected)
+        ref = slug = item.strip()
+        if qualified:
+            wb_id, _, slug = ref.partition("/")
+            if not WB_ID_RE.fullmatch(wb_id):
+                raise ValueError(expected)
+        if not _BROKER_SKILL_RE.fullmatch(slug):
+            raise ValueError(expected)
+        skills.append(ref)
+    return tuple(skills)
+
+
+def _parse_broker_env(raw: object, brokers: tuple[str, ...]) -> _BrokerGrants:
+    if not isinstance(raw, dict):
+        raise ValueError("security.broker_env must map approved '<workbench>/<skill>' references to path tables")
+    grants = []
+    for ref, paths in raw.items():
+        if ref not in brokers:
+            raise ValueError(f"security.broker_env requires an approved security.broker_skills entry for {ref!r}")
+        if not isinstance(paths, dict) or not paths or not paths.keys() <= _BROKER_ENV_NAMES:
+            raise ValueError(f"security.broker_env for {ref} accepts only {sorted(_BROKER_ENV_NAMES)}")
+        for key, value in paths.items():
+            if (not isinstance(value, str) or not value.startswith("/") or value.startswith("//")
+                    or not value.isprintable() or ".." in Path(value).parts or str(Path(value)) != value):
+                raise ValueError(f"security.broker_env for {ref}: {key} requires a literal, absolute path")
+        grants.append((ref, tuple(paths.items())))
+    return tuple(grants)
 
 
 def _parse_skill_policies(raw: Any) -> tuple[tuple[str, str], ...]:
@@ -1160,6 +1254,8 @@ def _format_toml_value(value: Any) -> str:
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_format_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{json.dumps(k)} = {_format_toml_value(v)}" for k, v in value.items()) + " }"
     raise ValueError(f"Unsupported TOML value type: {type(value).__name__}")
 
 
@@ -1168,22 +1264,22 @@ def _consume_toml_value_lines(lines: list[str], start: int, end_idx: int) -> int
     j = start
     sq_bal = 0
     cur_bal = 0
-    in_str = False
+    quote = ""
     escaped = False
     while j < end_idx:
         for ch in lines[j]:
-            if in_str:
+            if quote:
                 if escaped:
                     escaped = False
-                elif ch == "\\":
+                elif quote == '"' and ch == "\\":
                     escaped = True
-                elif ch == '"':
-                    in_str = False
+                elif ch == quote:
+                    quote = ""
                 continue
             if ch == "#":
                 break
-            if ch == '"':
-                in_str = True
+            if ch in ('"', "'"):
+                quote = ch
             elif ch == "[":
                 sq_bal += 1
             elif ch == "]":
@@ -1192,10 +1288,17 @@ def _consume_toml_value_lines(lines: list[str], start: int, end_idx: int) -> int
                 cur_bal += 1
             elif ch == "}":
                 cur_bal = max(0, cur_bal - 1)
-        if sq_bal == 0 and cur_bal == 0 and not in_str:
+        if sq_bal == 0 and cur_bal == 0 and not quote:
             return j
         j += 1
     return min(j, end_idx - 1)
+
+
+def _toml_section_end(lines: list[str], start: int, end: int) -> int:
+    """Keep the next table's leading comment block together with its header."""
+    while end > start and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
+    return end
 
 
 def _set_toml_table_keys(
@@ -1234,6 +1337,8 @@ def _set_toml_table_keys(
         raw_lhs = stripped.partition("=")[0].strip()
         if raw_lhs in candidates:
             return raw_lhs
+        if raw_lhs.startswith("'") and raw_lhs.endswith("'") and raw_lhs[1:-1] in candidates:
+            return raw_lhs[1:-1]
         if len(raw_lhs) >= 2 and raw_lhs[0] == '"' and raw_lhs[-1] == '"':
             try:
                 unquoted = json.loads(raw_lhs)
@@ -1245,7 +1350,7 @@ def _set_toml_table_keys(
 
     if sec_idx is None:
         if not values:
-            return "\n".join(lines) + "\n"
+            return raw_toml
         if lines and lines[-1].strip():
             lines.append("")
         lines.append(f"[{table_name}]")
@@ -1270,10 +1375,10 @@ def _set_toml_table_keys(
         i += 1
     missing_entries = [_entry_line(k, v) for k, v in values.items() if k not in replaced]
     if missing_entries:
-        insert_at = len(new_section)
-        while insert_at > 0 and not new_section[insert_at - 1].strip():
-            insert_at -= 1
+        insert_at = _toml_section_end(new_section, 0, len(new_section))
         new_section[insert_at:insert_at] = missing_entries
+    if not values and len(new_section) == end_idx - sec_idx - 1:
+        return raw_toml
     lines[sec_idx + 1 : end_idx] = new_section
     return "\n".join(lines) + "\n"
 
@@ -1301,9 +1406,8 @@ def _replace_toml_table(raw_toml: str, table_name: str, entries: Mapping[str, An
             block.append(f"{lhs} = {_format_toml_value(entries[key])}")
 
     if sec_idx is not None:
+        end_idx = _toml_section_end(lines, sec_idx + 1, end_idx)
         if block:
-            if end_idx < len(lines):
-                block.append("")
             lines[sec_idx:end_idx] = block
         else:
             del lines[sec_idx:end_idx]
@@ -1376,6 +1480,7 @@ def update_security_settings(
                 if ref not in clean_brokers:
                     clean_brokers.append(ref)
             sec_updates["broker_skills"] = clean_brokers
+            updated = _revoke_broker_env(updated, cfg.security, clean_brokers)
 
         if lock_ui_relaxations is not None:
             if type(lock_ui_relaxations) is not bool:
@@ -1502,6 +1607,7 @@ def unmount_workbench(home: Path | str | None, wb_id: str) -> dict[str, Any]:
         sec_updates: dict[str, Any] = {}
         if revoked_brokers:
             sec_updates["broker_skills"] = [ref for ref in cfg.security.broker_skills if not ref.startswith(prefix)]
+            updated = _revoke_broker_env(updated, cfg.security, sec_updates["broker_skills"])
         if removed_trusted:
             sec_updates["trusted_local_workers"] = [w for w in cfg.security.trusted_local_workers if w != clean_id]
 
@@ -1531,41 +1637,28 @@ def unmount_workbench(home: Path | str | None, wb_id: str) -> dict[str, Any]:
         }
 
 
+def _revoke_broker_env(raw_toml: str, security: SecurityConfig, remaining: Sequence[str]) -> str:
+    """Drop grants with their approvals, including on unmount or rebinding a mount ID."""
+    revoked = {ref for ref, _ in security.broker_env if ref not in remaining}
+    if not revoked:
+        return raw_toml
+    # An inline broker_env = {...} in [security] must be replaced as a unit.
+    updated = _set_toml_table_keys(raw_toml, "security", {}, remove_keys=("broker_env",))
+    if updated != raw_toml:
+        kept = {ref: dict(paths) for ref, paths in security.broker_env if ref not in revoked}
+        return _set_toml_table_keys(updated, "security", {"broker_env": kept}) if kept else updated
+    updated = _set_toml_table_keys(raw_toml, "security.broker_env", {}, remove_keys=revoked)
+    # TOML also allows [security.broker_env."workbench/skill"] instead of inline path tables.
+    for ref in revoked:
+        for quote in ('"', "'"):
+            table = f"security.broker_env.{quote}{ref}{quote}"
+            if table in updated:
+                updated = _replace_toml_table(updated, table, {})
+    return updated
+
+
 def _set_broker_skills_in_toml(raw_toml: str, new_list: Sequence[str]) -> str:
-    entry = "broker_skills = " + json.dumps(list(new_list), ensure_ascii=False)
-    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    key_pat = re.compile(r"^\s*broker_skills\s*=")
-    lines = raw_toml.splitlines()
-    sec_idx, end_idx = None, -1
-    for idx, line in enumerate(lines):
-        if m := hdr_pat.match(line):
-            if m.group(1).strip() == "security":
-                sec_idx = idx
-            elif sec_idx is not None:
-                end_idx = idx
-                break
-    end_idx = len(lines) if end_idx < 0 else end_idx
-    if sec_idx is None:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.extend(["[security]", entry])
-    else:
-        replaced = False
-        i = sec_idx + 1
-        while i < end_idx:
-            if key_pat.match(lines[i]):
-                j = i
-                bracket_balance = lines[j].count("[") - lines[j].count("]")
-                while bracket_balance > 0 and j + 1 < end_idx:
-                    j += 1
-                    bracket_balance += lines[j].count("[") - lines[j].count("]")
-                lines[i : j + 1] = [entry]
-                replaced = True
-                break
-            i += 1
-        if not replaced:
-            lines.insert(end_idx, entry)
-    return "\n".join(lines) + "\n"
+    return _set_toml_table_keys(raw_toml, "security", {"broker_skills": new_list})
 
 
 def add_broker_skill(home: Path | str | None, skill_ref: str) -> None:
@@ -1597,36 +1690,15 @@ def remove_broker_skills(home: Path | str | None, skill_refs: Iterable[str]) -> 
         remaining = [ref for ref in cfg.security.broker_skills if ref not in to_remove]
         cfg_path = cfg.home / "kernel.toml"
         updated = _set_broker_skills_in_toml(cfg_path.read_text(encoding="utf-8"), remaining)
+        updated = _revoke_broker_env(updated, cfg.security, remaining)
         parsed = tomllib.loads(updated)
         KernelConfig.from_dict(cfg.home, parsed)
         atomic_write_text(cfg_path, updated, mode=0o600)
         return removed
 
 def _upsert_mount_in_toml(raw_toml: str, wb_id: str, wb_root: Path) -> str:
-    entry = f"{json.dumps(wb_id)} = {json.dumps(str(wb_root))}"
-    key_pat = re.compile(rf'^\s*(?:{re.escape(wb_id)}|"{re.escape(wb_id)}")\s*=')
-    hdr_pat = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
-    lines, m_idx, end_idx = raw_toml.splitlines(), None, -1
-    for idx, line in enumerate(lines):
-        if m := hdr_pat.match(line):
-            if m.group(1).strip() == "mounts":
-                m_idx = idx
-            elif m_idx is not None:
-                end_idx = idx
-                break
-    end_idx = len(lines) if end_idx < 0 else end_idx
-    if m_idx is None:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.extend(["[mounts]", entry])
-    else:
-        for i in range(m_idx + 1, end_idx):
-            if key_pat.match(lines[i]):
-                lines[i] = entry
-                break
-        else:
-            lines.insert(end_idx, entry)
-    return "\n".join(lines) + "\n"
+    return _set_toml_table_keys(raw_toml, "mounts", {wb_id: str(wb_root)}, quote_keys=True)
+
 
 def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> WorkbenchManifest:
     with kernel_config_lock(home) as locked_home:
@@ -1642,6 +1714,7 @@ def mount_workbench(home: Path | str | None, workbench_path: Path | str) -> Work
             if any(ref.startswith(prefix) for ref in cfg.security.broker_skills):
                 remaining = [ref for ref in cfg.security.broker_skills if not ref.startswith(prefix)]
                 updated = _set_broker_skills_in_toml(updated, remaining)
+                updated = _revoke_broker_env(updated, cfg.security, remaining)
         parsed = tomllib.loads(updated)
         if Path(str(_as_table(parsed.get("mounts")).get(mf.id, ""))).resolve() != mf.root:
             raise RuntimeError("TOML mount update verification failed")
