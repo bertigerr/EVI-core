@@ -86,29 +86,26 @@ def _extract_json_secret_values(obj: Any, *, key_name: str = "") -> list[str]:
     return found
 
 
-def _resolve_json_secret_refs(obj: Any) -> tuple[Any, bool]:
-    """Recursively resolve supported secret_ref strings (`env://`, `file://`) inside a JSON cred structure."""
+def _broker_secret(ref: str) -> str:
+    """An invalid reference must not disable scrubbing of other accounts on the node."""
+    try:
+        return resolve_secret_ref(ref, required=False)
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def _resolve_json_secret_refs(obj: Any, values: list[str]) -> None:
+    """Scrub resolved references even in normally public metadata such as usernames."""
     if isinstance(obj, dict):
-        changed = False
-        out_dict: dict[Any, Any] = {}
-        for k, v in obj.items():
-            nv, c = _resolve_json_secret_refs(v)
-            out_dict[k] = nv
-            changed = changed or c
-        return out_dict, changed
-    if isinstance(obj, list):
-        changed = False
-        out_list: list[Any] = []
-        for item in obj:
-            ni, c = _resolve_json_secret_refs(item)
-            out_list.append(ni)
-            changed = changed or c
-        return out_list, changed
-    if isinstance(obj, str):
-        stripped = obj.strip()
-        if stripped and is_supported_secret_ref(stripped):
-            return resolve_secret_ref(stripped, required=False), True
-    return obj, False
+        for value in obj.values():
+            _resolve_json_secret_refs(value, values)
+    elif isinstance(obj, list):
+        for value in obj:
+            _resolve_json_secret_refs(value, values)
+    elif isinstance(obj, str) and is_supported_secret_ref(obj):
+        resolved = _broker_secret(obj)
+        if len(resolved) >= MIN_SECRET_LEN:
+            values.append(resolved)
 
 
 def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[str]]:
@@ -130,10 +127,8 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                resolved_obj, had_refs = _resolve_json_secret_refs(parsed)
                 values.extend(_extract_json_secret_values(parsed))
-                if had_refs:
-                    values.extend(_extract_json_secret_values(resolved_obj))
+                _resolve_json_secret_refs(parsed, values)
                 continue
         values.extend(m.group(1) for m in QUOTED_SECRET_RE.finditer(text))
         saw_kv = False
@@ -144,7 +139,7 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
             m = ENV_ASSIGN_RE.match(cleaned)
             if m:
                 key, val = cleaned.partition("=")[0].strip(), m.group(1).strip().strip("'\"")
-                if is_supported_secret_ref(val):
+                if val.startswith(("env://", "file://")):
                     val = resolve_secret_ref(val, required=False)
                 if ENV_KEY_RE.match(key):
                     env_vars[key], saw_kv = val, True
@@ -154,7 +149,7 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
                 values.append(val)
         if not saw_kv and text.strip() and (stem := re.sub(r"[^A-Za-z0-9_]", "_", cred_file.stem).upper().strip("_")):
             raw_val = text.strip()
-            if is_supported_secret_ref(raw_val):
+            if raw_val.startswith(("env://", "file://")):
                 raw_val = resolve_secret_ref(raw_val, required=False)
                 if len(raw_val) >= MIN_SECRET_LEN:
                     values.append(raw_val)

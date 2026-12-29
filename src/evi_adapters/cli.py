@@ -288,6 +288,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wb_snew.add_argument("--title", default="", help="Human-readable skill title")
     p_wb_snew.add_argument("--summary", default="", help="One-line skill summary")
+    tool = wb_sub.add_parser(
+        "add-tool", help="Set up one skill or Workstation account with six local checks",
+        description="Inspect without changing files by default. Never runs the skill, restarts or rotates the node.",
+        allow_abbrev=False,
+    )
+    tool.add_argument("path", help="Workbench directory")
+    tool.add_argument("slug", help="Local skill name (for Workstation, the domain such as tracker)")
+    tool.add_argument("--home", default=None)
+    _add_node_flags(tool)
+    tool.add_argument("--create", action="store_true", help="Scaffold a missing skill or add a read-only account")
+    tool.add_argument("--kind", choices=("tool", "connector", "document", "transform", "generate"),
+                      help="Kind of new skill (default: tool)")
+    tool.add_argument("--account", help="Workstation account ID in workstation.toml")
+    tool.add_argument("--provider", help="Provider for a new Workstation account")
+    tool.add_argument("--base-url", help="Service URL for a new account; no credentials or query string")
+    tool.add_argument("--auth-ref", help="Existing .creds JSON file stem, not a secret or URL")
+    tool.add_argument("--declare-broker", action="store_true", help="Declare only this skill in workbench.toml")
+    tool.add_argument("--approve-broker", action="store_true",
+                      help="Authorize this reviewed skill to run on the host with workbench credentials")
+    tool.add_argument("--mount", action="store_true", help="Mount or refresh the workbench and queue a reload")
+    tool.add_argument("--json", dest="as_json", action="store_true", help="Print all six statuses as JSON")
     p_wb_chk = wb_sub.add_parser("check", help="Validate workbench.toml, skills, AST safety, and bwrap smoke cases")
     p_wb_chk.add_argument("path", nargs="?", default=".", help="Path to workbench directory (default: .)")
     p_wb_chk.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke execution")
@@ -797,6 +818,10 @@ def run_chat_cli(
 
 def _cmd_workbench(args: argparse.Namespace, *, stdout: TextIO, stderr: TextIO) -> int:
     try:
+        if args.wb_command == "add-tool":
+            from evi_adapters import tool_wizard
+
+            return tool_wizard.run(args, stdout)
         if args.wb_command == "mount":
             from evi.config import add_broker_skill
             from evi.ctl import resolve_skill_dir, resolve_skill_entrypoint

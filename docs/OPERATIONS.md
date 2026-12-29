@@ -237,6 +237,83 @@ failure before any visible deltas and within the original time budget. The backu
 its own egress check and metering; opaque provider signatures and cache IDs are not
 forwarded. A fallback is logged and does not change the default provider.
 
+## Add a tool or connector
+
+Run `evi workbench add-tool PATH SLUG` against the intended node (`--home DIR`,
+`--work` or `--personal`). With no action flags it **only inspects**. It does
+not call a provider, execute the skill, change its policy, restart the service
+or rotate the conversation. `--json` returns the same six checks. Exit 1 means
+a blocker; exit 0 means no local blocker, **not** live activation.
+
+For a new offline skill, start with a spare directory outside the node home:
+
+```sh
+evi workbench add-tool ./reports summarize --create --mount
+evi workbench add-tool ./reports summarize
+```
+
+`--create` uses the SDK to scaffold a missing workbench and local skill
+(`SKILL.md`, `skill.toml`, `scripts/run.py` and smoke cases). Edit the generated
+example, run `evi workbench check ./reports` for isolated smoke tests, then
+repeat with `--mount` to refresh the index. Existing code is never overwritten.
+For an existing, reviewed host connector with its own local skill, inspect first:
+
+```sh
+evi workbench add-tool ./reports lookup --auth-ref lookup
+evi workbench add-tool ./reports lookup --auth-ref lookup --declare-broker --mount --approve-broker
+```
+
+For Workstation, the slug is the installed domain skill. Use `--account ID`
+to check an existing account. To create a **read-only** account, first prepare
+its private credential file, then supply the provider and a URL without
+credentials, query or fragment:
+
+```sh
+evi workbench add-tool ./workstation tracker --account issues --create \
+  --provider jira --base-url https://issues.example.invalid --auth-ref issues \
+  --mount --approve-broker
+evi workbench add-tool ./workstation tracker --account issues
+```
+
+Read each status in order:
+
+1. **Skill / account.** Static checks cover the local entry point and skill
+   metadata. Account setup does not overwrite an existing endpoint or
+   re-enable a disabled account. No remote login or capability test is made.
+2. **Credentials.** `--auth-ref issues` means `.creds/issues.json`, not a
+   secret. Keep this directory private (`chmod 700`), outside version control.
+   The wizard checks the whole broker credential directory because other
+   files there can affect a host process. Use owned, regular files of at most
+   65,536 bytes, mode `0600`, no hard links or symlinks. Never pass a token
+   on the command line. Workstation JSON can refer to an existing private
+   file, e.g. `{"type":"bearer","token":"dotenv:///abs/path/config.env#ISSUES_TOKEN"}`.
+   The named variable must have one nonempty literal assignment. Optional
+   `export`, single or double quotes and trailing whitespace-separated `#`
+   comments are accepted. Nothing is sourced or expanded. `file:///abs/path`
+   reads one private value. `env://` is **not** supported in Workstation JSON;
+   the broker does not inherit your shell. This is separate from node API
+   key settings or legacy explicit environment assignments. A skipped check
+   on a generic broker means no credential was selected or found; specify
+   `--auth-ref` to require a JSON file.
+3. **workbench.toml.** `--declare-broker` adds only this slug to
+   `[toolbox].broker_skills`. Local sandboxed skills need no declaration.
+4. **kernel.toml.** Only after reviewing the code and its dependencies,
+   `--approve-broker` grants this **one skill**, not just one account, host
+   execution with access to workbench credentials. It does not approve
+   neighboring tools or remove `deny` or `require_approval`. A newly
+   scaffolded skill needs a separate review and approval invocation.
+5. **Mount & reload.** `--mount` registers the directory and rebuilds
+   `index.md` on disk. A new mount must exist before a host grant can be
+   installed; both flags can be used together. Changes queue one reload in
+   an initialized node database. **Queued is not active.** Start a stopped
+   owner with `evi up`; if a running service does not pick up the change,
+   restart it. When a step is blocked, earlier successful edits can remain
+   on disk. Fix the indicated issue and rerun the same command.
+6. **Session Rotate.** After reload, use `/rotate` in chat (or Rotate in
+   Active Space) to refresh a pre-existing session's frozen index. The
+   reminder is unconditional: the wizard does not inspect conversation
+   history or certify that any particular session has rotated.
+
 ## Skill improvement loop
 
 Disabled by default. Use on a **deterministic, side-effect-free**, local
