@@ -61,16 +61,17 @@ git tag -a vX.Y.Z -m "EVI (evi) vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-### Step 4 — Publish GitHub Release with wheel + `SHA256SUMS`
-`evi update` verifies both the wheel and its SHA-256 checksum from the GitHub Release assets:
+### Step 4 — Publish the full installer, wheel and `SHA256SUMS`
+Build `dist/evi-installer-vX.Y.Z.sh` with all four repositories present. Include its SHA-256 under that exact filename in `dist/SHA256SUMS` alongside the wheel checksum. The full updater verifies the installer; older clients still need the wheel.
 ```bash
 gh release create vX.Y.Z \
   dist/evi_core-X.Y.Z-py3-none-any.whl \
+  dist/evi-installer-vX.Y.Z.sh \
   dist/SHA256SUMS \
   --title "EVI vX.Y.Z" \
   --notes-file <release-notes.md>
 ```
-Never publish a `vX.Y.Z` release without both `evi_core-X.Y.Z-py3-none-any.whl` and `SHA256SUMS`, or `evi update` will reject it.
+Never publish a wheel-only release: `evi update` rejects missing or ambiguous installer checksums.
 
 ### Step 5 — Post-release smoke check & rollback readiness
 On a test installation:
@@ -78,6 +79,8 @@ On a test installation:
 evi update --check
 evi update
 evi --version
+evi-agent --version
+evi-app --help
 evi diagnose
 ```
 If an update introduces a regression, operators can recover immediately with `evi update --rollback` (or `evi update --rollback --restore-db` if a schema migration occurred).
@@ -88,6 +91,6 @@ If an update introduces a regression, operators can recover immediately with `ev
 
 EVI decouples the runtime from external frontends and private workbenches so each layer updates on its own cadence:
 
-1. **Core Runtime (`EVI` / `evi`):** updated via `evi update` (GitHub Release `vX.Y.Z`) or `evi update --channel dev` (`main`). Automatic backup of the previous tool and active SQLite DB is stored in `~/.local/share/evi/previous`.
+1. **Bundled installation:** `evi update` installs Core, Agent, UI and Workstation from one GitHub Release. `evi update --channel dev` pins all four `main` commits. The previous installation and selected SQLite DB are stored in `~/.local/share/evi/previous`.
 2. **External Web UI (separate repository):** coupled only to `docs/UI_API.md` (`api_version` / `MINOR` compatibility). Ship UI updates independently without reinstalling `evi`.
 3. **Private / Organization Workbenches:** live in separate private Git repositories (`workbench.toml`, `skills/`, local `.creds/` excluded from Git). Employees update tools via `git pull`; re-approval is only required when new broker skills are added (`evi workbench mount <path> --approve-brokers`, recorded in `[security].broker_skills` of `kernel.toml`).

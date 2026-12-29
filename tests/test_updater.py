@@ -9,10 +9,10 @@ import sys
 import threading
 from contextlib import closing
 from pathlib import Path
-from typing import Any
 
 import pytest
 
+from evi.config import WorkbenchManifest
 from evi.daemon import HomeRuntimeLock
 from evi_adapters import updater as u
 from evi_adapters.cli import main
@@ -22,6 +22,9 @@ from evi_adapters.cli import main
 def managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     tool = tmp_path / "tools/evi-core"
     monkeypatch.setattr(u, "ROOT", tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("EVI_UI_DIR", "EVI_WORKSTATION_DIR", "EVI_WORKSTATION_WORK_DIR"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(u, "TOOL", tool)
     monkeypatch.setattr(u, "PREVIOUS", tmp_path / "previous")
     monkeypatch.setattr(sys, "prefix", str(tool))
@@ -31,6 +34,20 @@ def managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in ("evi", "evi-ctl"):
         (tool / "bin" / name).write_text("old")
         (tmp_path / "bin" / name).symlink_to(tool / "bin" / name)
+    (tmp_path / "bin/evi-app").write_text("old")
+    (tmp_path / "ui").mkdir()
+    (tmp_path / "ui/serve.py").write_text("old")
+    for dirname in ("workstation", "workstation-work"):
+        root = tmp_path / dirname
+        (root / "skills/custom").mkdir(parents=True)
+        (root / "skills/custom/SKILL.md").write_text(dirname)
+        (root / "src/workstation").mkdir(parents=True)
+        (root / "src/workstation/module.py").write_text("old")
+        (root / "workbench.toml").write_text('[workbench]\nid="workstation"\n[toolbox]\nbroker_skills=["custom"]\n')
+        (root / "workstation.toml").write_text(dirname)
+        (root / ".creds").mkdir(mode=0o700)
+        (root / ".creds/account.json").write_text(dirname)
+        (root / ".creds/account.json").chmod(0o600)
     home = tmp_path / "home"
     (home / "runtime").mkdir(parents=True)
     monkeypatch.setenv("EVI_HOME", str(home))
@@ -42,24 +59,44 @@ def managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         if url.endswith("/latest"):
             return b'{"tag_name":"v1.0.0"}'
         if url.endswith("SHA256SUMS"):
-            return f"{hashlib.sha256(b'new').hexdigest()}  evi_core-1.0.0-py3-none-any.whl\n".encode()
+            return f"{hashlib.sha256(b'new').hexdigest()}  evi-installer-v1.0.0.sh\n".encode()
         if url.endswith("/commits/main"):
             return json.dumps({"sha": "f" * 40}).encode()
-        assert url.endswith("/v1.0.0/evi_core-1.0.0-py3-none-any.whl")
+        if url.endswith("/install.sh"):
+            assert url.endswith(f"/EVI-core/{'f' * 40}/install.sh")
+            return b"dev"
+        assert url.endswith("/v1.0.0/evi-installer-v1.0.0.sh")
         return b"new"
 
-    def install(argv: list[str], **kwargs: Any) -> None:
-        assert argv[1:3] == ["tool", "install"] and kwargs["check"]
-        if argv[-1].startswith("evi-core @"):
-            assert argv[-1] == f"evi-core @ {u.REPO}/archive/{'f' * 40}.zip"
+    def install(installer: Path, env: dict[str, str]) -> None:
+        if installer.read_bytes() == b"dev":
+            for component in ("core", "agent", "ui", "workstation"):
+                assert f"/EVI-{component}/archive/{'f' * 40}." in env[f"EVI_{component.upper()}_URL"]
         else:
-            assert Path(argv[-1]).read_bytes() == b"new"
+            assert env["UV_OFFLINE"] == "1"
         (tool / "bin/evi").write_text("new")
+        for name in ("evi-agent", "evi-app-agent"):
+            (tool / "bin" / name).write_text("new")
+            link = tmp_path / "bin" / name
+            link.unlink(missing_ok=True)
+            link.symlink_to(tool / "bin" / name)
+        (tmp_path / "bin/evi-app").write_text("new")
+        ui = Path(env["EVI_UI_DIR"])
+        ui.mkdir()
+        (ui / "serve.py").write_text("new")
+        (ui / "index.html").write_text("new")
+        ws = Path(env["EVI_WORKSTATION_DIR"])
+        (ws / "src/workstation").mkdir(parents=True)
+        (ws / "src/workstation/module.py").write_text("new")
+        (ws / "skills/workstation/scripts").mkdir(parents=True)
+        (ws / "skills/workstation/scripts/run.py").write_text("new")
+        (ws / "workbench.toml").write_text('[workbench]\nid="workstation"\n[toolbox]\nbroker_skills=["workstation"]\n')
 
     monkeypatch.setattr(u, "__version__", "0.9.0")
     monkeypatch.setattr(u, "_get", download)
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: str(tmp_path / "bin"))
-    monkeypatch.setattr(subprocess, "run", install)
+    monkeypatch.setattr(u, "_run_installer", install)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
     monkeypatch.setattr(u, "_validate", lambda version, db: f"evi {version}")
     return home
 
@@ -106,7 +143,7 @@ def test_reject_bad_checksum_and_busy_home(managed: Path, monkeypatch: pytest.Mo
     finally:
         lock.release()
     original = u._get
-    monkeypatch.setattr(u, "_get", lambda url, *args: b"tampered" if url.endswith(".whl") else original(url, *args))
+    monkeypatch.setattr(u, "_get", lambda url, *args: b"tampered" if url.endswith(".sh") else original(url, *args))
     assert main(["update"]) == 1
     assert (u.TOOL / "bin/evi").read_text() == "old"
     assert not u.PREVIOUS.exists()
@@ -116,6 +153,20 @@ def test_reject_bad_checksum_and_busy_home(managed: Path, monkeypatch: pytest.Mo
 def test_offline_rollback(managed: Path, restore: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     assert main(["update", "--channel", "dev"] if restore else ["update", "--version", "1.0.0"]) == 0
     assert (u.TOOL / "bin/evi").read_text() == "new"
+    assert (u.ROOT / "bin/evi-agent").read_text() == "new"
+    assert (u.ROOT / "bin/evi-app").read_text() == "new"
+    assert (u.ROOT / "ui/serve.py").read_text() == "new"
+    assert not list(u.PREVIOUS.rglob(".creds"))
+    for dirname in ("workstation", "workstation-work"):
+        root = u.ROOT / dirname
+        assert (root / "src/workstation/module.py").read_text() == "new"
+        assert (root / "skills/custom/SKILL.md").read_text() == dirname
+        assert (root / "workstation.toml").read_text() == dirname
+        assert (root / ".creds/account.json").read_text() == dirname
+        assert (root / ".creds/account.json").stat().st_mode & 0o777 == 0o600
+        assert '"custom"' in (root / "workbench.toml").read_text()
+        assert (root / "skills/workstation/scripts/run.py").read_text() == "new"
+        (root / ".creds/account.json").write_text("rotated")
     monkeypatch.setattr(u, "_get", lambda *a: pytest.fail("rollback reached network"))
     assert main(["update", "--rollback", "--home", str(managed / "other")]) == 1
     database = managed / "runtime/kernel.sqlite"
@@ -123,6 +174,16 @@ def test_offline_rollback(managed: Path, restore: bool, monkeypatch: pytest.Monk
         db.execute("PRAGMA user_version=2")
     assert main(["update", "--rollback"] + (["--restore-db"] if restore else [])) == 0
     assert (u.TOOL / "bin/evi").read_text() == "old"
+    assert not (u.ROOT / "bin/evi-agent").is_symlink()
+    assert (u.ROOT / "bin/evi-app").read_text() == "old"
+    assert (u.ROOT / "ui/serve.py").read_text() == "old"
+    for dirname in ("workstation", "workstation-work"):
+        root = u.ROOT / dirname
+        assert (root / "src/workstation/module.py").read_text() == "old"
+        assert (root / ".creds/account.json").read_text() == "rotated"
+        assert (root / "skills/custom/SKILL.md").read_text() == dirname
+        assert not (root / "skills/workstation").exists()
+        assert WorkbenchManifest.load(root).declared_broker_skills == ("custom",)
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("PRAGMA user_version").fetchone()[0] == (1 if restore else 2)
 
@@ -140,3 +201,33 @@ def test_failed_migration_restores_tool_and_wal(managed: Path, monkeypatch: pyte
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
     assert (u.ROOT / "bin/evi").read_text() == "old"
     assert not (u.ROOT / "pending").exists()
+    assert (u.ROOT / "ui/serve.py").read_text() == "old"
+    assert (u.ROOT / "workstation-work/src/workstation/module.py").read_text() == "old"
+    assert (u.ROOT / "bin/evi-app").read_text() == "old"
+
+
+def test_repair_missing_agent_at_current_version(managed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(u, "__version__", "1.0.0")
+    assert main(["update"]) == 0
+    assert (u.ROOT / "bin/evi-agent").read_text() == "new"
+    assert main(["update"]) == 0
+    assert (u.PREVIOUS / "evi-core/bin/evi").read_text() == "old"
+
+
+def test_incomplete_installer_and_busy_other_profile(managed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other = HomeRuntimeLock.acquire(u.ROOT / ".evi-work")
+    try:
+        assert main(["update"]) == 1
+        assert not u.PREVIOUS.exists()
+    finally:
+        other.release()
+
+    def partial(installer: Path, env: dict[str, str]) -> None:
+        (u.TOOL / "bin/evi").write_text("partial")
+        (u.ROOT / "bin/evi-app").write_text("partial")
+
+    monkeypatch.setattr(u, "_run_installer", partial)
+    assert main(["update"]) == 1
+    assert (u.ROOT / "bin/evi-app").read_text() == "old"
+    assert (u.TOOL / "bin/evi").read_text() == "old"
+    assert not u.PREVIOUS.exists()

@@ -908,7 +908,10 @@ install_evi() {
     bin=$("$uv_cmd" tool dir --bin)
     install_ui "$tmp_dir"
     install_workstation "$tmp_dir"
-    mount_existing_nodes_workstation
+    # The updater stages component trees before switching them into place.
+    if [ "${EVI_UPDATE_ONLY:-0}" != "1" ]; then
+        mount_existing_nodes_workstation
+    fi
     if [ -f "${EVI_UI_DIR:-$HOME/.local/share/evi/ui}/serve.py" ]; then
         write_evi_app_launcher "$bin/evi-app"
     fi

@@ -101,12 +101,14 @@ For `install.sh` installations, interactive chat/setup checks GitHub for a new s
 ```bash
 evi update --check           # check only, no installation
 evi update                   # latest stable GitHub Release, never downgrade automatically
-evi update --version 1.1.0   # example: a specific published release
-evi update --channel dev     # explicitly install the current main commit
+evi update --version 1.5.1   # install or repair a specific full release
+evi update --channel dev     # install pinned main commits of all four components
 evi update --rollback        # previous installation, keep current history
 ```
 
-Stop all Entity processes first and restart them afterwards. The installation is shared by your profiles. Only the selected home (`--home` or `EVI_HOME`) is locked, backed up and migrated. Entity keeps one private copy of the previous tool and that home's SQLite database in `~/.local/share/evi/previous`. Failed installation or migration triggers recovery. Settings, secrets and workbenches stay in place. If the previous version cannot read the new schema, `evi update --rollback --restore-db` **replaces the database with its pre-update snapshot**, discarding newer history from the active profile. It cannot undo external actions. Keep independent backups.
+Stop all Entity processes first and restart them afterwards. Stable updates verify the full versioned Linux/WSL2 installer against the release's `SHA256SUMS`. Core, Agent, the launcher, UI and bundled Workstation (including an existing Work copy) update together. Releases without a checksummed full installer cannot be installed this way. **Upgrading from 1.5.1 or earlier?** Run a newer full installer once: the older `evi update` only replaces Core and can remove Agent.
+
+The updater locks the selected home and existing Personal and Work profiles. It keeps one private backup of the installation and the **selected** home's SQLite database in `~/.local/share/evi/previous`. Failures trigger recovery. Workstation accounts, `.creds`, custom skills and broker approvals stay in place; external workbenches are not updated. `evi update --rollback` restores the previous installation offline. Use the same profile. `--restore-db` **replaces the selected database with its pre-update snapshot**, discarding newer history. Keep independent backups.
 
 ## API key setup
 
