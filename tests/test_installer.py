@@ -301,6 +301,21 @@ def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
             time.sleep(0.15)
         assert ui_ok, "EVI-ui Active Space did not respond on loopback"
         assert api_ok, "EVI-core UI API did not respond on loopback"
+        # A bad restart must leave the active session serving both ports.
+        for invalid in (
+            ["--personal", "--work"],
+            ["--work", "--home", str(evi_home)],
+            ["--api-port", "0"],
+            ["--ui-port", "65536"],
+            ["--api-port", "invalid"],
+            ["--api-port", str(api_port), "--ui-port", str(api_port)],
+        ):
+            rejected = subprocess.run(
+                [str(evi_app), "restart", "--no-open", *invalid], env=env, capture_output=True, text=True, timeout=5
+            )
+            assert rejected.returncode == 2, (invalid, rejected.stderr)
+            assert proc.poll() is None
+        _wait_for_ports(api_port, ui_port, proc)
         if ws_dir is not None:
             # Auto-mounted on first launch with zero auto-approved brokers.
             cfg_data = tomllib.loads((evi_home / "kernel.toml").read_text(encoding="utf-8"))
