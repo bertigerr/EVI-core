@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a self-contained, single-file ASCII POSIX installer bundle (`evi-installer.sh`).
+"""Build a versioned, self-contained, single-file ASCII POSIX installer bundle.
 
 Packages the verified `evi_core` wheel, optional `evi_agent` wheel (+ example config),
 clean `EVI-ui` static client, clean `EVI-workstation` workbench cartridge (offline
@@ -53,7 +53,7 @@ _WS_INCLUDE_EXTENSIONS = frozenset({".py", ".toml", ".md", ".json"})
 
 _STUB_TEMPLATE = """#!/bin/sh
 # Self-contained EVI MVP installer (version {version}) for Linux / WSL2.
-# Run with: sh evi-installer.sh
+# Run with: sh evi-installer-v{version}.sh
 set -eu
 
 if [ "$(uname -s)" != Linux ]; then
@@ -70,7 +70,7 @@ for arg in "$@"; do
         -h|--help)
             cat <<'USAGE'
 EVI {version} self-contained installer for Linux / WSL2.
-Usage: sh evi-installer.sh [--no-sudo] [--skip-ui] [--skip-workstation] [--skip-agent]
+Usage: sh evi-installer-v{version}.sh [--no-sudo] [--skip-ui] [--skip-workstation] [--skip-agent]
 USAGE
             exit 0 ;;
     esac
@@ -212,12 +212,14 @@ def build_bundle(
     ui_dir: Path = DEFAULT_UI_DIR,
     workstation_dir: Path | None = DEFAULT_WORKSTATION_DIR,
     agent_dir: Path | None = DEFAULT_AGENT_DIR,
-    out_path: Path,
+    out_path: Path | None = None,
     wheel_path: Path | None = None,
     agent_wheel_path: Path | None = None,
 ) -> Path:
     pyproject = tomllib.loads((core_dir / "pyproject.toml").read_text(encoding="utf-8"))
     version = str(pyproject["project"]["version"])
+    if out_path is None:
+        out_path = core_dir / "dist" / f"evi-installer-v{version}.sh"
     install_sh = (core_dir / "install.sh").read_bytes()
     ui_tar = _pack_ui_archive(ui_dir)
     ws_tar = _pack_workstation_archive(workstation_dir) if workstation_dir is not None else None
@@ -303,7 +305,7 @@ def build_bundle(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build self-contained single-file evi-installer.sh")
+    parser = argparse.ArgumentParser(description="Build a versioned, self-contained EVI installer")
     parser.add_argument("--core-dir", type=Path, default=ROOT, help="Path to EVI-core repository")
     parser.add_argument("--ui-dir", type=Path, default=DEFAULT_UI_DIR, help="Path to EVI-ui repository")
     parser.add_argument(
@@ -338,8 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         type=Path,
-        default=ROOT / "dist" / "evi-installer.sh",
-        help="Output path for self-extracting installer script",
+        help="Output path (default: <core-dir>/dist/evi-installer-v<version>.sh)",
     )
     args = parser.parse_args(argv)
     ws_dir = None if args.skip_workstation else args.workstation_dir.resolve()
@@ -349,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         ui_dir=args.ui_dir.resolve(),
         workstation_dir=ws_dir,
         agent_dir=agent_dir,
-        out_path=args.out.resolve(),
+        out_path=args.out.resolve() if args.out else None,
         wheel_path=args.wheel.resolve() if args.wheel else None,
         agent_wheel_path=args.agent_wheel.resolve() if args.agent_wheel else None,
     )
