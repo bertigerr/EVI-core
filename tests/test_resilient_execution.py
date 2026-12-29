@@ -14,11 +14,21 @@ from typing import Any
 import pytest
 from test_procmgr import _ScriptedLLM
 from test_release import USAGE
+from test_service import service_home
 
 from evi import meter
 from evi.config import KernelConfig, RootConfig, init_evi_home
 from evi.daemon import ContextDenied, KernelExtensions, KernelRuntime
-from evi.model import ChatMessage, LLMError, LLMRequest, LLMResponse, ToolCall, TransientLLMError, TurnCancelledError
+from evi.model import (
+    ChatMessage,
+    LLMError,
+    LLMRequest,
+    LLMResponse,
+    StreamEvent,
+    ToolCall,
+    TransientLLMError,
+    TurnCancelledError,
+)
 from evi_adapters.http import HttpLLMClient
 from evi_adapters.resilience import Circuit, retry_delay
 
@@ -248,6 +258,87 @@ def test_restart_only_at_durable_model_boundary(tmp_path: Path, phase: str) -> N
         )
         assert rt.db.conn.execute("SELECT count(*) FROM turn_checkpoints").fetchone()[0] == 0
         assert not rt.process_next_turn(publish=True)
+
+
+@pytest.mark.parametrize(("boundary", "count"), [("tool_start", 1), ("tool_end", 1), ("tool_end", 2)])
+def test_cancel_preserves_completed_tools_without_another_request(tmp_path: Path, boundary: str, count: int) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    calls = tuple(ToolCall(str(i), "fs_list", {}) for i in range(count))
+    llm = _ScriptedLLM([LLMResponse("", calls, USAGE), LLMResponse("unexpected", (), USAGE)])
+    with KernelRuntime.open(home, llm=llm) as rt:
+        tool_events: list[str] = []
+
+        def stop(event: StreamEvent) -> None:
+            if event.kind in {"tool_start", "tool_end"}:
+                tool_events.append(event.kind)
+            if event.kind == boundary:
+                rt.request_cancel()
+
+        rt.event_sink = stop
+        with pytest.raises(TurnCancelledError):
+            rt.handle_user_message("inspect")
+        assert tool_events == ["tool_start", "tool_end"]
+    with KernelRuntime.open(home, llm=llm) as rt:
+        assert rt.process_next_turn(publish=True) is None
+        assert len(llm.requests) == 1
+        results = rt.mmu.zone_c[-1].tool_results
+        assert [result.call_id for result in results] == [call.call_id for call in calls]
+        completed = int(boundary == "tool_end")
+        assert all(not result.is_error for result in results[:completed])
+        assert all(result.is_error and "not run" in result.output for result in results[completed:])
+        assert [row[0] for row in rt.db.conn.execute("SELECT status FROM operations WHERE kind='fs_list'")] == [
+            "confirmed" if completed else "cancelled"
+        ]
+
+
+def test_cancel_survives_crash_before_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    llm = _ScriptedLLM([LLMResponse("unexpected", (), USAGE)])
+
+    def crash(event_id: int, target: str, body: str) -> None:
+        assert "cancelled" in body
+        raise SystemExit(73)
+
+    with KernelRuntime.open(home, llm=llm) as rt:
+        def stop(event: StreamEvent) -> None:
+            if event.kind == "turn_start":
+                rt.request_cancel()
+
+        rt.event_sink = stop
+        monkeypatch.setattr(rt.db, "queue_delivery", crash)
+        with pytest.raises(SystemExit):
+            rt.handle_user_message("do not replay", channel="telegram:55")
+    with KernelRuntime.open(home, llm=llm) as rt:
+        assert rt.process_next_turn(publish=True) is None
+        assert not llm.requests
+        target, body = rt.db.conn.execute("SELECT target,body FROM deliveries").fetchone()
+        assert target == "telegram:55" and "No replay" in body
+
+
+def test_killed_native_worker_cannot_retry_model_request(tmp_path: Path) -> None:
+    home = service_home(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    calls: list[int] = []
+
+    def send(*args: object) -> tuple[int, bytes]:
+        calls.append(1)
+        started.set()
+        assert release.wait(5)
+        return 503, b""
+
+    llm = HttpLLMClient(KernelConfig.load(home).root, api_key="fixture", transport=send, retry_base_sec=0)
+    with KernelRuntime.open(home, llm=llm) as rt:
+        pid = rt.procmgr.spawn(workbench_id="local", brief_text="read", parent_epoch=1, profile_name="text_only")
+        try:
+            assert started.wait(5)
+            rt.procmgr.kill(pid)
+        finally:
+            release.set()
+        assert rt.procmgr.wait(pid)
+        assert calls == [1]
+        assert [row[0] for row in rt.db.conn.execute(
+            "SELECT state FROM charges WHERE task=? ORDER BY op", (pid,)
+        )] == ["held", "cancelled"]
 
 
 def test_duplicate_effect_with_new_call_id_is_not_dispatched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

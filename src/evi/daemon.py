@@ -690,7 +690,17 @@ class KernelRuntime:
             worker = db.conn.execute("SELECT max_cost_usd FROM proc_table WHERE pid=?", (task,)).fetchone()
             ceiling = meter.micros(worker[0]) if worker else None
 
+            with self._cancel_lock:
+                cancel = self._cancel_turn if task == "root" else None
+
             def authorize() -> None:
+                # The transport may retry after the operator has stopped the turn or worker.
+                if cancel is not None and cancel.is_set():
+                    raise TurnCancelledError("Turn cancelled by operator")
+                if worker and (self._closed or not db.conn.execute(
+                    "SELECT 1 FROM proc_table WHERE pid=? AND state='RUNNING'", (task,)
+                ).fetchone()):
+                    raise TurnCancelledError("Worker stopped")
                 if task != "probe" and (
                     db.get_meta("recipient") != self.route or self.mmu.recipient != self.route
                     or KernelConfig.load(self.config.home).recipient() != self.route
@@ -705,8 +715,6 @@ class KernelRuntime:
                 client = client.with_timeout(deadline - time.monotonic())
             try:
                 client = attempts.bind(client)
-                with self._cancel_lock:
-                    cancel = self._cancel_turn if task == "root" else None
                 if task == "root" and (self.event_sink is not None or cancel is not None) and isinstance(
                     client, StreamingLLMClient
                 ):
@@ -1406,18 +1414,21 @@ class KernelRuntime:
                     _exc_location(exc),
                     reason_tag,
                 )
+            status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
             with self.db.conn:
                 self.db.conn.execute("DELETE FROM turn_checkpoints WHERE event_id=?", (ev.id,))
                 self.db.conn.execute("UPDATE runs SET status='interrupted' WHERE id=? AND event_id=?",
                                      (self.run_id, ev.id))
-            status = self.db.conn.execute("SELECT status FROM inbox_queue WHERE id=?", (ev.id,)).fetchone()[0]
+                if isinstance(exc, TurnCancelledError):
+                    # If delivery fails or the daemon stops here, recovery must not replay a cancelled turn.
+                    self.db.conn.execute("UPDATE inbox_queue SET status='DISPATCHING' WHERE id=?", (ev.id,))
             if dispatched or status == "DISPATCHING":
                 message = "Turn interrupted after tool dispatch. Check task status before retrying. No replay."
                 if isinstance(exc, EgressDenied):
                     message = f"Error: {self.scrubber.scrub(str(exc))} (after tool dispatch; no replay)."
                 elif ev.event_type == "spawn" and isinstance(exc, (ValueError, OSError)):
                     message = f"Error: {self.scrubber.scrub(str(exc))}"
-            elif not publish and ev.priority > 1:
+            elif not publish and ev.priority > 1 and not isinstance(exc, TurnCancelledError):
                 with self.db.conn:
                     self.db.conn.execute("UPDATE inbox_queue SET status='PENDING' WHERE id=?", (ev.id,))
                 raise
@@ -1684,7 +1695,7 @@ class KernelRuntime:
                     break
                 for tc in calls:
                     if cancel_ev.is_set():
-                        raise TurnCancelledError("Turn cancelled by operator")
+                        break
                     key = self._attempt_key(tc)
                     reason, count = failures.get(key, ("", 0))
                     if count >= 2:
@@ -1757,7 +1768,6 @@ class KernelRuntime:
                                 if name == "bash":
                                     meter.reserve(self.db, op, meter.policy(self.config.home), "bash",
                                                   local=self.config.security.bash_mode == "bwrap", bounded=False)
-                                    meter.dispatch(self.db, op)
                                 elif name == "skill_run":
                                     wb_arg = str(tc.arguments.get("workbench", "")).strip()
                                     sk_arg = str(tc.arguments.get("skill", "")).strip()
@@ -1765,8 +1775,19 @@ class KernelRuntime:
                                         self.db, op, meter.policy(self.config.home), f"skill:{wb_arg}/{sk_arg}",
                                         local=not skill_brokered, bounded=not skill_brokered,
                                     )
-                                    meter.dispatch(self.db, op)
                                 self._emit("tool_start", event_id=ev.id, call_id=tc.call_id, name=name)
+                                if cancel_ev.is_set():
+                                    if name in {"bash", "skill_run"}:
+                                        meter.cancel(self.db, op)
+                                    else:
+                                        self.db.outcome(op, "cancelled", "")
+                                    self._emit(
+                                        "tool_end", event_id=ev.id, call_id=tc.call_id, name=name,
+                                        is_error=True, output_preview="Cancelled: not run",
+                                    )
+                                    break
+                                if name in {"bash", "skill_run"}:
+                                    meter.dispatch(self.db, op)
                                 closing = last_clean or last_substantive
                                 tr, rot = self._execute_syscall(tc, reply_channel=reply_channel, closing_text=closing)
                                 card = (
@@ -1817,6 +1838,14 @@ class KernelRuntime:
                     step_results.append(guarded_tr)
                 if rotated_to is not None:
                     break
+                if cancel_ev.is_set():
+                    # Preserve confirmed effects; only the unstarted suffix was cancelled.
+                    step_results.extend(
+                        ToolResult(tc.call_id, tc.name, "Cancelled: not run", True)
+                        for tc in calls[len(step_results):]
+                    )
+                    self.mmu.append_tool_results(step_results)
+                    raise TurnCancelledError("Turn cancelled by operator")
                 self.mmu.append_tool_results(step_results)
                 if any(tr.is_error for tr in step_results):
                     can_checkpoint = False
