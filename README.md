@@ -1,4 +1,4 @@
-# EVI (`evi`) — 1.5.0
+# EVI (`evi`) — 1.5.1
 
 [Quick start](#quick-start-2-minutes) · [Architecture](#architecture) · [UI API](docs/UI_API.md) · [Tools & Skills](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md) · [Operations](docs/OPERATIONS.md) · [Workers](docs/WORKERS.md) · [Releasing](docs/RELEASING.md)
 
@@ -81,6 +81,8 @@ For daily journal files, global memory date filters use the UTC journal day (mid
 Journal notes can contain Markdown headings, code blocks and literal `Tags:` lines. The CLI, UI and assistant coordinate writes to the same journal. If you edit a day file by hand, avoid concurrent writes and keep the entry metadata comments intact.
 
 ### Next steps
+
+- **Connect a service.** In Active Space, open **Connect services**, select the provider, save the account and choose **Test connection**. For a custom skill, start with [`evi workbench add-tool PATH SLUG`](docs/OPERATIONS.md#add-a-tool-or-connector). Use **Rotate epoch** when the chat reports that its tool list has changed.
 
 - **Review suggested changes.** `evi reflect` asks the model to review closed epochs or `--verbose` traces. Inspect proposals with `evi diff list` and `evi diff show <id>` before applying one with `evi diff approve <id>`.
 - **Run a skill.** Start with the [offline word-count example](https://github.com/bertigerr/EVI-workstation/blob/main/docs/TOOLS.md#1-custom-tool-and-skill-offline-check-without-a-model). To generate your own script, see `evi skill distill --help`. Use `evi skill show`, `evi skill test` and `evi skill approve` with the returned `<workbench>/<skill>` reference. Offline skill tests require Linux `bubblewrap`.
