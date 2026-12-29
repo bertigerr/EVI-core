@@ -114,6 +114,48 @@ def test_bundle_keeps_skill_entrypoints_but_excludes_ui_dev_scripts(tmp_path: Pa
         assert archive.getmember(entry).mode == 0o755
 
 
+def test_bundle_rejects_conflicting_agent_options(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        build_installer_bundle.main(["--skip-agent", "--agent-wheel", "agent.whl"])
+    assert exc.value.code == 2
+    assert "--skip-agent cannot be combined with --agent-wheel" in capsys.readouterr().err
+
+
+def test_reduced_bundle_ignores_external_components(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    uv = shutil.which("uv")
+    if sys.platform != "linux" or not uv:
+        pytest.skip("Linux/WSL2 installer requires uv")
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    ui = tmp_path / "ui"
+    ui.mkdir()
+    (ui / "serve.py").touch()
+    (ui / "index.html").touch()
+    bundle = build_installer_bundle.build_bundle(
+        ui_dir=ui, workstation_dir=None, agent_dir=None, out_path=tmp_path / "install.sh"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    external = tmp_path / "external.tar.gz"
+    with tarfile.open(external, "w:gz") as archive:
+        archive.addfile(tarfile.TarInfo("workbench.toml"))
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "UV_CACHE_DIR": subprocess.check_output([uv, "cache", "dir"], text=True).strip(),
+        "UV_OFFLINE": "1",
+        "UV_TOOL_BIN_DIR": str(home / ".local/bin"),
+        "EVI_AGENT_WHEEL": str(tmp_path / "stale.whl"),
+        "EVI_AGENT_EXAMPLE_TOML": str(ROOT / "pyproject.toml"),
+        "EVI_WORKSTATION_URL": external.as_uri(),
+    }
+    Path(env["EVI_AGENT_WHEEL"]).touch()
+    result = subprocess.run([_sh_bin(), str(bundle), "--no-sudo"], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert (home / ".local/bin/evi").is_file()
+    assert not (home / ".local/share/evi/agent.example.toml").exists()
+    assert not (home / ".local/share/evi/workstation").exists()
+
+
 def test_build_bundle_and_end_to_end_install_and_launch(tmp_path: Path) -> None:
     if sys.platform != "linux":
         pytest.skip("Linux/WSL2 installer test")

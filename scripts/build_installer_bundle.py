@@ -87,6 +87,7 @@ if command -v sha256sum >/dev/null 2>&1; then
 fi
 
 export EVI_CORE_WHEEL="$bundle_tmp/{wheel_name}"
+unset EVI_AGENT_WHEEL EVI_AGENT_EXAMPLE_TOML EVI_AGENT_EXAMPLE_AGENTS_MD
 for agent_whl in "$bundle_tmp"/evi_agent-*.whl; do
     if [ -f "$agent_whl" ]; then
         export EVI_AGENT_WHEEL="$agent_whl"
@@ -102,6 +103,9 @@ fi
 export EVI_UI_ARCHIVE="$bundle_tmp/evi-ui.tar.gz"
 if [ -f "$bundle_tmp/evi-workstation.tar.gz" ]; then
     export EVI_WORKSTATION_ARCHIVE="$bundle_tmp/evi-workstation.tar.gz"
+else
+    # A reduced bundle must not fall back to a network download.
+    export EVI_SKIP_WORKSTATION=1
 fi
 sh "$bundle_tmp/install.sh"
 exit 0
@@ -343,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Output path (default: <core-dir>/dist/evi-installer-v<version>.sh)",
     )
     args = parser.parse_args(argv)
+    if args.skip_agent and args.agent_wheel is not None:
+        parser.error("--skip-agent cannot be combined with --agent-wheel")
     ws_dir = None if args.skip_workstation else args.workstation_dir.resolve()
     agent_dir = None if args.skip_agent else args.agent_dir.resolve()
     target = build_bundle(
