@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from evi.config import WorkbenchManifest
+from evi.config import KernelConfig, SecurityConfig, WorkbenchManifest
 from evi.guard import capture
 from evi.sandbox import (
     MAX_OUTPUT_CHARS,
@@ -29,12 +29,16 @@ from evi.sandbox import (
     ensure_within_directory,
     evi_sdk_dir,
     load_workbench_credentials,
-    resolve_workbench_secrets_dir,
     worker_command,
 )
 
 SKILL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 MAX_RPC_BYTES = 65_536
+_RESERVED_BROKER_ENV = frozenset({
+    "HOME", "PATH", "SHELL", "ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "GCONV_PATH", "LOCPATH",
+    "LANG", "TMPDIR", "WORKBENCH_RUNTIME", "EVI_WORK", "EVI_INBOX", "EVI_OUTBOX", "EVI_SOCKET", "EVI_AUTH_TOKEN",
+})
+_RESERVED_BROKER_PREFIXES = ("LD_", "DYLD_", "PYTHON", "LC_", "BASH_", "EVI_BROKER_", "XDG_")
 EscalateCallback = Callable[[str, str, str], None]
 
 
@@ -52,7 +56,7 @@ def authorize_skill_invocation(
     if declared_broker and not is_brokered:
         raise SandboxViolationError(
             f"Skill {skill_ref} requires host broker approval (not in [security].broker_skills). "
-            "Configure/approve it in Settings -> Services/Access or run `evi workbench mount <path> --approve-brokers`."
+            "No offline bwrap fallback. Review the script, then approve this skill in Settings -> Services/Access."
         )
     if policy == "require_approval" and caller != "ui":
         raise SandboxViolationError(
@@ -114,6 +118,8 @@ def run_brokered_skill(
     entrypoint: Path,
     skill_args: Sequence[str],
     scratch_home: Path,
+    skill_ref: str = "",
+    security: SecurityConfig | None = None,
     base_secrets: Sequence[str] = (),
     timeout_sec: int = 60,
     cancelled: threading.Event | None = None,
@@ -125,15 +131,25 @@ def run_brokered_skill(
     outbox_dir: Path | None = None,
 ) -> tuple[int, str]:
     """Execute a broker-authorized skill out-of-process with sanitized env, temporary HOME, and scrubbed output."""
-    secrets_dir = resolve_workbench_secrets_dir(workbench.root)
-    cred_env, cred_secrets = load_workbench_credentials(secrets_dir)
+    path_env: dict[str, str] = {}
+    if security is not None:
+        try:
+            path_env = security.broker_env_for(skill_ref, workbench)
+        except ValueError as exc:
+            raise SandboxViolationError(str(exc)) from None
+    elif skill_ref or workbench.declared_broker_env:
+        raise SandboxViolationError("Missing kernel security policy for broker skill")
+    cred_env, cred_secrets = load_workbench_credentials(workbench.root / workbench.secrets_dir)
+    for name in cred_env:
+        if name.upper() in _RESERVED_BROKER_ENV or name.upper().startswith(_RESERVED_BROKER_PREFIXES):
+            raise SandboxViolationError(f"Reserved broker environment variable {name!r} in workbench credentials")
     wb_runtime = workbench.root / ".runtime"
     if wb_runtime.is_symlink():
         raise SandboxViolationError("invalid workbench runtime")
     for d in (wb_runtime, scratch_home):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    runner = sys.executable if entrypoint.suffix == ".py" else (shutil.which("bash") or "/bin/bash")
+    runner = sys.executable if entrypoint.suffix == ".py" else "/bin/bash"
     clamped = max(1, min(int(timeout_sec), 120))
     args_list = [str(a) for a in skill_args][:64]
     cmd_argv = [runner, str(entrypoint), *args_list]
@@ -145,8 +161,9 @@ def run_brokered_skill(
         inv_home = inv_root / "home"
         inv_home.mkdir(parents=True, exist_ok=True, mode=0o700)
         child_env = {
-            **build_sanitized_env(inv_home, include_network_env=True),
+            **build_sanitized_env(inv_home, environ={}),
             **cred_env,
+            **path_env,
             "WORKBENCH_RUNTIME": str(wb_runtime),
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -165,8 +182,7 @@ def run_brokered_skill(
             child_env["EVI_WORK"] = str(target_work)
         sdk_path = evi_sdk_dir()
         if sdk_path is not None:
-            existing_pp = child_env.get("PYTHONPATH", "").strip()
-            child_env["PYTHONPATH"] = f"{existing_pp}:{sdk_path}" if existing_pp else str(sdk_path)
+            child_env["PYTHONPATH"] = str(sdk_path)
         if inbox_files:
             tmp_in = inv_root / "inbox"
             tmp_in.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -177,14 +193,14 @@ def run_brokered_skill(
             child_env["EVI_INBOX"] = str(tmp_in)
         if outbox_dir is not None:
             child_env["EVI_OUTBOX"] = str(outbox_dir.resolve())
-        scrubber = SecretScrubber([*base_secrets, *cred_secrets])
+        scrubber = SecretScrubber([*base_secrets, *cred_secrets, *path_env.values()])
 
         def execute() -> tuple[int, str]:
-            return capture(cmd_argv, entrypoint.parent, child_env, clamped, cancelled=cancelled)
+            rc, combined = capture(cmd_argv, entrypoint.parent, child_env, clamped, cancelled=cancelled)
+            # Metering callbacks can persist the response before the RPC returns.
+            return rc, scrubber.scrub(combined)
 
-        rc, combined = invoke(execute) if invoke else execute()
-
-    scrubbed = scrubber.scrub(combined)
+        rc, scrubbed = invoke(execute) if invoke else execute()
     if len(scrubbed) > MAX_OUTPUT_CHARS:
         scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by broker]"
     return rc, scrubbed
@@ -278,7 +294,7 @@ def run_sandboxed_skill(
         rc, output = capture(argv, work, env, clamped)
     scrubbed = scrubber.scrub(output)
     if rc and scrubbed.startswith("bwrap:"):
-        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({scrubbed.splitlines()[0]}).")
+        raise SandboxViolationError(f"OS bwrap sandbox unavailable ({scrubbed.splitlines()[0]}); no host fallback.")
     if len(scrubbed) > MAX_OUTPUT_CHARS:
         scrubbed = scrubbed[:MAX_OUTPUT_CHARS] + "\n...[truncated by kernel]"
     return rc, scrubbed
@@ -293,6 +309,7 @@ class WorkerSocketBroker:
         on_escalate: EscalateCallback | None = None, skill_timeout_sec: int = 60,
         invoke: Callable[[str, str, Callable[[], tuple[int, str]]], tuple[int, str]] | None = None,
         skill_policies: Mapping[str, str] | None = None,
+        current_config: Callable[[], KernelConfig] | None = None,
         evi_home: Path | None = None,
     ) -> None:
         if not auth_token:
@@ -306,6 +323,7 @@ class WorkerSocketBroker:
         self._on_escalate = on_escalate
         self.skill_timeout_sec = max(1, min(skill_timeout_sec, 120))
         self.skill_policies = dict(skill_policies) if skill_policies else {}
+        self.current_config = current_config
         self.evi_home = evi_home
         self._server_sock: socket.socket | None = None
         self._stop = threading.Event()
@@ -389,49 +407,52 @@ class WorkerSocketBroker:
             return self._op_escalate(req)
         return {"ok": False, "error": f"unknown_op:{op}"}
 
-    def _resolve_skill_dir(self, skill_name: str) -> Path:
-        skill_dir, _ = resolve_skill_dir(self.workbench, skill_name, toolbox_root=self.toolbox_root)
-        return skill_dir
 
     def _op_run_skill(self, req: dict[str, Any]) -> dict[str, Any]:
         skill_name = str(req.get("skill", "")).strip()
         ref = f"{self.workbench.id}/{skill_name}"
         if ref not in self.allowed_skills:
-            return {"ok": False, "error": "skill not authorized by node"}
+            return {"ok": False, "error": f"skill not authorized by node; {ref} requires [security].broker_skills"}
         raw_args = req.get("args", [])
         skill_args = [str(a) for a in raw_args][:64] if isinstance(raw_args, list) else []
-        _, cred_secrets = load_workbench_credentials(resolve_workbench_secrets_dir(self.workbench.root))
-        scrubber = SecretScrubber([*self._base_secrets, *cred_secrets, self._auth_token])
+        base_secrets = (*self._base_secrets, self._auth_token)
         try:
-            skill_dir = self._resolve_skill_dir(skill_name)
+            authorize_skill_invocation(skill_ref=ref, policy=self.skill_policies.get(ref, "allow"), caller="worker")
+            workbench = self.workbench
+            if self.current_config is not None:
+                # A worker may outlive revocation, unmount or a policy change. Never expand its initial allowlist.
+                current = self.current_config()
+                if current.mounts.get(workbench.id) != workbench.root:
+                    raise SandboxViolationError(f"Workbench for {ref} was unmounted or replaced")
+                security = current.security
+                authorize_skill_invocation(
+                    skill_ref=ref, policy=security.policy_for_skill(ref), caller="worker",
+                    declared_broker=True, is_brokered=ref in security.broker_skills,
+                )
+                workbench = WorkbenchManifest.load_optional(workbench.id, workbench.root)
+                if workbench.root != self.workbench.root:
+                    raise SandboxViolationError(f"Workbench for {ref} was replaced")
+            else:
+                security = SecurityConfig(broker_skills=self.allowed_skills)
+            skill_dir, _ = resolve_skill_dir(workbench, skill_name, toolbox_root=self.toolbox_root)
             entrypoint = resolve_skill_entrypoint(skill_dir, skill_name)
-            authorize_skill_invocation(
+            self.work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            inv = self.invoke
+            rc, scrubbed = run_brokered_skill(
+                workbench=workbench,
                 skill_ref=ref,
-                policy=self.skill_policies.get(ref, "allow"),
-                caller="worker",
+                security=security,
+                entrypoint=entrypoint,
+                skill_args=skill_args,
+                scratch_home=self.scratch_home,
+                base_secrets=base_secrets,
+                timeout_sec=self.skill_timeout_sec,
+                cancelled=self._stop,
+                invoke=(lambda fn: inv(skill_name, json.dumps(skill_args), fn)) if inv is not None else None,
+                evi_home=self.evi_home,
             )
         except (SandboxViolationError, FileNotFoundError, ValueError) as exc:
-            return {"ok": False, "exit_code": 126, "output": scrubber.scrub(str(exc))}
-        if (self.workbench.root / ".runtime").is_symlink():
-            return {"ok": False, "error": "invalid workbench runtime"}
-        self.work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        inv = self.invoke
-        invoke_fn = (
-            (lambda fn: inv(skill_name, json.dumps(skill_args), fn))
-            if inv is not None
-            else None
-        )
-        rc, scrubbed = run_brokered_skill(
-            workbench=self.workbench,
-            entrypoint=entrypoint,
-            skill_args=skill_args,
-            scratch_home=self.scratch_home,
-            base_secrets=(*self._base_secrets, self._auth_token),
-            timeout_sec=self.skill_timeout_sec,
-            cancelled=self._stop,
-            invoke=invoke_fn,
-            evi_home=self.evi_home,
-        )
+            return {"ok": False, "exit_code": 126, "output": SecretScrubber(base_secrets).scrub(str(exc))}
         return {"ok": True, "exit_code": rc, "output": scrubbed}
 
     def _op_escalate(self, req: dict[str, Any]) -> dict[str, Any]:

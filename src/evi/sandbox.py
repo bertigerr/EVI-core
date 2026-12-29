@@ -28,10 +28,6 @@ MAX_OUTPUT_CHARS = 16_000
 MAX_READ_FILE_BYTES = 262_144
 SENSITIVE_ENV_TOKENS = ("API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY")
 SAFE_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ", "USER", "LOGNAME")
-SAFE_NETWORK_ENV_PASSTHROUGH = (
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
-)
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(.+)$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 QUOTED_SECRET_RE = re.compile(r"""['"]([^'"\n]{8,})['"]""")
@@ -325,15 +321,9 @@ def safe_read_file(
     end = "EOF" if offset == st.st_size else f"truncated; repeat with cursor={token(offset, line, column)}"
     return "\n".join([f"[lines={coverage} version={version} {end}]", *rows])
 
-def build_sanitized_env(
-    scratch_home: Path, *, environ: Mapping[str, str] | None = None, include_network_env: bool = False
-) -> dict[str, str]:
+def build_sanitized_env(scratch_home: Path, *, environ: Mapping[str, str] | None = None) -> dict[str, str]:
     source = os.environ if environ is None else environ
     clean = {k: source[k] for k in SAFE_ENV_PASSTHROUGH if source.get(k)}
-    if include_network_env:
-        for k in SAFE_NETWORK_ENV_PASSTHROUGH:
-            if source.get(k):
-                clean[k] = source[k]
     for k, v in source.items():
         if k.startswith("LC_") and not any(m in k.upper() for m in SENSITIVE_ENV_TOKENS):
             clean.setdefault(k, v)

@@ -259,6 +259,7 @@ class ProcessManager:
         broker = WorkerSocketBroker(invoke=skill,
             pid=run.pid, sock_path=sock_path, auth_token=run.auth_token, workbench=run.wb, work_dir=run.work_dir,
             allowed_skills=self.config.security.broker_skills,
+            current_config=lambda: self.config,
             recall=lambda args: worker_search(self.config, run.wb.id, args, self.scrubber),
             scratch_home=run.task_dir / "broker", base_secrets=self._base_secrets, on_escalate=_on_escalate,
             skill_policies=dict(self.config.security.skill_policies),

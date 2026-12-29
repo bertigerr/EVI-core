@@ -46,7 +46,67 @@ When EVI runs an offline workbench skill inside `bwrap --unshare-all`:
 | `/outbox` (`EVI_OUTBOX`) | Read-write | Bounded output folder for emitted files. Collected, validated (no symlinks/exec/secrets), SHA-256 hashed, and stored under `$EVI_HOME/runtime/artifacts/`. |
 | `/opt/evi-sdk` (`EVI_SDK_DIR`) | Read-only | Contains ONLY `evi_tool.py` (automatically importable via `import evi_tool`, even under `python3 -I`). |
 
-For brokered skills (`[security].broker_skills`), EVI runs out-of-process with a sanitized environment and temporary `HOME`, exposes `/opt/evi-sdk` on `PYTHONPATH`, enforces `[security.skill_policies]` (`allow` | `require_approval` | `deny`), and scrubs all secrets from output.
+### Trusted host connectors
+
+**A broker skill runs on the host as the operator, not in `bwrap`.** Review its
+code and dependencies before approving it, and again after updates. A broker can
+access the operator's files, credentials and network. A temporary `HOME` and a
+clean environment prevent accidental inheritance; they do not restrict access.
+
+A connector can ask for a specific config file, a Unix socket, or both. For
+example, declare the required variable **names** in `workbench.toml`:
+
+```toml
+[workbench]
+id = "reports"
+
+[toolbox]
+broker_skills = ["read"]
+
+[toolbox.broker_env]
+read = ["EVI_BROKER_CONFIG", "EVI_BROKER_SOCKET"]
+```
+
+After reviewing the skill, the operator approves `reports/read` and supplies
+the **paths** in `$EVI_HOME/kernel.toml`. Merge into existing tables and keep
+other approvals. UI or CLI approval alone does not grant paths.
+
+```toml
+[security]
+broker_skills = ["reports/read"]
+
+[security.broker_env]
+"reports/read" = { EVI_BROKER_CONFIG = "/srv/reports/client.toml", EVI_BROKER_SOCKET = "/run/reports/client.sock" }
+```
+
+Reload the node configuration after editing it. In the skill, use
+`os.environ["EVI_BROKER_CONFIG"]` with a read-only open, or connect an
+`AF_UNIX` socket to `os.environ["EVI_BROKER_SOCKET"]`. Omit unneeded variables
+from **both** files. Skills that need neither do not need either `broker_env`
+table.
+
+- Only these two variable names are supported. Values must be literal,
+  absolute paths, not `~`, relative paths, variable references or secret
+  values. A config must be a readable regular file; a socket must exist when
+  called. EVI checks every path component for symlinks before execution.
+  Keep paths in operator-controlled directories outside mounted project data.
+- The paths are hints, **not read-only mounts or a sandbox**. The kernel does
+  not pin the file after checking it, enforce read-only access, restrict socket
+  commands or parse external configs for secrets. Use a least-privilege
+  service and never print credentials or copy them to output files.
+- ROOT, direct UI runs and worker RPC use the executing workbench and exact
+  skill, not `target_workbench`. Other skills and sandboxed workers do not
+  receive these variables. `[security.skill_policies]` still applies.
+  Missing approvals, mismatched names or invalid paths stop dispatch; a
+  declared broker never falls back to offline execution. Revoking through
+  EVI, unmounting or rebinding a workbench removes the affected path grants.
+  If editing by hand, remove grants with their approvals.
+- The broker starts with a fixed system `PATH`, a temporary `HOME`, and the SDK
+  on `PYTHONPATH`, without inheriting the host shell's variables (including
+  proxy settings). Existing explicit workbench credential assignments still
+  apply, but they cannot set broker paths, `HOME`, `PATH`, `LD_*` or other
+  reserved process controls. EVI scrubs known credentials and configured path
+  strings from captured output; this is not protection against malicious code.
 
 ## `evi_tool` Micro-SDK Reference
 
