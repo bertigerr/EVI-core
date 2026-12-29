@@ -798,6 +798,27 @@ def operator_command(args: argparse.Namespace) -> int:
             console = _ui_console
         return run_service(args.home, require_telegram=cmd == "telegram", console=console, verbose=args.verbose)
     cfg = KernelConfig.load(args.home)
+    if cmd == "schedule":
+        from evi import scheduler
+
+        scrubber = node_scrubber(cfg)
+        with KernelDB(cfg.home / "runtime/kernel.sqlite", scrub_fn=scrubber.scrub) as db:
+            if args.action == "list":
+                print(json.dumps(scheduler.view(db), ensure_ascii=False))
+            elif args.action == "journal":
+                print(json.dumps(scheduler.journal(db, args.id), ensure_ascii=False))
+            elif args.action == "export":
+                count = scheduler.export_journal(db, args.id, Path(args.directory), args.author)
+                print(f"Exported {count} new Blackboard events")
+            elif args.action == "cancel":
+                scheduler.cancel(db, args.id)
+                print(f"Cancelled schedule {args.id}")
+            else:
+                gate = scheduler.gate_source(cfg, scrubber, *args.on_change) if args.on_change else None
+                sid = scheduler.add(db, args.task, "agent" if args.agent else "reminder",
+                                    at=args.at, every=args.every, cron=args.cron, gate=gate)
+                print(f"Schedule {sid} saved. Runs while evi up is active.")
+        return 0
     if cmd == "watch":
         with KernelDB(cfg.home / "runtime/kernel.sqlite", initialize=False) as db:
             if args.action == "list":

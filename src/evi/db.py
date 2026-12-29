@@ -77,6 +77,35 @@ CREATE TABLE IF NOT EXISTS watches (
     target TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'WAITING'
 );
 CREATE INDEX IF NOT EXISTS idx_watch_due ON watches(state,next_check);
+CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY, mode TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
+    task TEXT NOT NULL, next_due REAL, state TEXT NOT NULL DEFAULT 'ACTIVE', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_due ON schedules(state,next_due);
+CREATE TABLE IF NOT EXISTS schedule_gates (
+    schedule_id INTEGER PRIMARY KEY REFERENCES schedules(id), workbench TEXT NOT NULL, root TEXT NOT NULL,
+    path TEXT NOT NULL, baseline TEXT NOT NULL, unavailable INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    schedule_id INTEGER NOT NULL REFERENCES schedules(id), event_id INTEGER PRIMARY KEY REFERENCES inbox_queue(id),
+    due REAL NOT NULL, UNIQUE(schedule_id,due)
+);
+CREATE TABLE IF NOT EXISTS schedule_journal (
+    id INTEGER PRIMARY KEY, schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+    event_id INTEGER REFERENCES inbox_queue(id), kind TEXT NOT NULL, at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS schedule_inbox_lifecycle AFTER UPDATE OF status ON inbox_queue
+WHEN old.status != new.status AND EXISTS(SELECT 1 FROM schedule_runs WHERE event_id=new.id)
+BEGIN
+    INSERT INTO schedule_journal(schedule_id,event_id,kind,at)
+    SELECT schedule_id,new.id,CASE new.status WHEN 'PROCESSING' THEN 'started'
+        WHEN 'DONE' THEN CASE WHEN new.event_type='scheduled_reminder' THEN 'reminder_recorded'
+            ELSE 'turn_' || COALESCE((SELECT status FROM runs WHERE event_id=new.id ORDER BY id DESC LIMIT 1),
+                                     'interrupted') END WHEN 'DISPATCHING' THEN 'dispatching'
+        WHEN 'CANCELLED' THEN 'cancelled' ELSE lower(new.status) END,
+        strftime('%Y-%m-%dT%H:%M:%SZ','now') FROM schedule_runs WHERE event_id=new.id;
+END;
+
 CREATE TABLE IF NOT EXISTS deliveries (
     event_id INTEGER PRIMARY KEY REFERENCES inbox_queue(id), target TEXT NOT NULL, body TEXT NOT NULL,
     sent_chunks INTEGER NOT NULL DEFAULT 0, delivered_at TEXT
@@ -473,6 +502,7 @@ class KernelDB:
         limit: int = 32,
         event_id: int | None = None,
         exclude_event_types: Sequence[str] = (),
+        foreground_first: bool = False,
     ) -> list[InboxEvent]:
         excluded = tuple(t for t in exclude_event_types if t)
         with self.conn:
@@ -480,19 +510,21 @@ class KernelDB:
                 rows = self.conn.execute(
                     "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
                     "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
+                    "AND (?=0 OR NOT EXISTS (SELECT 1 FROM inbox_queue WHERE priority=1 AND status='PENDING')) "
                     "ORDER BY priority, id LIMIT ?) "
                     "RETURNING id, priority, source, event_type, payload, status, created_at",
-                    (min_priority, max_priority, event_id, event_id, limit),
+                    (min_priority, max_priority, event_id, event_id, int(foreground_first), limit),
                 ).fetchall()
             else:
                 excl_json = json.dumps(list(excluded), ensure_ascii=False)
                 rows = self.conn.execute(
                     "UPDATE inbox_queue SET status='PROCESSING' WHERE id IN (SELECT id FROM inbox_queue "
                     "WHERE status='PENDING' AND priority BETWEEN ? AND ? AND (? IS NULL OR id=?) "
+                    "AND (?=0 OR NOT EXISTS (SELECT 1 FROM inbox_queue WHERE priority=1 AND status='PENDING')) "
                     "AND event_type NOT IN (SELECT value FROM json_each(?)) "
                     "ORDER BY priority, id LIMIT ?) "
                     "RETURNING id, priority, source, event_type, payload, status, created_at",
-                    (min_priority, max_priority, event_id, event_id, excl_json, limit),
+                    (min_priority, max_priority, event_id, event_id, int(foreground_first), excl_json, limit),
                 ).fetchall()
         return sorted((InboxEvent(*r) for r in rows), key=lambda e: (e.priority, e.id))
 

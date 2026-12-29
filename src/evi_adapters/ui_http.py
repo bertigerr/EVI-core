@@ -502,7 +502,10 @@ class UIBackend:
         cfg = self._load_cfg()
         scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            from evi import scheduler
+
             cards = tasks.view(db, cfg, None)
+            scheduled = scheduler.view(db)
             worker_rows = db.conn.execute(
                 "SELECT pid, workbench, harness, state, started_at, heartbeat_at, blocked_reason, result_body "
                 "FROM proc_table ORDER BY rowid DESC LIMIT 32"
@@ -520,7 +523,7 @@ class UIBackend:
             }
             for r in worker_rows
         ]
-        return {"cards": cards.get("open", []), "workers": workers}
+        return {"cards": cards.get("open", []), "workers": workers, "scheduler": scheduled}
 
     def get_pilot_log(
         self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30, offset: int = 0

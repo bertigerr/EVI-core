@@ -10,7 +10,7 @@ from evi.db import KernelDB, utc_now_iso
 from evi.sandbox import SecretScrubber, safe_read_file
 
 
-def _snapshot(cfg: KernelConfig, scrubber: SecretScrubber, key: str, root: str, path: str) -> str:
+def snapshot(cfg: KernelConfig, scrubber: SecretScrubber, key: str, root: str, path: str) -> str:
     if key not in cfg.mounts or str(cfg.mounts[key].resolve()) != root or Path(path).is_absolute():
         raise ValueError("Invalid source or changed mount")
     wb = WorkbenchManifest.load_optional(key, cfg.mounts[key])
@@ -29,14 +29,14 @@ def add_watch(
     if telegram and (not cfg.telegram.enabled or cfg.telegram.allowed_user_id <= 0):
         raise ValueError("Configure Telegram first")
     root = str(cfg.mounts[key])
-    snapshot = _snapshot(cfg, scrubber, key, root, path)
+    baseline = snapshot(cfg, scrubber, key, root, path)
     context = scrubber.scrub(f"Waiting for {reason}\nDecision: {decision}\nNext: {next_step}")
     target = f"telegram:{cfg.telegram.allowed_user_id}" if telegram else "cli"
     with db.conn:
         row = db.conn.execute(
             "INSERT INTO watches(workbench,root,path,context,baseline,interval,next_check,target) "
             "VALUES(?,?,?,?,?,?,?,?) RETURNING id",
-            (key, root, path, context, snapshot, interval, time.time()+interval, target),
+            (key, root, path, context, baseline, interval, time.time()+interval, target),
         ).fetchone()
     return int(row[0])
 
@@ -60,7 +60,7 @@ def check_watches(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber) -> 
         key, path, wid = row["workbench"], row["path"], row["id"]
         state, notice = "WAITING", ""
         try:
-            current = _snapshot(cfg, scrubber, key, row["root"], path)
+            current = snapshot(cfg, scrubber, key, row["root"], path)
             if current != row["baseline"]:
                 state = "CHANGED"
                 lines = difflib.unified_diff(row["baseline"].splitlines(), current.splitlines(),

@@ -108,7 +108,7 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 
 | Method & Path | Body / Query | Response | Purpose |
 | --- | --- | --- | --- |
-| `GET /api/v1/tasks` | — | `200 {cards, workers}` | Open task cards and recent/live worker PCBs (`pid, workbench, harness, state, blocked_reason, result_preview`) |
+| `GET /api/v1/tasks` | — | `200 {cards, workers, scheduler}` | Open task cards, recent/live worker PCBs and scheduler definitions/results (see [Scheduler](SCHEDULER.md)) |
 | `POST /api/v1/workers/<pid>/action` | `{"action": "approve"\|"kill"\|"resume", "answer"?: "..."}` | `202 {event_id, pid, action, queued}` | Operator control over a running/blocked worker |
 | `GET /api/v1/pilot-log` | `?query=&kind=&scope=&limit=30&offset=0` | `200 {entries: [...], offset, has_more, next_offset}` | List (max 100) or search (max 50) personal `PILOT LOG` entries. Reuse filters with the returned offset until `next_offset` is null. Offsets are not snapshots; restart after edits. |
 | `POST /api/v1/pilot-log` | `{"kind", "title", "body", "scope"?, "tags"?}` | `201 {entry}` | Append a scrubbed `PILOT LOG` entry |

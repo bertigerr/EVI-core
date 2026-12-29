@@ -398,8 +398,14 @@ def test_ui_http_security_contract_and_endpoints(tmp_path: Path, monkeypatch: py
         st, _, msgs = _http_json(port, "GET", "/api/v1/messages", token=token)
         assert st == 200 and len(msgs["messages"]) >= 2 and secret not in json.dumps(msgs)
 
+        from evi import scheduler
+
+        sid = scheduler.add(rt.db, "UI schedule", "reminder", at="2020-01-01T00:00:00Z")
+        rt.pump()
         st, _, tasks_res = _http_json(port, "GET", "/api/v1/tasks", token=token)
         assert st == 200 and "cards" in tasks_res and "workers" in tasks_res
+        assert tasks_res["scheduler"]["schedules"][0]["id"] == sid
+        assert tasks_res["scheduler"]["runs"][0]["result"] == "UI schedule"
 
         st, _, log_res = _http_json(port, "GET", "/api/v1/pilot-log?query=SSE", token=token)
         assert st == 200 and len(log_res["entries"]) == 1

@@ -333,6 +333,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_wb_sync.add_argument("--no-bwrap", action="store_true", help="Skip offline bwrap smoke check during sync")
     p_wb_sync.add_argument("--home", default=None)
     _add_node_flags(p_wb_sync)
+    schedule = sub.add_parser("schedule", help="Manage durable reminders and explicitly authorized agent tasks")
+    schedule.add_argument("--home")
+    schedule_actions = schedule.add_subparsers(dest="action", required=True)
+    schedule_actions.add_parser("list")
+    schedule_actions.add_parser("cancel").add_argument("id", type=int)
+    schedule_actions.add_parser("journal").add_argument("id", type=int)
+    export = schedule_actions.add_parser("export", help="Share selected schedule journal as immutable JSON files")
+    export.add_argument("id", type=int)
+    export.add_argument("directory", help="Explicitly selected shared Blackboard task directory")
+    export.add_argument("--author", required=True)
+    scheduled = schedule_actions.add_parser("add")
+    scheduled.add_argument("task", help="Reminder text or an owner-authorized agent task")
+    scheduled.add_argument("--agent", action="store_true", help="Explicitly allow model inference for this task")
+    scheduled.add_argument("--on-change", nargs=2, metavar=("WORKBENCH", "PATH"),
+                           help="Only run when this mounted text file changes")
+    timing = scheduled.add_mutually_exclusive_group(required=True)
+    timing.add_argument("--at", help="ISO-8601 datetime including timezone offset")
+    timing.add_argument("--every", type=int, help="Interval in seconds")
+    timing.add_argument("--cron", help="Five numeric cron fields, UTC")
+
     watch = sub.add_parser("watch", help="Return once when a local text file changes")
     watch.add_argument("--home")
     actions = watch.add_subparsers(dest="action", required=True)
@@ -1795,7 +1815,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return run_chat_cli(
             home=args.home, prompt_parts=args.prompt, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
             verbose=args.verbose)
-    if args.command in COMMANDS or args.command in {"telegram", "watch"}:
+    if args.command in COMMANDS or args.command in {"telegram", "watch", "schedule"}:
         return operator_command(args)
     if args.command == "workbench":
         return _cmd_workbench(args, stdout=sys.stdout, stderr=sys.stderr)

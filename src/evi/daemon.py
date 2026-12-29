@@ -77,6 +77,7 @@ from evi.sandbox import (
     safe_read_file,
     safe_read_target,
 )
+from evi.scheduler import tick as tick_schedules
 from evi.secrets import cleanup_orphan_managed_keys, is_supported_secret_ref
 from evi.watch import check_watches
 
@@ -1346,6 +1347,7 @@ class KernelRuntime:
         """Advance each queue independently so steady user traffic cannot starve task delivery."""
         self.process_p0_interrupts()
         check_watches(self.db, self.config, self.scrubber)
+        tick_schedules(self.db, self.config, self.scrubber)
         for priority in (2, 1, 3):
             self.process_next_turn(publish=True, priority=priority)
 
@@ -1369,7 +1371,8 @@ class KernelRuntime:
         if not publish or event_id is not None:
             self.process_p0_interrupts()
         events = self.db.claim_pending_inbox(
-            min_priority=priority or 1, max_priority=priority or 3, limit=1, event_id=event_id
+            min_priority=priority or 1, max_priority=priority or 3, limit=1, event_id=event_id,
+            foreground_first=priority == 3,
         )
         if not events:
             return None
