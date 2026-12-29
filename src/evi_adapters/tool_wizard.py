@@ -176,9 +176,11 @@ def _credentials(wb: WorkbenchManifest, args: argparse.Namespace, report: _Repor
         report.credentials = "skipped", "Sandboxed skills do not receive host credentials."
         return True
     report.credentials = tool_credentials.check(wb.root / wb.secrets_dir, auth_ref, workstation=bool(args.account))
-    if wb.id == "workstation" and args.slug == "mcp" and report.credentials[0] != "blocked":
-        if not (wb.root / wb.secrets_dir / "mcp.servers.json").is_file():
-            report.credentials = "blocked", "Configure the allowed local servers and tools in .creds/mcp.servers.json."
+    if (
+        wb.id == "workstation" and args.slug == "mcp" and report.credentials[0] != "blocked"
+        and not (wb.root / wb.secrets_dir / "mcp.servers.json").is_file()
+    ):
+        report.credentials = "blocked", "Configure the allowed local servers and tools in .creds/mcp.servers.json."
     if report.credentials[0] == "blocked":
         if create_account:
             report.files = "blocked", "Account not saved. Prepare its credential file, then repeat --create."
