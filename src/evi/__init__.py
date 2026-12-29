@@ -1,3 +1,3 @@
 """EVI Core: Minimalist Unix-style supervisor OS for long-lived AI assistants."""
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
