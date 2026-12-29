@@ -1781,6 +1781,10 @@ class KernelRuntime:
                                         meter.cancel(self.db, op)
                                     else:
                                         self.db.outcome(op, "cancelled", "")
+                                    self._emit(
+                                        "tool_end", event_id=ev.id, call_id=tc.call_id, name=name,
+                                        is_error=True, output_preview="Cancelled: not run",
+                                    )
                                     break
                                 if name in {"bash", "skill_run"}:
                                     meter.dispatch(self.db, op)

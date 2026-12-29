@@ -266,13 +266,18 @@ def test_cancel_preserves_completed_tools_without_another_request(tmp_path: Path
     calls = tuple(ToolCall(str(i), "fs_list", {}) for i in range(count))
     llm = _ScriptedLLM([LLMResponse("", calls, USAGE), LLMResponse("unexpected", (), USAGE)])
     with KernelRuntime.open(home, llm=llm) as rt:
+        tool_events: list[str] = []
+
         def stop(event: StreamEvent) -> None:
+            if event.kind in {"tool_start", "tool_end"}:
+                tool_events.append(event.kind)
             if event.kind == boundary:
                 rt.request_cancel()
 
         rt.event_sink = stop
         with pytest.raises(TurnCancelledError):
             rt.handle_user_message("inspect")
+        assert tool_events == ["tool_start", "tool_end"]
     with KernelRuntime.open(home, llm=llm) as rt:
         assert rt.process_next_turn(publish=True) is None
         assert len(llm.requests) == 1
