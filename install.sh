@@ -68,8 +68,12 @@ while [ $# -gt 0 ]; do
         --stop) action="stop"; shift ;;
         --restart) action="restart"; shift ;;
         --status) action="status"; shift ;;
-        --personal) profile_flag="--personal"; shift ;;
-        --work) profile_flag="--work"; shift ;;
+        --personal|--work)
+            if [ -n "$profile_flag" ] && [ "$profile_flag" != "$1" ]; then
+                echo "Error: --personal and --work cannot be combined." >&2
+                exit 2
+            fi
+            profile_flag=$1; shift ;;
         --agent) agent_mode=1; shift ;;
         --core) core_mode=1; shift ;;
         --home)
@@ -105,6 +109,10 @@ EOF
     esac
 done
 
+if [ -n "$profile_flag" ] && [ -n "$home_dir" ]; then
+    echo "Error: --home cannot be combined with --personal or --work." >&2
+    exit 2
+fi
 if [ -n "$core_mode" ] && [ -n "$agent_mode" ]; then
     echo "Error: --core and --agent cannot be combined." >&2
     exit 2
@@ -208,8 +216,22 @@ from pathlib import Path
 
 mode = sys.argv[1]
 home = Path(sys.argv[2])
-api_port = int(sys.argv[3])
-ui_port = int(sys.argv[4])
+# Reject invalid launch settings before touching a running session.
+def parse_port(option, value):
+    try:
+        port = int(value)
+    except ValueError:
+        port = 0
+    if not value.isascii() or not value.isdecimal() or not 1 <= port <= 65535:
+        print(f"Error: {option} must be in 1..65535", file=sys.stderr)
+        raise SystemExit(2)
+    return port
+
+api_port = parse_port("--api-port", sys.argv[3])
+ui_port = parse_port("--ui-port", sys.argv[4])
+if api_port == ui_port:
+    print("Error: --api-port and --ui-port must be different.", file=sys.stderr)
+    raise SystemExit(2)
 self_pid = int(sys.argv[5])
 runtime = home / "runtime"
 my_uid = os.getuid()
