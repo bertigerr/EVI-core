@@ -263,27 +263,38 @@ def run_service(home: str | None, *, require_telegram: bool = False, console: Co
             print(f"EVI up (version={__version__}, epoch={rt.mmu.epoch_id}, telegram={telegram.enabled})", flush=True)
             try:
                 retry_after = 0.0
+                recover_inbox = False
                 while not stop.is_set():
-                    if tick:
-                        tick()
                     try:
+                        if recover_inbox:
+                            rt.db.recover_inbox()
+                            recover_inbox = False
+                        if tick:
+                            tick()
                         if poller and time.monotonic() >= retry_after:
                             poller.poll_once(rt)
                         else:
                             rt.pump()
+                        rows = rt.db.conn.execute(
+                            "SELECT d.event_id,d.body FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
+                            "WHERE target='cli' AND delivered_at IS NULL AND q.source!='operator' "
+                            "ORDER BY event_id LIMIT 32"
+                        ).fetchall()
+                        for row in rows:
+                            print(row["body"], flush=True)
+                            with rt.db.conn:
+                                rt.db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?",
+                                                   (utc_now_iso(), row["event_id"]))
+                    except sqlite3.OperationalError as exc:
+                        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+                        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            raise
+                        rt.db.conn.rollback()
+                        recover_inbox = True
+                        _LOG.warning("SQLite busy; retrying inbox recovery on the next service tick")
                     except (LLMError, TelegramError) as exc:
                         _LOG.warning("%s: pending events retained", type(exc).__name__)
                         retry_after = time.monotonic() + 3
-                    rows = rt.db.conn.execute(
-                        "SELECT d.event_id,d.body FROM deliveries d JOIN inbox_queue q ON q.id=d.event_id "
-                        "WHERE target='cli' AND delivered_at IS NULL AND q.source!='operator' "
-                        "ORDER BY event_id LIMIT 32"
-                    ).fetchall()
-                    for row in rows:
-                        print(row["body"], flush=True)
-                        with rt.db.conn:
-                            rt.db.conn.execute("UPDATE deliveries SET delivered_at=? WHERE event_id=?",
-                                               (utc_now_iso(), row["event_id"]))
                     stop.wait(0.15)
             except KeyboardInterrupt:
                 return 0

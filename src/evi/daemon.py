@@ -1393,9 +1393,6 @@ class KernelRuntime:
                 self.db.queue_delivery(ev.id, channel, reply)
                 return None
             turn = self._model_turn(ev, channel, data)
-            with self.db.conn:
-                self.db.conn.execute("UPDATE runs SET status=?,result_hash=? WHERE id=?",
-                                     (turn.status, digest(turn.reply_text), self.run_id))
         except Exception as exc:
             if publish and not isinstance(exc, TurnCancelledError):
                 reason_tag = ""
@@ -1861,11 +1858,18 @@ class KernelRuntime:
                 final_reply = (f"Turn interrupted: {stopped}. Last confirmed: {confirmed}. "
                                "Next: check the input or choose another approach before retrying.")
                 self.mmu.append_stop(final_reply)
-            if (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None:
-                ce = self.mmu.epoch_id
+            emergency_rotate = (oom_triggered or self.mmu.hard_oom_active) and rotated_to is None
+            ce = self.mmu.epoch_id
+            if emergency_rotate:
                 final_reply = f"{final_reply}\n[Kernel OOM guard rotated epoch {ce} -> {ce + 1}]".strip()
-                self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=ce, content=final_reply,
-                                      event_id=ev.id)
+            # Commit the outcome with the answer, before any turn_done observer can see it.
+            with self.db.conn:
+                self.db.conn.execute("UPDATE runs SET status=?,result_hash=? WHERE id=?",
+                                     (status, digest(final_reply), self.run_id))
+                if not reply_logged:
+                    self.db.append_ui_log(sender="assistant", channel=reply_channel, epoch_id=ce,
+                                          content=final_reply, event_id=ev.id)
+            if emergency_rotate:
                 sp = self.config.home / "global" / "state.md"
                 cur = sp.read_text(encoding="utf-8") if sp.is_file() else ""
                 oom_rec = self.mmu.rotate_epoch(
@@ -1873,12 +1877,6 @@ class KernelRuntime:
                 )
                 rotated_to = oom_rec.new_epoch_id
                 self._notify_epoch_rotated(oom_rec)
-                reply_logged = True
-            if not reply_logged:
-                self.db.append_ui_log(
-                    sender="assistant", channel=reply_channel, epoch_id=self.mmu.epoch_id,
-                    content=final_reply, event_id=ev.id,
-                )
             turn = TurnResult(
                 final_reply, self.mmu.epoch_id, self.mmu.last_ctx_pct, self.mmu.last_kv_hit_pct, total_tools,
                 rotated_to, status,

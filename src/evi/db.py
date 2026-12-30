@@ -254,6 +254,13 @@ class KernelDB:
             self.conn.execute("UPDATE inbox_queue SET status='DONE',payload='' WHERE id=?", (event_id,))
 
     def recover(self) -> None:
+        self.recover_inbox()
+        for row in self.conn.execute(
+            "SELECT pid FROM proc_table WHERE state IN ('QUEUED','RUNNING','VERIFYING')"
+        ).fetchall():
+            self.transition(row["pid"], "INTERRUPTED", "Supervisor stopped. Check artifacts before retrying.")
+
+    def recover_inbox(self) -> None:
         # Only the flock owner may reclaim events. Never replay a possible side effect.
         with self.conn:
             self.conn.execute(
@@ -267,6 +274,14 @@ class KernelDB:
             self.conn.execute(
                 "UPDATE inbox_queue SET status='DISPATCHING' WHERE status='PROCESSING' AND id IN "
                 "(SELECT event_id FROM turn_checkpoints WHERE resumed=1)")
+            # A saved answer awaits delivery, not another claim or cancellation.
+            self.conn.execute(
+                "UPDATE inbox_queue SET status='DISPATCHING' WHERE status='PROCESSING' AND EXISTS "
+                "(SELECT 1 FROM event_log WHERE event_id=inbox_queue.id AND role='assistant')")
+            self.conn.execute(
+                "UPDATE inbox_queue SET status='CANCELLED',payload='' WHERE status='PROCESSING' AND id IN "
+                "(SELECT r.event_id FROM schedule_runs r JOIN schedules s ON s.id=r.schedule_id "
+                "WHERE s.state='CANCELLED')")
             self.conn.execute(
                 "UPDATE inbox_queue SET status='PENDING' WHERE status='PROCESSING' OR "
                 "(status='DISPATCHING' AND id IN (SELECT event_id FROM turn_checkpoints WHERE resumed=0))")
@@ -278,10 +293,6 @@ class KernelDB:
         for row in self.conn.execute("SELECT id,payload FROM inbox_queue WHERE status='DISPATCHING'").fetchall():
             target = json.loads(row["payload"]).get("channel", "cli")
             self.queue_delivery(row["id"], target, "Turn interrupted. Check task status before retrying. No replay.")
-        for row in self.conn.execute(
-            "SELECT pid FROM proc_table WHERE state IN ('QUEUED','RUNNING','VERIFYING')"
-        ).fetchall():
-            self.transition(row["pid"], "INTERRUPTED", "Supervisor stopped. Check artifacts before retrying.")
 
     def transition(self, pid: str, state: str, detail: str) -> bool:
         # Status and notification must commit together, even across SIGKILL.

@@ -130,43 +130,47 @@ def gate_source(cfg: KernelConfig, scrubber: SecretScrubber, key: str, path: str
 def tick(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber, *, now: float | None = None) -> None:
     """Atomic enqueue and next-due advance; coalesce downtime, never pile up runs."""
     now = time.time() if now is None else now
-    if not db.conn.execute("SELECT 1 FROM schedules WHERE state='ACTIVE' AND next_due<=? LIMIT 1",
-                           (now,)).fetchone():
-        return
-    with db.conn:
-        db.conn.execute('BEGIN IMMEDIATE')
-        rows = db.conn.execute(
-            "SELECT * FROM schedules s WHERE state='ACTIVE' AND next_due<=? AND NOT EXISTS "
-            '(SELECT 1 FROM schedule_runs r JOIN inbox_queue q ON q.id=r.event_id '
-            "WHERE r.schedule_id=s.id AND q.status NOT IN ('DONE','CANCELLED')) ORDER BY next_due,id LIMIT 16",
-            (now,),
-        ).fetchall()
-        for row in rows:
-            sid, due = row['id'], row['next_due']
-            mode = row['mode']
-            if row['kind'] == 'once':
-                next_due, state = None, 'EXHAUSTED'
-            elif row['kind'] == 'interval':
-                interval = int(row['spec'])
-                next_due, state = due + (math.floor((now - due) / interval) + 1) * interval, 'ACTIVE'
-            else:
-                next_due, state = next_cron(row['spec'], now), 'ACTIVE'
-            gate = db.conn.execute('SELECT * FROM schedule_gates WHERE schedule_id=?', (sid,)).fetchone()
-            if gate:
-                try:
-                    current = digest(snapshot(cfg, scrubber, gate['workbench'], gate['root'], gate['path']))
-                except (OSError, ValueError, RuntimeError):
-                    if not gate['unavailable']:
+    rows = db.conn.execute(
+        "SELECT s.*,g.workbench,g.root,g.path,g.baseline,g.unavailable FROM schedules s "
+        "LEFT JOIN schedule_gates g ON g.schedule_id=s.id WHERE s.state='ACTIVE' AND s.next_due<=? "
+        "AND NOT EXISTS (SELECT 1 FROM schedule_runs r JOIN inbox_queue q ON q.id=r.event_id "
+        "WHERE r.schedule_id=s.id AND q.status NOT IN ('DONE','CANCELLED')) ORDER BY s.next_due,s.id LIMIT 16",
+        (now,),
+    ).fetchall()
+    for row in rows:
+        sid, due, mode = row['id'], row['next_due'], row['mode']
+        if row['kind'] == 'once':
+            next_due, state = None, 'EXHAUSTED'
+        elif row['kind'] == 'interval':
+            interval = int(row['spec'])
+            next_due, state = due + (math.floor((now - due) / interval) + 1) * interval, 'ACTIVE'
+        else:
+            next_due, state = next_cron(row['spec'], now), 'ACTIVE'
+        current = None
+        if row['workbench'] is not None:
+            try:
+                current = digest(snapshot(cfg, scrubber, row['workbench'], row['root'], row['path']))
+            except (OSError, ValueError, RuntimeError):
+                current = None  # Record the outage only if this occurrence is still ours.
+        with db.conn:
+            # A cancellation or another tick may have won while the file was being read.
+            if not db.conn.execute(
+                "UPDATE schedules SET next_due=?,state=? WHERE id=? AND state='ACTIVE' AND next_due=?",
+                (next_due, state, sid, due),
+            ).rowcount:
+                continue
+            if row['workbench'] is not None:
+                if current is None:
+                    if not row['unavailable']:
                         _journal(db, sid, None, 'source_unavailable')
-                    db.conn.execute('UPDATE schedule_gates SET unavailable=1 WHERE schedule_id=?', (sid,))
-                    db.conn.execute('UPDATE schedules SET next_due=? WHERE id=?', (next_due, sid))
+                        db.conn.execute('UPDATE schedule_gates SET unavailable=1 WHERE schedule_id=?', (sid,))
                     continue
-                if gate['unavailable']:
+                if row['unavailable']:
                     _journal(db, sid, None, 'source_restored')
-                db.conn.execute('UPDATE schedule_gates SET baseline=?,unavailable=0 WHERE schedule_id=?',
-                                (current, sid))
-                if current == gate['baseline']:
-                    db.conn.execute('UPDATE schedules SET next_due=? WHERE id=?', (next_due, sid))
+                if row['unavailable'] or current != row['baseline']:
+                    db.conn.execute('UPDATE schedule_gates SET baseline=?,unavailable=0 WHERE schedule_id=?',
+                                    (current, sid))
+                if current == row['baseline']:
                     continue
             payload = json.dumps({'channel': 'cli', 'schedule_id': sid, 'task': row['task']}, ensure_ascii=False)
             cur = db.conn.execute(
@@ -177,7 +181,6 @@ def tick(db: KernelDB, cfg: KernelConfig, scrubber: SecretScrubber, *, now: floa
             )
             eid = int(cur.lastrowid or 0)
             db.conn.execute('INSERT INTO schedule_runs(schedule_id,event_id,due) VALUES(?,?,?)', (sid, eid, due))
-            db.conn.execute('UPDATE schedules SET next_due=?,state=? WHERE id=?', (next_due, state, sid))
             _journal(db, sid, eid, 'queued')
             if mode == 'reminder':
                 db.conn.execute("UPDATE inbox_queue SET status='PROCESSING' WHERE id=?", (eid,))
