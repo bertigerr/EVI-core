@@ -109,6 +109,8 @@ UI API http://127.0.0.1:7700/api/v1 (token: ~/.evi/runtime/ui.token)
 | Method & Path | Body / Query | Response | Purpose |
 | --- | --- | --- | --- |
 | `GET /api/v1/tasks` | — | `200 {cards, workers, scheduler}` | Open task cards, recent/live worker PCBs and scheduler definitions/results (see [Scheduler](SCHEDULER.md)) |
+| `POST /api/v1/schedules` | `{"task": "...", "agent"?: true, "at"?: "2027-01-04T09:00:00+01:00", "every"?: 600, "cron"?: "0 8 * * *", "on_change"?: {"workbench": "project", "path": "status.txt"}}` | `201 {id}` | Choose exactly one of `at`, `every` (1–2678400 seconds) or `cron` (UTC). File checks require recurrence. Only explicit `agent: true` authorizes a model turn. |
+| `POST /api/v1/schedules/cancel` | `{"id": 1}` | `200 {cancelled: true}` | Cancel future and pending runs, not a running turn. Both writes require the authenticated operator session. Check `scheduler.can_manage` in `GET /api/v1/tasks` before offering controls. |
 | `POST /api/v1/workers/<pid>/action` | `{"action": "approve"\|"kill"\|"resume", "answer"?: "..."}` | `202 {event_id, pid, action, queued}` | Operator control over a running/blocked worker |
 | `GET /api/v1/pilot-log` | `?query=&kind=&scope=&limit=30&offset=0` | `200 {entries: [...], offset, has_more, next_offset}` | List (max 100) or search (max 50) personal `PILOT LOG` entries. Reuse filters with the returned offset until `next_offset` is null. Offsets are not snapshots; restart after edits. |
 | `POST /api/v1/pilot-log` | `{"kind", "title", "body", "scope"?, "tags"?}` | `201 {entry}` | Append a scrubbed `PILOT LOG` entry |

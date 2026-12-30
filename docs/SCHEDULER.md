@@ -1,6 +1,6 @@
 # Scheduler: first implementation
 
-The existing Core service (`evi up`) uses its SQLite inbox, runtime lock, model/tool policy and accounting. No additional daemon, database or runtime dependencies are necessary. Nothing is scheduled by default. Local operator commands create schedules; model text, repository files and tool output cannot grant a schedule.
+The existing Core service (`evi up`) uses its SQLite inbox, runtime lock, model/tool policy and accounting. No additional daemon, database or runtime dependencies are necessary. Nothing is scheduled by default. Operators create schedules through the CLI or authenticated UI; model text, repository files and tool output cannot grant a schedule.
 
 ## Try it
 
@@ -35,7 +35,7 @@ The local change gate uses the existing workbench file read boundary and a diges
 - `schedule_gates`: optional local watch digest.
 - `schedule_runs`: one durable inbox reference per occurrence; result and status are linked to existing runs and deliveries.
 - `schedule_journal`: append-only lifecycle events, with transactional SQLite hooks when the inbox status changes. `turn_completed` refers only to the agent turn; `turn_interrupted`, `turn_paused`, etc. preserve actual execution state.
-- `GET /api/v1/tasks`: adds `scheduler: {schedules, runs}` for Web/Desktop consumers. The CLI currently supplies creation/cancellation; frontend controls and notifications are not yet implemented. Reminders show in `evi inbox`, the service output and scheduler results.
+- `GET /api/v1/tasks`: adds `scheduler: {schedules, runs, can_manage}`. In Active Space, open **Schedule** on the right rail to add or cancel schedules, see the next run and review the 50 most recent runs. Reminders also appear in `evi inbox` and service output. See the [UI API](UI_API.md) for write access.
 
 ## Next step: shared Blackboard
 
