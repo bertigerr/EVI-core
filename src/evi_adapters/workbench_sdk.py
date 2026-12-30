@@ -132,7 +132,7 @@ def init_workbench(
         "- Deterministic skills live under `skills/<slug>/` (`SKILL.md`, `skill.toml`, `scripts/run.py`).\n"
         "- Validate this workbench locally with `evi workbench check .`.\n"
     )
-    gitignore = ".creds/\n.runtime/\n__pycache__/\n*.pyc\n"
+    gitignore = ".creds/\nworkstation.toml\n.runtime/\n__pycache__/\n*.pyc\n"
 
     created: list[str] = []
     for rel, content in (
@@ -366,6 +366,14 @@ def check_workbench(
         wb = WorkbenchManifest.load(workbench_dir)
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         return {"ok": False, "workbench": None, "errors": [str(exc)], "warnings": [], "skills": []}
+
+    from evi_adapters import cartridge_setup
+
+    try:
+        for declaration in cartridge_setup.declarations(wb.root):
+            cartridge_setup.check_local_storage(wb.root, declaration["account"])
+    except (OSError, ValueError, RuntimeError) as exc:
+        errors.append(f"Cartridge setup: {exc}")
 
     creds_dir = wb.root / wb.secrets_dir
     if creds_dir.is_symlink():
@@ -1235,6 +1243,7 @@ def sync_workbench(
     wb_id: str,
     *,
     run_bwrap: bool = True,
+    confirmed_revision: str = "",
 ) -> dict[str, Any]:
     """Safely fetch, fast-forward pull, and re-validate a mounted Git workbench (never auto-approves brokers)."""
     cfg = KernelConfig.load(home)
@@ -1259,7 +1268,48 @@ def sync_workbench(
             detail = (fetch.stderr or fetch.stdout or "git fetch failed").strip().splitlines()[-1]
             raise RuntimeError(f"git fetch failed: {detail[:240]}")
 
-        pull = _run_git(["pull", "--ff-only"], cwd=wb_root)
+        # Declarative cartridges can carry personal credentials. Preview changes
+        # to trusted code and pin approval to the fetched revision, not a moving branch.
+        upstream = _run_git(["rev-parse", "--verify", "@{u}"], cwd=wb_root, timeout=10)
+        head = _run_git(["rev-parse", "HEAD"], cwd=wb_root, timeout=10)
+        target = upstream.stdout.strip() if upstream.returncode == 0 else ""
+        current = head.stdout.strip()
+        def declares_setup(text: str) -> bool:
+            try:
+                raw = tomllib.loads(text)
+                setup = raw.get("setup", {})
+                return isinstance(setup, dict) and bool(setup.get("services"))
+            except ValueError:
+                return False
+        candidate = _run_git(["show", f"{target}:workbench.toml"], cwd=wb_root, timeout=10) if target else None
+        current_manifest = wb_root / "workbench.toml"
+        has_setup = (current_manifest.is_file() and declares_setup(
+            current_manifest.read_text(encoding="utf-8")
+        )) or bool(
+            candidate and candidate.returncode == 0 and declares_setup(candidate.stdout)
+        )
+        if has_setup and not target:
+            raise ValueError("Cartridge branch must have a configured upstream")
+        if has_setup and target and current != target:
+            tracked = _run_git(["ls-tree", "-r", "--name-only", target, "--", ".creds", "workstation.toml"],
+                               cwd=wb_root, timeout=10)
+            if tracked.returncode != 0 or tracked.stdout.strip():
+                raise ValueError("Cartridge update must not track personal workstation.toml or .creds/")
+            trusted = wb_id in cfg.security.trusted_local_workers or any(
+                ref.startswith(f"{wb_id}/") for ref in cfg.security.broker_skills
+            )
+            if trusted and confirmed_revision != target:
+                preview = _run_git(["diff", "--stat", f"{current}..{target}"], cwd=wb_root, timeout=15)
+                return {
+                    "synced": False, "updated": False, "confirmation_required": True,
+                    "workbench": wb_id, "from_rev": current, "to_rev": target,
+                    "diff_stat": preview.stdout.strip(),
+                    "message": "Review the new revision of a cartridge with trusted code before updating.",
+                }
+        # Do not perform a second fetch after examining the candidate revision.
+        pull = _run_git(["merge", "--ff-only", target], cwd=wb_root) if target else _run_git(
+            ["pull", "--ff-only"], cwd=wb_root,
+        )
         if pull.returncode != 0:
             detail = (pull.stderr or pull.stdout or "git pull --ff-only failed").strip().splitlines()[-1]
             raise RuntimeError(f"git pull --ff-only failed: {detail[:240]}")
