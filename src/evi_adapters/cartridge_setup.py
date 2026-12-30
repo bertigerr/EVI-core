@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from evi.config import WorkbenchManifest
+from evi_adapters import cartridge_auth
 from evi_adapters import workbench_sdk as sdk
 
 _FIELDS = {
@@ -22,6 +23,7 @@ _FIELDS = {
     "basic": (("username", "Username", False), ("password", "Password / token", True)),
     "rocketchat": (("user_id", "User ID", False), ("token", "Personal access token", True)),
     "header": (("token", "API key", True),),
+    **cartridge_auth.FIELDS,
 }
 
 
@@ -52,13 +54,14 @@ def declarations(root: Path) -> list[dict[str, Any]]:
     for sid, spec in sorted(services.items()):
         if not isinstance(spec, dict) or not sdk._WS_ACCOUNT_ID_RE.fullmatch("setup-" + sid):
             raise ValueError("Invalid cartridge service declaration")
-        domain = _text(spec, "domain", limit=24)
-        provider = _text(spec, "provider", limit=64)
-        if domain not in sdk._WS_DOMAINS or not sdk._WS_PROVIDER_RE.fullmatch(provider):
-            raise ValueError("Unsupported cartridge service domain or provider")
         auth = _text(spec, "auth_type", limit=32)
+        special = auth in cartridge_auth.FIELDS
+        domain = _text(spec, "domain", "service" if special else "", limit=24)
+        provider = _text(spec, "provider", limit=64)
+        if (not special and domain not in sdk._WS_DOMAINS) or not sdk._WS_PROVIDER_RE.fullmatch(provider):
+            raise ValueError("Unsupported cartridge service domain or provider")
         if auth not in _FIELDS:
-            raise ValueError(f"Unsupported auth type for {sid}; use bearer, basic, rocketchat or header")
+            raise ValueError(f"Unsupported auth type for {sid}; check supported authentication types")
         url = sdk._validate_ws_base_url(_text(spec, "base_url", limit=1024), allow_insecure_http=False)
         parts = urlsplit(url)
         if parts.scheme != "https" or parts.query or parts.fragment:
@@ -99,6 +102,43 @@ def declarations(root: Path) -> list[dict[str, Any]]:
             "auth_type": auth, "skills": slugs, "requested_mode": mode, "ping_skill": ping,
             "fields": fields,
         }
+        if special:
+            if mode != "read_only":
+                raise ValueError("Special authentication supports read-only setup")
+            descriptor["special_auth"] = True
+            descriptor["credential_ref"] = sid
+            if auth == "browser_sso":
+                if parts.path not in ("", "/"):
+                    raise ValueError("Browser SSO requires an HTTPS origin")
+                descriptor["probe_index"] = _text(spec, "probe_index", limit=256)
+                descriptor["base_url"] = f"{parts.scheme}://{parts.netloc}"
+            elif auth == "backoffice_session":
+                if parts.path not in ("", "/"):
+                    raise ValueError("Backoffice requires an HTTPS origin")
+                descriptor["base_url"] = f"{parts.scheme}://{parts.netloc}"
+                tracer = spec.get("tracer_skill", "")
+                origins = spec.get("tracer_origins", [])
+                if not isinstance(tracer, str) or (tracer and tracer not in slugs):
+                    raise ValueError("Invalid Tracer skill")
+                if not isinstance(origins, list) or not all(isinstance(o, str) for o in origins):
+                    raise ValueError("Invalid Tracer origins")
+                for origin in origins:
+                    u = urlsplit(sdk._validate_ws_base_url(origin, allow_insecure_http=False))
+                    if u.scheme != "https" or origin != f"https://{u.netloc}":
+                        raise ValueError("Tracer must use fixed HTTPS origins")
+                if tracer and not origins:
+                    raise ValueError("Tracer requires allowed origins")
+                descriptor.update(tracer_skill=tracer, tracer_origins=origins)
+            elif auth == "looker_client_credentials":
+                if not parts.path.rstrip("/").endswith("/api/4.0"):
+                    raise ValueError("Looker requires the API 4.0 base URL")
+                descriptor["base_url"] = url.rstrip("/")
+                if "web_origin" in spec:
+                    web = urlsplit(_text(spec, "web_origin", limit=1024))
+                    if (web.scheme != "https" or not web.hostname or web.username or web.password
+                            or web.path or web.query or web.fragment):
+                        raise ValueError("Invalid Looker dashboard origin")
+                    descriptor["web_origin"] = f"https://{web.netloc}"
         if auth == "header":
             header = _text(spec, "header", limit=128)
             if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", header):
@@ -108,6 +148,13 @@ def declarations(root: Path) -> list[dict[str, Any]]:
             json.dumps(descriptor, sort_keys=True).encode()
         ).hexdigest()
         result.append(descriptor)
+    special_names = [name for d in result if d.get("special_auth")
+                     for name in (d["credential_ref"], d["credential_ref"] + "-client")]
+    if len(set(special_names)) != len(special_names) or set(special_names) & {d["account"] for d in result}:
+        raise ValueError("Overlapping cartridge credential references")
+    special_skills = [slug for d in result if d.get("special_auth") for slug in d["skills"]]
+    if len(set(special_skills)) != len(special_skills):
+        raise ValueError("A special-auth broker can belong to only one service")
     return result
 
 
@@ -136,6 +183,9 @@ def snapshot(root: Path, accounts: list[dict[str, Any]]) -> tuple[list[dict[str,
     except (OSError, ValueError):
         return [], "Invalid cartridge setup manifest. Ask the cartridge maintainer to validate workbench.toml."
     for d in descriptions:
+        if d.get("special_auth"):
+            d["status"], d["tested_skills"] = cartridge_auth.status(root, d)
+            continue
         account = next((a for a in accounts if a["id"] == d["account"]), None)
         d["status"] = (
             "not_connected" if account is None else
@@ -158,20 +208,22 @@ def credentials(desc: Mapping[str, Any], value: object) -> dict[str, Any]:
         token = value[key]
         if not isinstance(token, str) or not token.strip() or len(token) > 16384:
             raise ValueError("Credential fields must not be empty")
-        result[key] = token.strip()
+        if any(c in token for c in "\r\n\0"):
+            raise ValueError("Invalid credential field")
+        result[key] = token if desc.get("special_auth") and key == "password" else token.strip()
     if desc["auth_type"] == "header":
         result["header"] = desc["header"]
     return result
 
 
-def check_local_storage(root: Path, account: str) -> None:
+def check_local_storage(root: Path, account: str, *, suffix: str = ".json") -> None:
     """Do not write secrets/config that a Git checkout would track."""
     if not (root / ".git").exists():
         return
     tracked = sdk._run_git(["ls-files", "--", "workstation.toml", ".creds"], cwd=root, timeout=10)
     if tracked.returncode != 0 or tracked.stdout.strip():
         raise ValueError("Cartridge repository must not track workstation.toml or .creds/")
-    for name in ("workstation.toml", f".creds/{account}.json"):
+    for name in ("workstation.toml", f".creds/{account}{suffix}"):
         p = sdk._run_git(["check-ignore", "-q", "--", name], cwd=root, timeout=10)
         if p.returncode != 0:
             raise ValueError("Cartridge repository must ignore workstation.toml and .creds/ before connecting")

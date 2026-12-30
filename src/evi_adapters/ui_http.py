@@ -72,6 +72,7 @@ from evi.sandbox import (
 from evi_adapters import (
     bug_report,
     capabilities,
+    cartridge_auth,
     cartridge_setup,
     decision_module,
     http,
@@ -320,6 +321,7 @@ class UIBackend:
         self._model_cache: tuple[tuple[str, str], float, list[dict[str, str]]] | None = None
         self.setup_wait_timeout_sec: float = 5.0
         self._state_lock = threading.Lock()
+        self._cartridge_auth_lock = threading.Lock()
         self._state: dict[str, Any] = {}
         self.rt.register_secret(self.token)
         self.refresh_state()
@@ -1284,8 +1286,13 @@ class UIBackend:
                 raise ValueError("Unknown cartridge service")
             if body.get("revision") != desc["revision"]:
                 raise ValueError("Service declaration changed; refresh and review it before connecting")
-            if set(body) - {"revision", "credential", "confirm_brokers", "action"}:
+            if set(body) - {"revision", "credential", "confirm_brokers", "action", "skill"}:
                 raise ValueError("Unexpected service setup field")
+            if desc.get("special_auth"):
+                with self._cartridge_auth_lock:
+                    return self.special_cartridge_service(clean_wb, root, desc, body)
+            if "skill" in body:
+                raise ValueError("Unexpected skill field")
             _, accounts = workbench_sdk.describe_workstation_accounts(root)
             existing = next((a for a in accounts if a["id"] == desc["account"]), None)
             action = body.get("action", "connect")
@@ -1336,6 +1343,51 @@ class UIBackend:
             if isinstance(exc, (_ActionError, _SecurityLockedError)):
                 raise
             raise _ActionError(self._scrubber().scrub(str(exc))) from None
+
+    def special_cartridge_service(
+        self, wb: str, root: Path, desc: Mapping[str, Any], body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        action = body.get("action", "connect")
+        skill = body.get("skill")
+        if skill is not None and skill not in desc["skills"]:
+            raise ValueError("Unknown cartridge skill")
+        ref = str(desc["credential_ref"])
+        for name in (ref, ref + "-client"):
+            cartridge_setup.check_local_storage(root, name)
+        cartridge_setup.check_local_storage(root, ref + "-session", suffix=".cookies")
+        if action == "connect":
+            if body.get("confirm_brokers") is True or skill is not None:
+                raise ValueError("Connect first, then grant each skill independently")
+            fields = cartridge_setup.credentials(desc, body.get("credential", {}))
+            cartridge_auth.connect(root, desc, fields)
+        elif action in {"grant", "revoke", "test"}:
+            if not isinstance(skill, str):
+                raise ValueError("Select exactly one skill")
+            if action == "grant":
+                if body.get("confirm_brokers") is not True:
+                    raise ValueError("Explicit broker confirmation required")
+                if cartridge_auth.status(root, desc)[0] != "configured":
+                    raise ValueError("Connect the service before granting access")
+                return {"security": self.update_security_state({
+                    "skill_access": {f"{wb}/{skill}": "on"}, "confirm_relax": True,
+                })}
+            if action == "revoke":
+                return {"security": self.update_security_state({"skill_access": {f"{wb}/{skill}": "off"}})}
+            if f"{wb}/{skill}" not in self._load_cfg().security.broker_skills:
+                raise ValueError("Grant access to this skill before testing")
+            cartridge_auth.test(root, desc, skill)
+        elif action == "disconnect":
+            if skill is not None:
+                raise ValueError("Revoke individual skills; disconnect removes the shared session")
+            old = cartridge_auth.read(root, desc)
+            previous = old.get("skills", [])
+            slugs = set(desc["skills"]) | {s for s in previous if isinstance(s, str) and "/" not in s}
+            self.update_security_state({"skill_access": {f"{wb}/{s}": "off" for s in slugs}})
+            cartridge_auth.disconnect(root, desc)
+        else:
+            raise ValueError("Unsupported service setup action")
+        self._enqueue_reload_config(silent=True)
+        return {"updated": True, "security": self.get_security_state()}
 
     def manage_workstation_account(self, wb_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         clean_wb = unquote(wb_id).strip()

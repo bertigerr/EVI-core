@@ -122,6 +122,17 @@ def load_workbench_credentials(secrets_dir: Path) -> tuple[dict[str, str], list[
         if not stat.S_ISREG(st.st_mode) or st.st_size > 65_536:
             continue
         text = cred_file.read_text(encoding="utf-8", errors="ignore")
+        if cred_file.name.endswith("-session.cookies"):
+            # Netscape cookie jar written by interactive cartridge authentication.
+            # Do not expose the whole jar as an environment variable or print its entries.
+            for line in text.splitlines():
+                if line.startswith("#HttpOnly_"):
+                    line = line.removeprefix("#HttpOnly_")
+                if not line.startswith("#"):
+                    columns = line.split("\t")
+                    if len(columns) == 7 and len(columns[-1]) >= MIN_SECRET_LEN:
+                        values.append(columns[-1])
+            continue
         if cred_file.suffix.lower() == ".json":
             try:
                 parsed = json.loads(text)

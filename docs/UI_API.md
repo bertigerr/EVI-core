@@ -191,3 +191,5 @@ Recommended UI rendering rules (provider-agnostic):
 - **Card list:** render `title` as a link to `url` (when non-empty and `https://`), `subtitle` / `author` / `ts` as metadata, and `snippet` as a collapsible preview.
 - **Status & health badges:** style `ok` / `ready` as positive, `draft` / `needs_approval` as warning/attention, and `missing_creds` / `tls_error` / `auth_error` / `network_error` as error pills.
 - **Draft preview cards:** when `extra.draft === true` and `extra.sent === false`, render a dedicated **Draft Preview** card with Copy / Open Link controls (never treat it as sent).
+
+Special cartridge authentication: see [CARTRIDGE_SETUP.md](CARTRIDGE_SETUP.md#interactive-authentication-stage-2) for the per-skill grant/revoke/test contract, shared session and browser/Looker flows.
