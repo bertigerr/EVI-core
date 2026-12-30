@@ -281,6 +281,45 @@ def test_concurrent_log_receipts_survive_cli_http_and_root(tmp_path: Path) -> No
     assert {e.id: e.body for e in pilot_log.list_entries(home)} == expected
 
 
+def test_scheduler_operator_api(tmp_path: Path) -> None:
+    home = init_evi_home(tmp_path / "home").home
+    wb = tmp_path / "project"
+    wb.mkdir()
+    (wb / "workbench.toml").write_text('[workbench]\nid="project"\n')
+    (wb / "status.txt").write_text("initial")
+    mount_workbench(home, wb)
+    path = "/api/v1/schedules"
+    with open_runtime(home, owner="service") as rt, serve_ui(rt, port=0) as (port, token_path, _):
+        token = token_path.read_text().strip()
+        reminder = {"task": "Call back", "at": "2020-01-01T00:00:00Z"}
+        assert _http_json(port, "POST", path, body=reminder)[0] == 401
+        assert _http_json(port, "POST", path, token=token, origin="https://invalid.example", body=reminder)[0] == 403
+        source = {"workbench": "project", "path": "status.txt"}
+        for invalid in (
+            {"every": True}, {"every": 0}, {"every": 10, "agent": "false"}, {"every": 2, "cron": "* * * * *"},
+            {"cron": "0 0 31 2 *"}, {"at": "2027-01-01T09:00"}, {"every": 2, "on_change": None},
+            {"every": 2, "on_change": {**source, "path": "../private"}}, {**reminder, "on_change": source},
+        ):
+            assert _http_json(port, "POST", path, token=token, body={"task": "Check", **invalid})[0] == 400
+        assert _http_json(port, "POST", path, token=token, body=reminder)[0] == 201
+        rt.pump()
+        agent = {"task": "Review", "agent": True, "cron": "0 8 * * *", "on_change": source}
+        status, _, created = _http_json(port, "POST", path, token=token, body=agent)
+        assert status == 201
+        data = _http_json(port, "GET", "/api/v1/tasks", token=token)[2]["scheduler"]
+        assert data["can_manage"]
+        scheduled, once = data["schedules"]
+        assert (scheduled["mode"], scheduled["path"]) == ("agent", "status.txt")
+        assert once["mode"] == "reminder" and data["runs"][0]["result"] == "Call back"
+        cancel = path + "/cancel"
+        assert _http_json(port, "POST", cancel, body=created)[0] == 401
+        assert _http_json(port, "POST", cancel, token=token, body={"id": True})[0] == 400
+        assert _http_json(port, "POST", cancel, token=token, body=created)[0] == 200
+        assert _http_json(port, "POST", cancel, token=token, body=created)[0] == 400
+        updated = _http_json(port, "GET", "/api/v1/tasks", token=token)[2]["scheduler"]
+        assert updated["schedules"][0]["state"] == "CANCELLED"
+
+
 def test_ui_http_security_contract_and_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     secret = "sk-top-secret-value-12345678901234567890"
     monkeypatch.setenv("EVI_ROOT_API_KEY", secret)

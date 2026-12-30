@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from evi import __version__, memory, meter, skill_io
+from evi import __version__, memory, meter, scheduler, skill_io
 from evi.config import (
     HEX_COLOR_RE,
     SUPPORTED_BASH_MODES,
@@ -502,10 +502,9 @@ class UIBackend:
         cfg = self._load_cfg()
         scrubber = self._scrubber()
         with KernelDB(self.home / "runtime" / "kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
-            from evi import scheduler
-
             cards = tasks.view(db, cfg, None)
             scheduled = scheduler.view(db)
+            scheduled["can_manage"] = True
             worker_rows = db.conn.execute(
                 "SELECT pid, workbench, harness, state, started_at, heartbeat_at, blocked_reason, result_body "
                 "FROM proc_table ORDER BY rowid DESC LIMIT 32"
@@ -524,6 +523,54 @@ class UIBackend:
             for r in worker_rows
         ]
         return {"cards": cards.get("open", []), "workers": workers, "scheduler": scheduled}
+
+    def create_schedule(self, body: Mapping[str, Any]) -> dict[str, int]:
+        task, agent = body.get("task"), body.get("agent", False)
+        if not isinstance(task, str) or not isinstance(agent, bool):
+            raise _ActionError("Provide a task and a boolean agent flag.")
+        if body.keys() - {"task", "agent", "at", "every", "cron", "on_change"}:
+            raise _ActionError("Unknown schedule option.")
+        if len(body.keys() & {"at", "every", "cron"}) != 1:
+            raise _ActionError("Choose one date, interval or cron expression.")
+        if "every" in body and type(body["every"]) is not int:
+            raise _ActionError("The interval must be a whole number of seconds.")
+        for key in ("at", "cron"):
+            if key in body and (not isinstance(body[key], str) or not 1 <= len(body[key]) <= 256):
+                raise _ActionError("Provide a valid date or cron expression.")
+
+        scrubber = self._scrubber()
+        gate = None
+        if "on_change" in body:
+            source = body["on_change"]
+            if "at" in body or not isinstance(source, dict) or set(source) != {"workbench", "path"}:
+                raise _ActionError("File changes require a recurring schedule, workbench and path.")
+            key, path = source["workbench"], source["path"]
+            if not isinstance(key, str) or not isinstance(path, str) or not path.strip():
+                raise _ActionError("Choose a workbench and a relative file path.")
+            try:
+                gate = scheduler.gate_source(self._load_cfg(), scrubber, key, path)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _ActionError("Choose a readable text file inside the mounted workbench.") from exc
+
+        with KernelDB(self.home / "runtime/kernel.sqlite", initialize=False, scrub_fn=scrubber.scrub) as db:
+            try:
+                sid = scheduler.add(db, task.strip(), "agent" if agent else "reminder", at=body.get("at"),
+                                    every=body.get("every"), cron=body.get("cron"), gate=gate)
+            except (ValueError, OverflowError) as exc:
+                raise _ActionError("Check the task and timing. Use a date with a time zone, an interval of "
+                                   "1–2678400 seconds or a five-field UTC cron expression.") from exc
+        return {"id": sid}
+
+    def cancel_schedule(self, body: Mapping[str, Any]) -> dict[str, bool]:
+        sid = body.get("id")
+        if set(body) != {"id"} or type(sid) is not int or not 1 <= sid <= 2**53 - 1:
+            raise _ActionError("Expected a positive schedule ID.")
+        with KernelDB(self.home / "runtime/kernel.sqlite", initialize=False) as db:
+            try:
+                scheduler.cancel(db, sid)
+            except ValueError as exc:
+                raise _ActionError("Schedule not found or already cancelled.") from exc
+        return {"cancelled": True}
 
     def get_pilot_log(
         self, *, query: str = "", kind: str = "", scope: str = "", limit: int = 30, offset: int = 0
@@ -3113,6 +3160,12 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/v1/client/surface":
                 self._send_json(200, backend.register_client_surface(body), origin=origin)
+                return
+            if path == "/api/v1/schedules":
+                self._send_json(201, backend.create_schedule(body), origin=origin)
+                return
+            if path == "/api/v1/schedules/cancel":
+                self._send_json(200, backend.cancel_schedule(body), origin=origin)
                 return
             if path == "/api/v1/chat/cancel":
                 self._send_json(200, backend.cancel_chat(), origin=origin)
