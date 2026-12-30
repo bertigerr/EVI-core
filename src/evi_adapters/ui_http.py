@@ -1360,6 +1360,12 @@ class UIBackend:
                 raise ValueError("Connect first, then grant each skill independently")
             fields = cartridge_setup.credentials(desc, body.get("credential", {}))
             cartridge_auth.connect(root, desc, fields)
+        elif action == "reuse_session":
+            if desc["auth_type"] != "backoffice_session" or skill is not None or (
+                "credential" in body or body.get("confirm_brokers") is True
+            ):
+                raise ValueError("Existing-session connection accepts no credentials or grants")
+            cartridge_auth.reuse_backoffice(root, desc)
         elif action in {"grant", "revoke", "test"}:
             if not isinstance(skill, str):
                 raise ValueError("Select exactly one skill")

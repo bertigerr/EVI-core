@@ -193,3 +193,5 @@ Recommended UI rendering rules (provider-agnostic):
 - **Draft preview cards:** when `extra.draft === true` and `extra.sent === false`, render a dedicated **Draft Preview** card with Copy / Open Link controls (never treat it as sent).
 
 Special cartridge authentication: see [CARTRIDGE_SETUP.md](CARTRIDGE_SETUP.md#interactive-authentication-stage-2) for the per-skill grant/revoke/test contract, shared session and browser/Looker flows.
+
+Backoffice adds `action: "reuse_session"` without a credential payload; see the [session reuse and expiry contract](CARTRIDGE_SETUP.md#reuse-an-existing-backoffice-session).

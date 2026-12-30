@@ -111,3 +111,30 @@ These are authentication protocols, not a replacement for the cartridge's
 business adapters. The supplied reference must be adapted to read the stable
 Core-generated references instead of terminal-based setup. A synthetic
 offline verification does not establish access to a corporate network.
+
+### Reuse an existing Backoffice session
+
+Services offers **Use existing session** and **Sign in with password**. The first
+sends only `{"revision":"…","action":"reuse_session"}`. Core can reuse its own
+local session or adopt the existing private Netscape cookie jar already
+referenced by the cartridge's local `.creds/<service-id>.json` legacy
+`session_file`. It accepts no credential value, path, cookie text or broker
+grant from this API action. The existing session is validated against the
+declared fixed HTTPS `/api/me` and copied into the managed jar, retaining only
+nonexpired, origin-matching cookies. The old file is not modified or deleted.
+A password login remains available when the previous session is absent or
+expired. It persists only its verified jar; the previous grants remain separate.
+
+This reuses the cookie file already managed by the operator's cartridge; it
+does not extract browser cookies or search unrelated profiles. A browser-only
+session without a configured local jar is not automatically imported.
+
+Local expiry is checked during status reads and before broker execution.
+A Backoffice authentication rejection during the Tracer discovery call also
+marks the shared session expired; a distinct downstream Tracer failure does
+not. A trusted business adapter should return exit code **77** exclusively
+when Backoffice authentication is required (not for arbitrary permission or
+Tracer errors). The common broker entry point then records expiry of that
+connection generation and returns a fixed instruction to reconnect in
+Settings → Services. Both clients expose the reauthorization choice; no model
+receives credentials. A late error for a replaced session is ignored.

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
 from http.client import HTTPException
@@ -20,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 
 from evi.cartridge_binding import identity as identity
+from evi.cartridge_binding import load_session_jar
 from evi.config import atomic_write_text
 from evi.secrets import read_private_file_bytes
 
@@ -110,17 +112,42 @@ def _usable(jar: MozillaCookieJar, url: str) -> bool:
 
 
 def load_jar(root: Path, desc: Mapping[str, Any]) -> MozillaCookieJar:
-    import io
-    p = session_path(root, desc)
-    jar = MozillaCookieJar()
     try:
-        raw = read_private_file_bytes(p, strict=True).decode("utf-8")
-        jar._really_load(io.StringIO(raw), str(p), True, False)  # type: ignore[attr-defined]
-    except (OSError, ValueError):
-        raise AuthError("Backoffice session missing or expired; sign in again", expired=True) from None
-    if not _usable(jar, desc["base_url"]):
-        raise AuthError("Backoffice session expired; sign in again", expired=True)
-    return jar
+        return load_session_jar(session_path(root, desc), desc["base_url"])
+    except ValueError:
+        raise AuthError("Backoffice session missing or expired; sign in again in Services", expired=True) from None
+
+
+def legacy_session(value: Mapping[str, Any]) -> bool:
+    return set(value) == {"session_file"} and isinstance(value.get("session_file"), str)
+
+
+def reuse_backoffice(root: Path, desc: Mapping[str, Any]) -> None:
+    old = read(root, desc)
+    if old.get("binding") == identity(desc):
+        source = session_path(root, desc)
+    elif legacy_session(old):
+        # Already configured by the local operator. Never accept a path or cookies in the UI request.
+        source = Path(old["session_file"])
+    elif not old and not path(root, desc).exists():
+        source = session_path(root, desc)
+    else:
+        raise AuthError("Service identity changed; disconnect before reconnecting")
+    try:
+        jar = load_session_jar(source, desc["base_url"])
+        request(desc["base_url"] + "/api/me", jar=jar)
+        if not _usable(jar, desc["base_url"]):
+            raise AuthError("Session expired; sign in again in Services", expired=True)
+    except ValueError as exc:
+        if old.get("binding") == identity(desc) and getattr(exc, "expired", True):
+            write(root, desc, {**old, "expired": True, "tested_skills": []})
+        if isinstance(exc, AuthError):
+            raise
+        raise AuthError(
+            "No usable existing Backoffice session; sign in with username and password", expired=True
+        ) from None
+    save_jar(root, desc, jar)
+    save_connection(root, desc, {"session_file": str(session_path(root, desc).resolve())})
 
 
 def save_jar(root: Path, desc: Mapping[str, Any], jar: MozillaCookieJar) -> None:
@@ -205,7 +232,12 @@ def probe_tracer(desc: Mapping[str, Any], jar: MozillaCookieJar) -> None:
     for origin in dict.fromkeys(origins):
         query = urlencode({"service": "all", "limit": 1, "start": 1, "end": 2})
         # Distinct request; never forward BOF cookies or auth headers.
-        result = request(origin + "/api/traces?" + query, response=True)
+        try:
+            result = request(origin + "/api/traces?" + query, response=True)
+        except AuthError as exc:
+            # Tracer itself is not a consumer of the BOF cookie jar; a downstream
+            # 401/403 does not invalidate the shared Backoffice session.
+            raise AuthError(str(exc)) from None
         if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), list):
             raise AuthError("Invalid Tracer response")
 
@@ -219,12 +251,15 @@ def browser_node() -> dict[str, str]:
 
 def connect(root: Path, desc: Mapping[str, Any], fields: Mapping[str, Any]) -> None:
     old = read(root, desc)
-    if old and old.get("binding") != identity(desc):
+    if old and old.get("binding") != identity(desc) and not (
+        desc["auth_type"] == "backoffice_session" and legacy_session(old)
+    ):
         raise AuthError("Service identity changed; disconnect before reconnecting")
     if path(root, desc).exists() and not old:
         raise AuthError("Existing unmanaged credential; resolve it before connecting")
     auth = desc["auth_type"]
-    if not old and any(p.exists() or p.is_symlink() for p in (session_path(root, desc), key_path(root, desc))):
+    if not old and (key_path(root, desc).exists() or key_path(root, desc).is_symlink()
+                    or (auth != "backoffice_session" and session_path(root, desc).exists())):
         raise AuthError("Existing unmanaged credential material; resolve it before connecting")
     if auth == "browser_sso":
         from evi_adapters.cartridge_browser import probe
@@ -241,15 +276,33 @@ def connect(root: Path, desc: Mapping[str, Any], fields: Mapping[str, Any]) -> N
         os.chmod(target.parent, 0o700)
         atomic_write_text(target, json.dumps({k: fields[k] for k in ("client_id", "client_secret")}), mode=0o600)
         references = {"credentials_file": str(target.resolve())}
+    save_connection(root, desc, references)
+
+
+def save_connection(root: Path, desc: Mapping[str, Any], references: Mapping[str, Any]) -> None:
     tested = [s for s in desc["skills"] if s != desc.get("tracer_skill")]
-    write(root, desc, {**references, "binding": identity(desc), "type": auth,
-                        "tested_skills": tested, "expired": False, "skills": desc["skills"]})
+    write(root, desc, {**references, "binding": identity(desc), "type": desc["auth_type"],
+                        "tested_skills": tested, "expired": False, "skills": desc["skills"],
+                        "connection_id": uuid.uuid4().hex})
 
 
 def status(root: Path, desc: Mapping[str, Any]) -> tuple[str, list[str]]:
     value = read(root, desc)
     if not value:
+        if (desc["auth_type"] == "backoffice_session" and not path(root, desc).exists()
+                and session_path(root, desc).exists()):
+            try:
+                load_jar(root, desc)
+                return "session_available", []
+            except AuthError:
+                return "expired", []
         return ("changed" if path(root, desc).exists() else "not_connected", [])
+    if desc["auth_type"] == "backoffice_session" and legacy_session(value):
+        try:
+            load_session_jar(Path(value["session_file"]), desc["base_url"])
+            return "session_available", []
+        except ValueError:
+            return "expired", []
     if value.get("binding") != identity(desc):
         return "changed", []
     if value.get("expired"):
@@ -294,7 +347,7 @@ def test(root: Path, desc: Mapping[str, Any], skill: str) -> None:
             probe_looker(desc, fields)
     except AuthError as exc:
         state["tested_skills"] = [s for s in state.get("tested_skills", []) if s != skill]
-        if exc.expired and skill != desc.get("tracer_skill"):
+        if exc.expired:
             state["expired"] = True
         write(root, desc, state)
         raise

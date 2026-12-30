@@ -13,7 +13,7 @@ from urllib.parse import parse_qs
 import pytest
 from test_ui_security_access import _make_workstation_wb, _req
 
-from evi.cartridge_binding import verify_skill
+from evi.cartridge_binding import mark_session_expired, verify_skill
 from evi.config import init_evi_home, mount_workbench
 from evi.sandbox import load_workbench_credentials
 from evi_adapters import cartridge_auth, cartridge_browser
@@ -73,6 +73,8 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     mount_workbench(home, wb)
     wire: list[tuple[str, str, bytes | None, Any, Any]] = []
     reject = False
+    reject_discovery = False
+    reject_tracer = False
 
     def fake_open(*handlers: Any) -> Any:
         jar = next((h.cookiejar for h in handlers if hasattr(h, "cookiejar")), None)
@@ -88,9 +90,15 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
                     assert jar is not None
                     jar.set_cookie(cookie())
                 if req.full_url.endswith("/api/config"):
+                    if reject_discovery:
+                        from urllib.error import HTTPError
+                        raise HTTPError(req.full_url, 401, "no", {}, None)
                     return Reply(b'{"tracer_url":"https://trace.example.invalid"}')
                 if "/api/traces?" in req.full_url:
                     assert jar is None and req.get_header("Authorization") is None
+                    if reject_tracer:
+                        from urllib.error import HTTPError
+                        raise HTTPError(req.full_url, 401, "no", {}, None)
                     return Reply(b'{"data":[]}')
                 if req.full_url.endswith("/api/4.0/login"):
                     return Reply(b'{"access_token":"synthetic-temporary-token"}')
@@ -138,6 +146,32 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
             return result
 
         assert service("bof")["status"] == "not_connected"
+        legacy = tmp_path / "legacy.cookies"
+        jar = MozillaCookieJar()
+        jar.set_cookie(cookie())
+        other = cookie()
+        other.domain = "other.invalid"
+        other.name = "foreign"
+        other.value = "unrelated-secret"
+        jar.set_cookie(other)
+        jar.save(str(legacy), ignore_discard=True, ignore_expires=False)
+        legacy.chmod(0o600)
+        legacy_before = legacy.read_bytes()
+        (wb / ".creds").mkdir(mode=0o700, exist_ok=True)
+        reference = wb / ".creds/bof.json"
+        reference.write_text(json.dumps({"session_file": str(legacy)}))
+        reference.chmod(0o600)
+        assert service("bof")["status"] == "session_available"
+        assert post("bof", action="reuse_session", credential={"session_file": str(legacy)})[0] == 400
+        assert post("bof", action="reuse_session")[0] == 200
+        assert len(wire) == 1 and wire[0][0] == "GET" and wire[0][1].endswith("/api/me")
+        assert "unrelated-secret" not in (wb / ".creds/bof-session.cookies").read_text()
+        assert legacy.read_bytes() == legacy_before
+        old_connection = verify_skill(wb, "tracker")
+        assert old_connection is not None
+        assert post("bof", action="disconnect")[0] == 200
+        assert legacy.read_bytes() == legacy_before
+        wire.clear()
         with pytest.raises(ValueError, match="Reconnect"):
             verify_skill(wb, "tracker")
         assert post("bof", credential={"username": "pilot", "password": "synthetic-password"},
@@ -147,6 +181,8 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         assert wire[1][1].endswith("/api/me")
         verify_skill(wb, "tracker")
         verify_skill(wb, "wiki")
+        mark_session_expired(old_connection)  # late failure from a superseded invocation
+        assert service("bof")["status"] == "configured"
         jar_path = wb / ".creds/bof-session.cookies"
         initial = jar_path.read_bytes()
         assert b"synthetic-password" not in initial and jar_path.stat().st_mode & 0o777 == 0o600
@@ -163,6 +199,24 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         assert post("bof", action="test", skill="wiki")[0] == 200
         assert set(service("bof")["tested_skills"]) == {"tracker", "wiki"}
         assert wire[-2][4] is not None and wire[-1][4] is None
+        reject_tracer = True
+        assert post("bof", action="test", skill="wiki")[0] == 400
+        assert service("bof")["status"] == "configured"
+        reject_tracer = False
+        reject_discovery = True
+        assert post("bof", action="test", skill="wiki")[0] == 400
+        assert service("bof")["status"] == "expired"
+        reject_discovery = False
+        assert post("bof", credential={"username": "pilot", "password": "synthetic-password"})[0] == 200
+        assert service("bof")["status"] == "configured"
+        # Actual broker exit-status path sets shared state to expired, not merely a UI label.
+        (wb / "skills/wiki/scripts").mkdir(exist_ok=True)
+        (wb / "skills/wiki/scripts/run.py").write_text("raise SystemExit(77)\n")
+        code, result = _req(port, token, "POST", "/api/v1/skills/run", {"workbench": "team", "skill": "wiki"})
+        assert code == 200 and result["exit_code"] == 77 and "Settings" in result["output"]
+        assert service("bof")["status"] == "expired"
+        assert post("bof", credential={"username": "pilot", "password": "synthetic-password"})[0] == 200
+        assert service("bof")["status"] == "configured"
         assert post("bof", action="grant", skill="tracker", confirm_brokers=True)[0] == 200
         assert post("bof", action="revoke", skill="wiki")[0] == 200
         assert jar_path.exists()
@@ -175,7 +229,7 @@ def test_special_auth_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         assert any("--no-focus" in c for c in calls)
         assert calls[-1][-3:] == ["session", "stop", "session-demo"]
         assert set(json.loads((wb / ".creds/kibana.json").read_text())) == {
-            "type", "binding", "bsk", "home", "tested_skills", "expired", "skills"}
+            "type", "binding", "bsk", "home", "tested_skills", "expired", "skills", "connection_id"}
         manifest.write_text(original + DECL.replace("office.example.invalid", "new.example.invalid"))
         assert service("bof")["status"] == "changed"
         with pytest.raises(ValueError, match="Reconnect"):
