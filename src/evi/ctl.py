@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
+from evi.cartridge_binding import AUTH_REQUIRED_EXIT, mark_session_expired, verify_skill
 from evi.config import KernelConfig, SecurityConfig, WorkbenchManifest
 from evi.guard import capture
 from evi.sandbox import (
@@ -139,6 +140,12 @@ def run_brokered_skill(
             raise SandboxViolationError(str(exc)) from None
     elif skill_ref or workbench.declared_broker_env:
         raise SandboxViolationError("Missing kernel security policy for broker skill")
+    connection = None
+    if skill_ref:
+        try:
+            connection = verify_skill(workbench.root, skill_ref.rsplit("/", 1)[-1])
+        except ValueError as exc:
+            raise SandboxViolationError(str(exc)) from None
     cred_env, cred_secrets = load_workbench_credentials(workbench.root / workbench.secrets_dir)
     for name in cred_env:
         if name.upper() in _RESERVED_BROKER_ENV or name.upper().startswith(_RESERVED_BROKER_PREFIXES):
@@ -197,6 +204,9 @@ def run_brokered_skill(
 
         def execute() -> tuple[int, str]:
             rc, combined = capture(cmd_argv, entrypoint.parent, child_env, clamped, cancelled=cancelled)
+            if rc == AUTH_REQUIRED_EXIT and connection is not None:
+                mark_session_expired(connection)
+                return rc, "Backoffice session expired. Reconnect in Settings → Services."
             # Metering callbacks can persist the response before the RPC returns.
             return rc, scrubber.scrub(combined)
 
